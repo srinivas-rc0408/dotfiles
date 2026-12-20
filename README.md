@@ -66,8 +66,57 @@ A minimal black and white glass desktop on Arch Linux, tuned for an ASUS TUF F15
     git clone https://github.com/srinivas-rc0408/dotfiles.git
     cd dotfiles
     sudo pacman -S --needed - < packages/pacman.txt
-    ./install.sh
+    ./install.sh --dry-run
+    ./install.sh --apply
 
 Install AUR packages from packages/aur.txt with your AUR helper. Files in system/ change system behaviour and some are hardware-specific (the WiFi rules match this laptop), so read each one before copying it into place.
 
 Wallpapers and character images are not included. Add your own at ~/Pictures/wall.jpg, ~/Pictures/lock.jpg and ~/.config/rofi/hero.png.
+
+## Desktop widgets (S10 Widgets)
+
+A native Wayland desktop widget service using GTK3 and gtk-layer-shell. It uses one
+resident process and bottom-layer windows (not tiled application windows); normal
+windows can cover the cards. The manager is searchable, with toggles for Clock,
+System, Calendar, Battery, Now playing, Search, Storage, and Note.
+
+- **Win + Ctrl + Space:** open the widget catalog.
+- **Win + Ctrl + Shift + Space:** show/hide all widgets without losing the layout.
+- **Waybar ▦:** left-click to arrange; right-click to show/hide.
+- Drag cards in the arrangement preview or select one and use the arrow buttons.
+  The preview is approximate on unusual display scales; placement is constrained
+  to the primary display and reserves space for the top bar.
+- Search opens the existing app launcher. Music controls require an MPRIS player.
+  The sticky note is local, not synced; do not store passwords in it.
+- Clock and CPU/memory refresh every 5 seconds, battery and storage every 15 seconds.
+  Media queries use a bounded background task, and hidden cards stop polling.
+  Positions and notes persist in `$XDG_STATE_HOME/s10-widgets/layout.json`
+  (default `~/.local/state/s10-widgets/layout.json`).
+
+### Install or upgrade
+
+The installer now defaults to a **dry run**, links individual files instead of
+replacing config directories, and backs up conflicting files under
+`~/.local/state/s10-install/`. Review output before applying; unrelated files are
+left alone. Existing symlinked parent directories are skipped rather than followed.
+For a minimal upgrade on an existing S10 installation:
+
+```sh
+./install.sh --upgrade
+./install.sh --upgrade --apply
+systemctl --user daemon-reload
+systemctl --user start s10-widgets.service
+s10-widgets --catalog
+```
+
+Reload Waybar or sign out and sign back in for its new button. Niri config is
+validated with `niri validate`. The service starts during subsequent niri sessions.
+To stop widgets immediately: `systemctl --user stop s10-widgets.service`.
+You can hide the cards instead without stopping the manager.
+
+The GTK, layer-shell and playerctl dependencies are listed in the package manifest.
+On a new Arch installation review the hardware-specific package list before
+installing it; the user-space installer never changes `/etc`, EFI or the bootloader.
+
+See [boot recovery and performance notes](docs/boot-recovery.md) for the
+reported dual-boot incident and safe diagnostic checks.

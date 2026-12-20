@@ -1,3 +1,4 @@
+antigravity-ide
 bottles
 brave-bin
 catppuccin-gtk-theme-mocha

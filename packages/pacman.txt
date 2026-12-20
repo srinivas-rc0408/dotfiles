@@ -31,6 +31,7 @@ efibootmgr
 elisa
 eza
 fastfetch
+ffmpeg
 ffmpegthumbs
 firefox
 fish
@@ -44,6 +45,10 @@ github-cli
 gnome-keyring
 grub
 gst-plugin-pipewire
+gtk-layer-shell
+gtk3
+gtk4
+gtk4-layer-shell
 gwenview
 htop
 hyprlock
@@ -69,6 +74,7 @@ linux-headers
 linux-lts
 mangohud
 mesa-utils
+mpv
 nano
 network-manager-applet
 networkmanager
@@ -98,6 +104,9 @@ plasma-login-manager
 plasma-nm
 playerctl
 power-profiles-daemon
+python-cairo
+python-evdev
+python-gobject
 python-pip
 qemu-system-x86
 reflector
@@ -140,6 +149,7 @@ wireplumber
 wl-clipboard
 wpa_supplicant
 xdg-desktop-portal-gnome
+xdg-desktop-portal-gtk
 xdg-utils
 xf86-video-amdgpu
 xf86-video-ati

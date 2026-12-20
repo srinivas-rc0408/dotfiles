@@ -12,8 +12,11 @@ try "python3 -c 'import gi; gi.require_version(\"Gtk4LayerShell\",\"1.0\"); from
 try "python3 -c 'import evdev, cairo; print(\"evdev+cairo ok\")'"
 ls -la /usr/lib/libgtk4-layer-shell.so* 2>&1
 sec "dashboard"; pgrep -af s10-dash
-try "~/.local/bin/s10-dash-toggle"
-try "pkill -f 's10-dash --hidden'; sleep 0.5; ~/.local/bin/s10-dash --hidden & sleep 4; pgrep -af s10-dash"
+systemctl --user status s10-dash s10-dash-input --no-pager 2>&1 | head -25
+journalctl --user -u s10-dash -n 20 --no-pager 2>&1
+sec "desktop widgets"; systemctl --user status s10-widgets --no-pager 2>&1 | head -15
+journalctl --user -u s10-widgets -n 20 --no-pager 2>&1
+try "/usr/bin/python3 -c 'import gi; gi.require_version(\"GtkLayerShell\",\"0.1\"); from gi.repository import GtkLayerShell; print(\"GTK layer shell OK\")'"
 sec "eyes"; systemctl --user status s10-eyes --no-pager 2>&1 | head -12
 journalctl --user -u s10-eyes -n 25 --no-pager 2>&1
 sec "clock daemon"; pgrep -af s10-clockd; cat /tmp/s10-clock-mode 2>&1

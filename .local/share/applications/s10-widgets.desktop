@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=S10 Widgets
+Comment=Search, add and arrange desktop widgets
+Exec=s10-widgets --catalog
+Icon=preferences-desktop
+Type=Application
+Categories=Settings;DesktopSettings;
+Terminal=false
+StartupNotify=true

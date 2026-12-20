@@ -19,12 +19,13 @@ grep -q mem_sleep_default=deep /proc/cmdline && ok "deep sleep active" || bad "d
 echo "Python"
 /usr/bin/python3 -c 'import gi, cairo, evdev' 2>/dev/null && ok "system python modules" || {
   sudo pacman -S --needed --noconfirm python-gobject python-cairo python-evdev gtk4-layer-shell >/dev/null && ok "python modules reinstalled" || bad "python modules"; }
-for f in s10-dash s10-eyes s10-clockd s10-dash-input niri-autosplit; do sed -i '1s|^#!.*python.*$|#!/usr/bin/python3|' ~/.local/bin/$f; done
+for f in s10-dash s10-eyes s10-clockd s10-dash-input niri-autosplit; do sed --follow-symlinks -i '1s|^#!.*python.*$|#!/usr/bin/python3|' ~/.local/bin/$f; done
 case "$(command -v python3)" in /usr/bin/python3) ok "python3 is system python";; *) bad "python3 is $(command -v python3) — a venv is in PATH (check config.fish / fish_user_paths)";; esac
 
 echo "Desktop services"
 systemctl --user daemon-reload; systemctl --user reset-failed 2>/dev/null
-for s in s10-dash s10-dash-input s10-eyes; do
+for s in s10-dash s10-dash-input s10-eyes s10-widgets; do
+  if [ "$s" = s10-widgets ] && [ ! -f "$HOME/.config/systemd/user/s10-widgets.service" ]; then continue; fi
   systemctl --user is-active -q $s || systemctl --user restart $s; sleep 0.5
   systemctl --user is-active -q $s && ok "$s" || bad "$s — journalctl --user -u $s -n 20"
 done

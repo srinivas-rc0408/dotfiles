@@ -1,6 +1,6 @@
 configuration {
     drun-use-desktop-cache: true;
-    drun-reload-desktop-cache: false;
+    drun-reload-desktop-cache: true;
     modi: "drun";
     show-icons: true;
     icon-theme: "Papirus-Dark";

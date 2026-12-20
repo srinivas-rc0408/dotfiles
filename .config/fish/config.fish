@@ -1,5 +1,5 @@
 # PATH
-set -gx PATH /home/superior/.local/bin /usr/local/bin /usr/bin /bin /usr/local/sbin /usr/bin/site_perl /usr/bin/vendor_perl /usr/bin/core_perl
+set -gx PATH $HOME/.local/bin /usr/local/bin /usr/bin /bin /usr/local/sbin /usr/bin/site_perl /usr/bin/vendor_perl /usr/bin/core_perl
 
 if status is-interactive
 
@@ -130,10 +130,10 @@ alias vpn-off="warp-cli disconnect"
 alias vpn-status="warp-cli status"
 
 # opencode
-fish_add_path /home/superior/.opencode/bin
+fish_add_path $HOME/.opencode/bin
 
 # ollama
-set -x OLLAMA_MODELS /home/superior/.ollama/models
+set -x OLLAMA_MODELS $HOME/.ollama/models
 
 # bun
 set --export BUN_INSTALL "$HOME/.bun"

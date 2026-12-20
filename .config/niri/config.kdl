@@ -402,6 +402,8 @@ window-rule {
 binds {
     XF86Launch5 hotkey-overlay-title=null { spawn "~/.local/bin/s10-dash-close"; }
     Alt+Space repeat=false hotkey-overlay-title="Dashboard" { spawn "~/.local/bin/s10-dash-toggle"; }
+    Mod+Ctrl+Space repeat=false hotkey-overlay-title="Desktop widgets" { spawn "~/.local/bin/s10-widgets" "--catalog"; }
+    Mod+Ctrl+Shift+Space repeat=false hotkey-overlay-title="Show or hide desktop widgets" { spawn "~/.local/bin/s10-widgets" "--toggle"; }
     Mod+Space repeat=false hotkey-overlay-title="Dashboard" { spawn "~/.local/bin/s10-dash-toggle"; }
     Ctrl+Mod+Alt+M hotkey-overlay-title="Visualizer on/off" { spawn "~/.local/bin/viz-toggle"; }
     // ── launch ───────────────────────────────────────────
@@ -610,3 +612,15 @@ spawn-at-startup "systemctl" "--user" "restart" "s10-eyes"
 
 // resident terminal: makes every new terminal window instant
 spawn-at-startup "ghostty" "--initial-window=false"
+
+// Desktop cards stay behind normal windows; widget catalog floats above them.
+window-rule {
+    match app-id="^dev[.]s10[.]widgets$"
+    open-floating true
+    geometry-corner-radius 18
+    clip-to-geometry true
+    default-floating-position x=0 y=50 relative-to="top"
+    default-column-width { fixed 860; }
+}
+
+spawn-at-startup "systemctl" "--user" "start" "s10-widgets.service"

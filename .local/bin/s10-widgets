@@ -1,0 +1,500 @@
+#!/usr/bin/python3
+"""S10 desktop widgets: one GTK process, native Wayland layer surfaces."""
+import argparse
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import threading
+import gi
+gi.require_foreign("cairo")
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell as Layer, Pango
+
+HOME = Path.home()
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
+STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "s10-widgets" / "layout.json"
+STYLE = CONFIG / "s10-widgets/style.css"
+if not STYLE.exists():
+    STYLE = Path(__file__).resolve().parents[2] / ".config/s10-widgets/style.css"
+CATALOG = {
+    "clock": ("Clock", "Local time and date", 270, 116),
+    "system": ("System", "CPU and memory usage", 270, 151),
+    "calendar": ("Calendar", "Month view and today", 264, 240),
+    "battery": ("Battery", "Charge level and power status", 244, 116),
+    "media": ("Now playing", "Music and playback controls (MPRIS)", 294, 153),
+    "search": ("Search", "Open the searchable app launcher", 270, 108),
+    "storage": ("Storage", "Free space on your home filesystem", 270, 112),
+    "note": ("Note", "A personal desktop sticky note", 270, 139),
+}
+DEFAULT = {"clock": {"x": .025, "y": .035}, "system": {"x": .025, "y": .23}}
+def clamp(value):
+    return max(0., min(1., float(value)))
+
+def load_state():
+    try:
+        raw = json.loads(STATE.read_text())
+        if not isinstance(raw, dict) or not isinstance(raw.get("widgets"), dict):
+            raise ValueError("invalid layout")
+        widgets = {}
+        for key, value in raw["widgets"].items():
+            if key in CATALOG:
+                try:
+                    widgets[key] = {"x": clamp(value["x"]), "y": clamp(value["y"])}
+                except (TypeError, ValueError, KeyError):
+                    continue
+        return widgets, str(raw.get("note", ""))[:500], bool(raw.get("hidden", False))
+    except (OSError, ValueError, TypeError):
+        return {k: v.copy() for k, v in DEFAULT.items()}, "", False
+
+def save_state(widgets, note, hidden):
+    STATE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    with tmp.open("w") as handle:
+        json.dump({"widgets": widgets, "note": note, "hidden": hidden}, handle, indent=2)
+    os.chmod(tmp, 0o600)
+    tmp.replace(STATE)
+
+def label(value, css):
+    item = Gtk.Label(label=value, xalign=0)
+    item.get_style_context().add_class(css)
+    item.set_ellipsize(Pango.EllipsizeMode.END)
+    return item
+
+def box(vertical=True, spacing=7):
+    return Gtk.Box(orientation=Gtk.Orientation.VERTICAL if vertical else Gtk.Orientation.HORIZONTAL, spacing=spacing)
+
+def button(title, action):
+    item = Gtk.Button(label=title)
+    item.connect("clicked", lambda *_: action())
+    return item
+
+def run(*args):
+    try:
+        subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        print(e, flush=True)
+
+def cpu_snapshot():
+    with open("/proc/stat") as handle:
+        v = list(map(int, handle.readline().split()[1:9]))
+    return sum(v), v[3] + v[4]
+
+def memory():
+    values = {}
+    with open("/proc/meminfo") as handle:
+        for line in handle:
+            key, value = line.split(":", 1)
+            values[key] = int(value.split()[0])
+    return 1 - values["MemAvailable"] / values["MemTotal"]
+
+def battery():
+    for path in sorted(Path("/sys/class/power_supply").glob("*")):
+        try:
+            if (path / "type").read_text().strip() == "Battery":
+                return int((path / "capacity").read_text()), (path / "status").read_text().strip()
+        except (OSError, ValueError):
+            continue
+    return None, "No battery detected"
+
+def media_info():
+    try:
+        p = subprocess.run(["playerctl", "metadata", "--format", "{{title}}\n{{artist}}\n{{status}}"],
+                           capture_output=True, text=True, timeout=2, check=True)
+        parts = p.stdout.strip().split("\n")
+        return (parts + [""] * 3)[:3]
+    except (OSError, subprocess.SubprocessError):
+        return "Nothing playing", "Open a music player", ""
+
+class Card:
+    def __init__(self, app, key):
+        self.app, self.key = app, key
+        name, _, self.width, self.height = CATALOG[key]
+        self.win = Gtk.Window()
+        self.win.set_decorated(False)
+        self.win.set_resizable(False)
+        self.win.set_accept_focus(False)
+        self.win.get_style_context().add_class("s10-widget")
+        Layer.init_for_window(self.win)
+        Layer.set_namespace(self.win, "s10-widget")
+        Layer.set_layer(self.win, Layer.Layer.BOTTOM)
+        Layer.set_exclusive_zone(self.win, -1)
+        Layer.set_anchor(self.win, Layer.Edge.TOP, True)
+        Layer.set_anchor(self.win, Layer.Edge.LEFT, True)
+        visual = self.win.get_screen().get_rgba_visual()
+        if visual:
+            self.win.set_visual(visual)
+        self.body = box()
+        self.body.get_style_context().add_class("s10-card")
+        self.win.add(self.body)
+        self.body.set_size_request(self.width, self.height)
+        self.body.pack_start(label(name.upper(), "s10-cap"), False, False, 0)
+        self.values = []
+        self.last_cpu = None
+        if key == "clock":
+            self.add_value("—", "s10-clock")
+            self.add_value("", "s10-muted")
+        elif key in ("system", "battery", "storage"):
+            for name in (("CPU", "Memory") if key == "system" else ("Charge",) if key == "battery" else ("Home",)):
+                self.add_meter(name)
+        elif key == "calendar":
+            self.cal = Gtk.Calendar()
+            self.cal.set_display_options(Gtk.CalendarDisplayOptions.SHOW_HEADING | Gtk.CalendarDisplayOptions.SHOW_DAY_NAMES)
+            self.body.pack_start(self.cal, True, True, 0)
+        elif key == "media":
+            self.add_value("Nothing playing", "s10-value")
+            self.add_value("Open a music player", "s10-muted")
+            row = box(False, 5)
+            for title, cmd in (("◀", "previous"), ("Play / Pause", "play-pause"), ("▶", "next")):
+                row.pack_start(button(title, lambda cmd=cmd: run("playerctl", cmd)), True, True, 0)
+            self.body.pack_start(row, False, False, 0)
+        elif key == "search":
+            self.body.pack_start(button("⌕  Search applications", lambda: run(str(HOME / ".local/bin/launcher"))), True, True, 0)
+        elif key == "note":
+            self.add_value(app.note or "Write a note in Widgets.", "s10-body")
+            self.values[0].set_ellipsize(Pango.EllipsizeMode.NONE)
+            self.values[0].set_line_wrap(True)
+            self.values[0].set_max_width_chars(29)
+            self.values[0].set_lines(4)
+            self.values[0].set_ellipsize(Pango.EllipsizeMode.END)
+            self.body.pack_start(button("Edit note", app.open_manager), False, False, 0)
+        self.win.connect("size-allocate", lambda *_: self.position())
+        self.position()
+        self.win.show_all()
+        self.update()
+
+    def add_value(self, value, css):
+        item = label(value, css)
+        self.body.pack_start(item, False, False, 0)
+        self.values.append(item)
+
+    def add_meter(self, title):
+        item = label(title, "s10-muted")
+        meter = Gtk.ProgressBar()
+        self.body.pack_start(item, False, False, 0)
+        self.body.pack_start(meter, False, False, 0)
+        self.values.append((item, meter))
+
+    def meter(self, index, text, value):
+        item, meter = self.values[index]
+        item.set_text(text)
+        meter.set_fraction(clamp(value))
+
+    def position(self):
+        display = Gdk.Display.get_default()
+        monitor = display.get_primary_monitor() or display.get_monitor(0)
+        if not monitor:
+            return
+        if Layer.get_monitor(self.win) != monitor:
+            Layer.set_monitor(self.win, monitor)
+        geom = monitor.get_geometry()
+        w, h = self.win.get_size()
+        pos = self.app.widgets[self.key]
+        x = 12 + int(pos["x"] * max(0, geom.width - max(w, self.width) - 24))
+        y = 48 + int(pos["y"] * max(0, geom.height - max(h, self.height) - 64))
+        if Layer.get_margin(self.win, Layer.Edge.LEFT) != x:
+            Layer.set_margin(self.win, Layer.Edge.LEFT, x)
+        if Layer.get_margin(self.win, Layer.Edge.TOP) != y:
+            Layer.set_margin(self.win, Layer.Edge.TOP, y)
+
+    def update(self):
+        key = self.key
+        try:
+            if key == "clock":
+                now = dt.datetime.now()
+                self.values[0].set_text(now.strftime("%H:%M"))
+                self.values[1].set_text(now.strftime("%A, %d %B"))
+            elif key == "system":
+                cpu = cpu_snapshot()
+                if self.last_cpu and cpu[0] > self.last_cpu[0]:
+                    used = 1 - (cpu[1] - self.last_cpu[1]) / (cpu[0] - self.last_cpu[0])
+                    self.meter(0, f"CPU   {used:.0%}", used)
+                self.last_cpu = cpu
+                mem = memory()
+                self.meter(1, f"Memory   {mem:.0%}", mem)
+            elif key == "battery":
+                charge, status = battery()
+                self.meter(0, status if charge is None else f"{charge}%  ·  {status}", (charge or 0) / 100)
+            elif key == "storage":
+                disk = shutil.disk_usage(HOME)
+                self.meter(0, f"{disk.free / 2**30:.1f} GiB free", disk.used / disk.total)
+            elif key == "note":
+                self.values[0].set_text(self.app.note or "Write a note in Widgets.")
+        except (OSError, ValueError, KeyError) as e:
+            print(f"{key}: {e}", flush=True)
+
+class Widgets(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="dev.s10.widgets", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.widgets, self.note, self.hidden = load_state()
+        self.cards = {}
+        self.manager = None
+        self.selected = None
+        self.drag = None
+        self.media_pending = False
+        self.tick_count = 0
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        self.hold()
+        provider = Gtk.CssProvider()
+        provider.load_from_path(str(STYLE))
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.refresh()
+        GLib.timeout_add_seconds(5, self.tick)
+        Gdk.Screen.get_default().connect("monitors-changed", lambda *_: self.reposition())
+
+    def do_command_line(self, line):
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument("--daemon", action="store_true")
+        parser.add_argument("--catalog", action="store_true")
+        parser.add_argument("--toggle", action="store_true")
+        parser.add_argument("--quit", action="store_true")
+        try:
+            args = parser.parse_args(line.get_arguments()[1:])
+        except SystemExit as e:
+            return int(e.code)
+        if args.quit:
+            self.quit()
+        elif args.toggle:
+            self.hidden = not self.hidden
+            self.changed()
+        elif args.catalog or not args.daemon:
+            self.open_manager()
+        return 0
+
+    def changed(self):
+        try:
+            save_state(self.widgets, self.note, self.hidden)
+        except OSError as e:
+            print(f"Could not save layout: {e}", flush=True)
+        self.refresh()
+        if self.manager:
+            self.canvas.queue_draw()
+            self.visibility.set_label("Show widgets" if self.hidden else "Hide widgets")
+
+    def refresh(self):
+        active = set() if self.hidden else set(self.widgets)
+        for key in set(self.cards) - active:
+            self.cards.pop(key).win.destroy()
+        if active and not Layer.is_supported():
+            print("Desktop widgets require a Wayland compositor supporting layer-shell.", flush=True)
+            return
+        for key in self.widgets:
+            if key in active and key not in self.cards:
+                self.cards[key] = Card(self, key)
+        self.reposition()
+
+    def reposition(self):
+        for card in self.cards.values():
+            card.position()
+
+    def tick(self):
+        self.tick_count += 1
+        for key, card in self.cards.items():
+            if key in ("clock", "system") or self.tick_count % 3 == 0:
+                card.update()
+        if "media" in self.cards and not self.media_pending:
+            self.media_pending = True
+            def worker():
+                result = media_info()
+                GLib.idle_add(self.update_media, result)
+            threading.Thread(target=worker, daemon=True).start()
+        return True
+
+    def update_media(self, result):
+        self.media_pending = False
+        if "media" in self.cards:
+            card = self.cards["media"]
+            card.values[0].set_text(result[0] or "Untitled")
+            card.values[1].set_text(result[1] or result[2] or "Music")
+        return False
+
+    def toggle_widget(self, key, enabled):
+        if enabled:
+            if key not in self.widgets:
+                slots = [(x, y) for x in (.025, .50, .975) for y in (.035, .36, .75)]
+                x, y = next(((x, y) for x, y in slots if not any(abs(x-p["x"]) < .15 and abs(y-p["y"]) < .18 for p in self.widgets.values())), (.5, .5))
+                self.widgets[key] = {"x": x, "y": y}
+            self.selected = key
+            self.hidden = False
+        else:
+            self.widgets.pop(key, None)
+            if self.selected == key:
+                self.selected = None
+        self.changed()
+
+    def open_manager(self):
+        if self.manager:
+            self.manager.present()
+            return
+        win = Gtk.ApplicationWindow(application=self)
+        self.manager = win
+        win.set_title("S10 Widgets")
+        win.set_default_size(860, 560)
+        win.get_style_context().add_class("s10-manager")
+        win.connect("destroy", lambda *_: setattr(self, "manager", None))
+        root = box(spacing=14)
+        root.set_border_width(20)
+        win.add(root)
+        header = box(False)
+        header.pack_start(label("Desktop widgets", "s10-heading"), True, True, 0)
+        self.visibility = button("Show widgets" if self.hidden else "Hide widgets", self.toggle_visibility)
+        header.pack_end(self.visibility, False, False, 0)
+        root.pack_start(header, False, False, 0)
+        content = box(False, 18)
+        root.pack_start(content, True, True, 0)
+        left = box(spacing=10)
+        left.set_size_request(260, -1)
+        content.pack_start(left, False, False, 0)
+        search = Gtk.SearchEntry()
+        search.set_placeholder_text("Find a widget")
+        left.pack_start(search, False, False, 0)
+        listing = Gtk.ListBox()
+        listing.set_selection_mode(Gtk.SelectionMode.NONE)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.add(listing)
+        left.pack_start(scroll, True, True, 0)
+        rows = {}
+        for key, (name, desc, _, _) in CATALOG.items():
+            row = Gtk.ListBoxRow()
+            line = box(False, 5)
+            title = box(spacing=2)
+            title.pack_start(label(name, "s10-body"), False, False, 0)
+            sub = label(desc, "s10-muted")
+            sub.set_line_wrap(True)
+            sub.set_max_width_chars(24)
+            title.pack_start(sub, False, False, 0)
+            line.pack_start(title, True, True, 0)
+            toggle = Gtk.Switch()
+            toggle.set_valign(Gtk.Align.CENTER)
+            toggle.set_active(key in self.widgets)
+            toggle.connect("notify::active", lambda switch, _, k=key: self.toggle_widget(k, switch.get_active()))
+            line.pack_end(toggle, False, False, 0)
+            row.add(line)
+            listing.add(row)
+            rows[key] = row
+        listing.set_filter_func(lambda row: search.get_text().casefold() in next(" ".join(CATALOG[k][:2]).casefold() for k,v in rows.items() if v == row))
+        search.connect("search-changed", lambda *_: listing.invalidate_filter())
+        right = box(spacing=10)
+        content.pack_start(right, True, True, 0)
+        right.pack_start(label("Arrange on the primary display", "s10-body"), False, False, 0)
+        right.pack_start(label("Drag cards in the preview. Positions are saved automatically.", "s10-muted"), False, False, 0)
+        self.canvas = Gtk.DrawingArea()
+        self.canvas.get_style_context().add_class("s10-canvas")
+        self.canvas.set_size_request(360, 240)
+        self.canvas.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.POINTER_MOTION_MASK)
+        self.canvas.connect("draw", self.draw)
+        self.canvas.connect("button-press-event", self.press)
+        self.canvas.connect("motion-notify-event", self.motion)
+        self.canvas.connect("button-release-event", self.release)
+        right.pack_start(self.canvas, True, True, 0)
+        actions = box(False, 5)
+        for title, dx, dy in (("←", -.025, 0), ("↑", 0, -.025), ("↓", 0, .025), ("→", .025, 0)):
+            actions.pack_start(button(title, lambda dx=dx,dy=dy: self.nudge(dx,dy)), False, False, 0)
+        right.pack_start(actions, False, False, 0)
+        right.pack_start(label("Sticky note", "s10-cap"), False, False, 0)
+        note = Gtk.Entry()
+        note.set_max_length(500)
+        note.set_placeholder_text("Write a short note")
+        note.set_text(self.note)
+        def save_note(*_):
+            self.note = note.get_text()
+            self.changed()
+            if "note" in self.cards:
+                self.cards["note"].update()
+        note.connect("activate", save_note)
+        row = box(False)
+        row.pack_start(note, True, True, 0)
+        row.pack_start(button("Save", save_note), False, False, 0)
+        right.pack_start(row, False, False, 0)
+        win.show_all()
+        search.grab_focus()
+
+    def toggle_visibility(self):
+        self.hidden = not self.hidden
+        self.changed()
+
+    def rect(self, key):
+        a = self.canvas.get_allocation()
+        display = Gdk.Display.get_default()
+        monitor = display.get_primary_monitor() or display.get_monitor(0)
+        geom = monitor.get_geometry()
+        w, h = CATALOG[key][2:]
+        rw = max(52, min(a.width - 16, w / geom.width * (a.width - 16)))
+        rh = max(30, min(a.height - 16, h / geom.height * (a.height - 16)))
+        p = self.widgets[key]
+        return 8 + p["x"] * (a.width - 16 - rw), 8 + p["y"] * (a.height - 16 - rh), rw, rh
+
+    def draw(self, widget, cr):
+        a = widget.get_allocation()
+        cr.set_source_rgb(.045, .05, .07)
+        cr.paint()
+        cr.set_source_rgb(.14, .17, .21)
+        for x in range(12, a.width, 24):
+            for y in range(12, a.height, 24):
+                cr.arc(x, y, .65, 0, 6.283)
+                cr.fill()
+        for key in self.widgets:
+            x, y, w, h = self.rect(key)
+            cr.set_source_rgb(.16, .25, .25) if key == self.selected else cr.set_source_rgb(.17, .19, .24)
+            cr.rectangle(x, y, w, h)
+            cr.fill_preserve()
+            cr.set_source_rgb(.53, .87, .80) if key == self.selected else cr.set_source_rgb(.35, .39, .45)
+            cr.stroke()
+            cr.set_source_rgb(.95, .96, .97)
+            cr.set_font_size(10)
+            cr.save()
+            cr.rectangle(x, y, w, h)
+            cr.clip()
+            cr.move_to(x+5, y+15)
+            cr.show_text(CATALOG[key][0])
+            cr.restore()
+        return False
+
+    def press(self, _, event):
+        if event.button != 1:
+            return False
+        for key in reversed(list(self.widgets)):
+            x,y,w,h = self.rect(key)
+            if x <= event.x <= x+w and y <= event.y <= y+h:
+                self.selected = key
+                self.drag = (key, event.x-x, event.y-y)
+                self.canvas.queue_draw()
+                return True
+        return False
+
+    def motion(self, _, event):
+        if not self.drag:
+            return False
+        key, dx, dy = self.drag
+        _,_,w,h = self.rect(key)
+        a = self.canvas.get_allocation()
+        self.widgets[key] = {"x": clamp((event.x-dx-8)/max(1,a.width-16-w)),
+                             "y": clamp((event.y-dy-8)/max(1,a.height-16-h))}
+        self.canvas.queue_draw()
+        if key in self.cards:
+            self.cards[key].position()
+        return True
+
+    def release(self, _, event):
+        if self.drag:
+            self.drag = None
+            self.changed()
+        return True
+
+    def nudge(self, dx, dy):
+        if self.selected in self.widgets:
+            pos = self.widgets[self.selected]
+            pos.update(x=clamp(pos["x"] + dx), y=clamp(pos["y"] + dy))
+            self.changed()
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(Widgets().run(sys.argv))

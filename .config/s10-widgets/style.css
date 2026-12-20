@@ -1,0 +1,29 @@
+window.s10-widget { background: transparent; color: #f7f7f9; }
+.s10-card {
+  background-color: rgba(17, 19, 24, .91);
+  border: 1px solid rgba(255,255,255,.16);
+  border-radius: 19px; padding: 15px 17px;
+}
+.s10-card:hover { border-color: rgba(255,255,255,.35); }
+.s10-cap { color: #b0b7c6; font-size: 10px; font-weight: 700; letter-spacing: 1px; }
+.s10-clock { font-size: 38px; font-weight: 300; color: #fff; }
+.s10-value { font-size: 22px; font-weight: 600; color: #f9fafb; }
+.s10-muted { color: #b0b7c6; font-size: 12px; }
+.s10-body { color: #f3f4f6; font-size: 13px; }
+.s10-card button, .s10-manager button {
+  background-image: none; background-color: rgba(255,255,255,.08);
+  color: #fff; border: 1px solid rgba(255,255,255,.10);
+  border-radius: 10px; box-shadow: none; padding: 6px 10px;
+  transition: background-color 140ms ease;
+}
+.s10-card button:hover, .s10-manager button:hover { background-color: rgba(255,255,255,.20); }
+.s10-card button:active, .s10-manager button:active { background-color: rgba(126,218,196,.30); }
+.s10-card progressbar trough { background: #343942; border: none; border-radius: 5px; min-height: 5px; }
+.s10-card progressbar progress { background: #8fdfcc; border: none; border-radius: 5px; min-height: 5px; }
+.s10-manager { background: #15171c; color: #f5f5f7; }
+.s10-manager entry, .s10-manager textview { background-color: #23262e; color: #fff; border-radius: 9px; }
+.s10-manager .s10-heading { font-size: 24px; font-weight: 600; }
+.s10-manager list { background: transparent; }
+.s10-manager row { border-bottom: 1px solid #2d303a; padding: 6px; }
+.s10-manager row:selected { background-color: #293d3c; }
+.s10-manager .s10-canvas { background: #0b0c10; border-radius: 12px; }
