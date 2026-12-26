@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import threading
+import time
 import gi
 gi.require_foreign("cairo")
 
@@ -16,6 +17,7 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("GtkLayerShell", "0.1")
 from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell as Layer, Pango
 
+APP_ID = "dev.s10.widgets"
 HOME = Path.home()
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
 STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "s10-widgets" / "layout.json"
@@ -132,7 +134,7 @@ class Card:
         self.body = box()
         self.body.get_style_context().add_class("s10-card")
         self.win.add(self.body)
-        self.body.set_size_request(self.width, self.height)
+        self.body.set_size_request(self.width, -1)
         self.body.pack_start(label(name.upper(), "s10-cap"), False, False, 0)
         self.values = []
         self.last_cpu = None
@@ -144,13 +146,14 @@ class Card:
                 self.add_meter(name)
         elif key == "calendar":
             self.cal = Gtk.Calendar()
+            self.cal_day = dt.date.today()
             self.cal.set_display_options(Gtk.CalendarDisplayOptions.SHOW_HEADING | Gtk.CalendarDisplayOptions.SHOW_DAY_NAMES)
             self.body.pack_start(self.cal, True, True, 0)
         elif key == "media":
             self.add_value("Nothing playing", "s10-value")
             self.add_value("Open a music player", "s10-muted")
             row = box(False, 5)
-            for title, cmd in (("◀", "previous"), ("Play / Pause", "play-pause"), ("▶", "next")):
+            for title, cmd in (("⏮", "previous"), ("⏯", "play-pause"), ("⏭", "next")):
                 row.pack_start(button(title, lambda cmd=cmd: run("playerctl", cmd)), True, True, 0)
             self.body.pack_start(row, False, False, 0)
         elif key == "search":
@@ -223,6 +226,12 @@ class Card:
             elif key == "storage":
                 disk = shutil.disk_usage(HOME)
                 self.meter(0, f"{disk.free / 2**30:.1f} GiB free", disk.used / disk.total)
+            elif key == "calendar":
+                today = dt.date.today()
+                if today != self.cal_day:
+                    self.cal_day = today
+                    self.cal.select_month(today.month - 1, today.year)
+                    self.cal.select_day(today.day)
             elif key == "note":
                 self.values[0].set_text(self.app.note or "Write a note in Widgets.")
         except (OSError, ValueError, KeyError) as e:
@@ -230,7 +239,7 @@ class Card:
 
 class Widgets(Gtk.Application):
     def __init__(self):
-        super().__init__(application_id="dev.s10.widgets", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
         self.widgets, self.note, self.hidden = load_state()
         self.cards = {}
         self.manager = None
@@ -247,6 +256,7 @@ class Widgets(Gtk.Application):
         Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         self.refresh()
         GLib.timeout_add_seconds(5, self.tick)
+        self.schedule_clock()
         Gdk.Screen.get_default().connect("monitors-changed", lambda *_: self.reposition())
 
     def do_command_line(self, line):
@@ -294,10 +304,24 @@ class Widgets(Gtk.Application):
         for card in self.cards.values():
             card.position()
 
+    def schedule_clock(self):
+        now = dt.datetime.now()
+        delay = 60_000 - (now.second * 1000 + now.microsecond // 1000) + 50
+        GLib.timeout_add(delay, self.clock_tick)
+
+    def clock_tick(self):
+        for key in ("clock", "calendar"):
+            if key in self.cards:
+                self.cards[key].update()
+        self.schedule_clock()
+        return False
+
     def tick(self):
         self.tick_count += 1
         for key, card in self.cards.items():
-            if key in ("clock", "system") or self.tick_count % 3 == 0:
+            if key in ("clock", "calendar"):
+                continue
+            if key == "system" or self.tick_count % 3 == 0:
                 card.update()
         if "media" in self.cards and not self.media_pending:
             self.media_pending = True
@@ -312,7 +336,8 @@ class Widgets(Gtk.Application):
         if "media" in self.cards:
             card = self.cards["media"]
             card.values[0].set_text(result[0] or "Untitled")
-            card.values[1].set_text(result[1] or result[2] or "Music")
+            status = {"Playing": "▶ ", "Paused": "❚❚ "}.get(result[2], "")
+            card.values[1].set_text(status + (result[1] or "Music"))
         return False
 
     def toggle_widget(self, key, enabled):
@@ -425,7 +450,9 @@ class Widgets(Gtk.Application):
         a = self.canvas.get_allocation()
         display = Gdk.Display.get_default()
         monitor = display.get_primary_monitor() or display.get_monitor(0)
-        geom = monitor.get_geometry()
+        geom = monitor.get_geometry() if monitor else Gdk.Rectangle()
+        if not monitor:
+            geom.width, geom.height = 1920, 1080
         w, h = CATALOG[key][2:]
         rw = max(52, min(a.width - 16, w / geom.width * (a.width - 16)))
         rh = max(30, min(a.height - 16, h / geom.height * (a.height - 16)))
@@ -434,19 +461,19 @@ class Widgets(Gtk.Application):
 
     def draw(self, widget, cr):
         a = widget.get_allocation()
-        cr.set_source_rgb(.045, .05, .07)
+        cr.set_source_rgb(.04, .04, .05)
         cr.paint()
-        cr.set_source_rgb(.14, .17, .21)
+        cr.set_source_rgb(.16, .16, .18)
         for x in range(12, a.width, 24):
             for y in range(12, a.height, 24):
                 cr.arc(x, y, .65, 0, 6.283)
                 cr.fill()
         for key in self.widgets:
             x, y, w, h = self.rect(key)
-            cr.set_source_rgb(.16, .25, .25) if key == self.selected else cr.set_source_rgb(.17, .19, .24)
+            cr.set_source_rgb(.22, .22, .24) if key == self.selected else cr.set_source_rgb(.13, .13, .15)
             cr.rectangle(x, y, w, h)
             cr.fill_preserve()
-            cr.set_source_rgb(.53, .87, .80) if key == self.selected else cr.set_source_rgb(.35, .39, .45)
+            cr.set_source_rgb(.96, .96, .97) if key == self.selected else cr.set_source_rgb(.32, .32, .35)
             cr.stroke()
             cr.set_source_rgb(.95, .96, .97)
             cr.set_font_size(10)
@@ -495,6 +522,26 @@ class Widgets(Gtk.Application):
             pos.update(x=clamp(pos["x"] + dx), y=clamp(pos["y"] + dy))
             self.changed()
 
+def ensure_service():
+    """Route every launch through the systemd service so it stays supervised."""
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        owned = lambda: bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                      "NameHasOwner", GLib.Variant("(s)", (APP_ID,)), GLib.VariantType("(b)"),
+                                      Gio.DBusCallFlags.NONE, 1000, None).unpack()[0]
+        if owned():
+            return
+        subprocess.run(["systemctl", "--user", "start", "s10-widgets.service"], timeout=5,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(30):
+            if owned():
+                return
+            time.sleep(0.1)
+    except (GLib.Error, OSError, subprocess.SubprocessError):
+        pass
+
 if __name__ == "__main__":
     import sys
+    if "--daemon" not in sys.argv[1:]:
+        ensure_service()
     sys.exit(Widgets().run(sys.argv))

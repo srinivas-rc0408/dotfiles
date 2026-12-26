@@ -613,6 +613,16 @@ spawn-at-startup "systemctl" "--user" "restart" "s10-eyes"
 // resident terminal: makes every new terminal window instant
 spawn-at-startup "ghostty" "--initial-window=false"
 
+// Desktop cards: frosted glass behind the card, rounded to match the CSS radius.
+layer-rule {
+    match namespace="^s10-widget$"
+    geometry-corner-radius 20
+    background-effect {
+        blur true
+        xray false
+    }
+}
+
 // Desktop cards stay behind normal windows; widget catalog floats above them.
 window-rule {
     match app-id="^dev[.]s10[.]widgets$"

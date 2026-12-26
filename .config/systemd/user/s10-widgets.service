@@ -1,14 +1,14 @@
 [Unit]
 Description=S10 desktop widgets
 PartOf=graphical-session.target
-After=graphical-session-pre.target
+After=graphical-session.target
 StartLimitIntervalSec=60
 StartLimitBurst=3
 
 [Service]
 Environment=GDK_BACKEND=wayland
 ExecStart=/usr/bin/python3 %h/.local/bin/s10-widgets --daemon
-Restart=on-failure
+Restart=always
 RestartSec=2
 
 [Install]
