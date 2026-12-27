@@ -33,6 +33,7 @@ class Layout:
         self.wins = {}   # id -> window dict
         self.last = {}   # workspace id -> column count already balanced
         self.focused = None
+        self.pending = None   # (pair window ids, give-up time): show the pair once the apps have resized
 
     def apply(self, ev):
         """Update state from one event. Return True if column layout may have changed."""
@@ -88,19 +89,43 @@ class Layout:
             for i, wid in enumerate(ordered):
                 alone = i == n - 1 and n % 2 == 1
                 set_width(wid, "100%" if alone else "50%")
-            self.show_pair(ordered)
+            self.queue_pair(ordered)
 
-    def show_pair(self, ordered):
+    def queue_pair(self, ordered):
         """niri keeps the old scroll offset after a resize, so a fresh pair can sit half off-screen.
-        Touch the partner first, then the focused window: niri scrolls until both are fully visible."""
+        The resize only lands once each app redraws at the new size, so wait for that first."""
         if self.focused not in ordered:
             return
         i = ordered.index(self.focused)
         partner = i - 1 if i % 2 else i + 1
         if partner >= len(ordered):
             return                                   # unpaired full-width window: already fills the view
-        focus(ordered[partner])
-        focus(self.focused)
+        pair = (ordered[partner], self.focused)
+        widths = {wid: self.width(wid) for wid in pair}
+        self.pending = (pair, widths, time.monotonic() + 0.6)
+
+    def width(self, wid):
+        size = (self.wins.get(wid, {}).get("layout") or {}).get("tile_size")
+        return round(size[0]) if size else None
+
+    def pair_ready(self):
+        """True once both windows report a new width (resize done) or the wait ran out."""
+        pair, before, give_up = self.pending
+        if any(wid not in self.wins for wid in pair):
+            self.pending = None
+            return False
+        resized = all(self.width(wid) is not None and self.width(wid) != before[wid] for wid in pair)
+        return resized or time.monotonic() >= give_up
+
+    def show_pending(self):
+        """Touch the partner, then the window you opened: niri scrolls until both are fully visible."""
+        pair, _, _ = self.pending
+        self.pending = None
+        partner, mine = pair
+        if self.focused != mine:
+            return                                   # you moved on meanwhile: leave the view alone
+        focus(partner)
+        focus(mine)
 
 def run_stream(layout):
     """Read events on a thread into a queue: a burst arriving in one chunk is never stranded
@@ -117,20 +142,25 @@ def run_stream(layout):
     due = None
     try:
         while True:
-            timeout = None if due is None else max(0.0, due - time.monotonic())
+            waits = [t for t in (due, layout.pending and layout.pending[2]) if t]
+            timeout = max(0.0, min(waits) - time.monotonic()) if waits else None
             try:
                 line = q.get(timeout=timeout)
             except queue.Empty:
-                due = None
-                layout.rebalance()
-                continue
+                line = ""
             if line is None:
                 return                              # niri stream ended
-            try:
-                if layout.apply(json.loads(line)) and due is None:
-                    due = time.monotonic() + DEBOUNCE
-            except (ValueError, KeyError, TypeError):
-                continue
+            if line:
+                try:
+                    if layout.apply(json.loads(line)) and due is None:
+                        due = time.monotonic() + DEBOUNCE
+                except (ValueError, KeyError, TypeError):
+                    pass
+            if due is not None and time.monotonic() >= due:
+                due = None
+                layout.rebalance()
+            if layout.pending and layout.pair_ready():
+                layout.show_pending()
     finally:
         proc.kill()
 
