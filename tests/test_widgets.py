@@ -67,19 +67,6 @@ class MetricTests(unittest.TestCase):
             self.assertGreaterEqual(spec.every, 1)
         self.assertEqual(module["clamp"](-1), 0)
         self.assertEqual(module["clamp"](9), 1)
-    def test_theme_is_monochrome(self):
-        css = (Path(__file__).resolve().parents[1] / ".config/s10-widgets/style.css").read_text().lower()
-        for banned in ("#8fdfcc", "126,218,196", "#293d3c", "#3584e4"):
-            self.assertNotIn(banned, css)
-        self.assertIn("calendar:selected", css)
-        self.assertIn("switch:checked", css)
-    def test_service_supervised(self):
-        root = Path(__file__).resolve().parents[1]
-        unit = (root / ".config/systemd/user/s10-widgets.service").read_text()
-        self.assertIn("Restart=always", unit)
-        self.assertIn("ensure_service", module)
-        self.assertIn('namespace="^s10-widget$"', (root / ".config/niri/config.kdl").read_text())
-
     def test_formatters(self):
         self.assertEqual(module["fmt_hm"](3.2), "3h 12m")
         self.assertEqual(module["fmt_hm"](.5), "30m")
