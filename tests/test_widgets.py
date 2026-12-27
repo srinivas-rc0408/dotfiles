@@ -253,11 +253,12 @@ class AutosplitTests(unittest.TestCase):
     def test_burst_in_one_chunk_splits_two_windows(self):
         import json, os, subprocess, sys, textwrap
         with tempfile.TemporaryDirectory() as tmp:
-            w = lambda i, c: {"id": i, "workspace_id": 1, "is_floating": False,
+            w = lambda i, c: {"id": i, "workspace_id": 1, "is_floating": False, "is_focused": i == 2,
                               "layout": {"pos_in_scrolling_layout": [c, 1]}}
             burst = "".join(json.dumps(e) + "\n" for e in (
                 {"WindowsChanged": {"windows": [w(1, 1)]}},
-                {"WindowOpenedOrChanged": {"window": w(2, 2)}}))
+                {"WindowOpenedOrChanged": {"window": w(2, 2)}},
+                {"WindowFocusChanged": {"id": 2}}))
             Path(tmp, "burst").write_text(burst)
             fake = Path(tmp, "niri")
             fake.write_text(textwrap.dedent(f"""\
@@ -275,6 +276,9 @@ class AutosplitTests(unittest.TestCase):
             actions = Path(tmp, "actions").read_text().split("\n")
             self.assertIn("msg action set-window-width --id 1 50%", actions)
             self.assertIn("msg action set-window-width --id 2 50%", actions)
+            # both halves brought on screen, focus ends on the new window
+            focus = [a for a in actions if "focus-window" in a]
+            self.assertEqual(focus, ["msg action focus-window --id 1", "msg action focus-window --id 2"])
 
 
 if __name__ == "__main__":

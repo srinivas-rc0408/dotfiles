@@ -23,18 +23,30 @@ def set_width(wid, width):
     subprocess.run(["niri", "msg", "action", "set-window-width", "--id", str(wid), width],
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
 
+def focus(wid):
+    subprocess.run(["niri", "msg", "action", "focus-window", "--id", str(wid)],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+
+
 class Layout:
     def __init__(self):
         self.wins = {}   # id -> window dict
         self.last = {}   # workspace id -> column count already balanced
+        self.focused = None
 
     def apply(self, ev):
         """Update state from one event. Return True if column layout may have changed."""
         if "WindowsChanged" in ev:
             self.wins = {w["id"]: w for w in ev["WindowsChanged"]["windows"]}
+            self.focused = next((w["id"] for w in self.wins.values() if w.get("is_focused")), None)
             return True
+        if "WindowFocusChanged" in ev:
+            self.focused = ev["WindowFocusChanged"]["id"]
+            return False
         if "WindowOpenedOrChanged" in ev:
             w = ev["WindowOpenedOrChanged"]["window"]
+            if w.get("is_focused"):
+                self.focused = w["id"]
             old = self.wins.get(w["id"])
             self.wins[w["id"]] = w
             return old is None or self.key(old) != self.key(w)
@@ -76,6 +88,19 @@ class Layout:
             for i, wid in enumerate(ordered):
                 alone = i == n - 1 and n % 2 == 1
                 set_width(wid, "100%" if alone else "50%")
+            self.show_pair(ordered)
+
+    def show_pair(self, ordered):
+        """niri keeps the old scroll offset after a resize, so a fresh pair can sit half off-screen.
+        Touch the partner first, then the focused window: niri scrolls until both are fully visible."""
+        if self.focused not in ordered:
+            return
+        i = ordered.index(self.focused)
+        partner = i - 1 if i % 2 else i + 1
+        if partner >= len(ordered):
+            return                                   # unpaired full-width window: already fills the view
+        focus(ordered[partner])
+        focus(self.focused)
 
 def run_stream(layout):
     """Read events on a thread into a queue: a burst arriving in one chunk is never stranded
