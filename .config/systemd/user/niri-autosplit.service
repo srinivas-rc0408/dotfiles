@@ -1,0 +1,14 @@
+[Unit]
+Description=niri pair layout (auto-arrange new windows)
+PartOf=graphical-session.target
+After=graphical-session.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/bin/niri-autosplit
+Restart=always
+RestartSec=1
+Nice=-2
+
+[Install]
+WantedBy=graphical-session.target

@@ -24,8 +24,8 @@ case "$(command -v python3)" in /usr/bin/python3) ok "python3 is system python";
 
 echo "Desktop services"
 systemctl --user daemon-reload; systemctl --user reset-failed 2>/dev/null
-for s in s10-dash s10-dash-input s10-eyes s10-widgets; do
-  if [ "$s" = s10-widgets ] && [ ! -f "$HOME/.config/systemd/user/s10-widgets.service" ]; then continue; fi
+for s in s10-dash s10-dash-input s10-eyes s10-widgets niri-autosplit s10-cpuwatch; do
+  [ -f "$HOME/.config/systemd/user/$s.service" ] || continue
   systemctl --user is-active -q $s || systemctl --user restart $s; sleep 0.5
   systemctl --user is-active -q $s && ok "$s" || bad "$s — journalctl --user -u $s -n 20"
 done
@@ -33,8 +33,6 @@ for p in waybar swww-daemon swaync swayosd-server; do
   pgrep -x $p >/dev/null || { setsid -f $p >/dev/null 2>&1; sleep 0.5; }
   pgrep -x $p >/dev/null && ok "$p" || bad "$p not running"
 done
-pgrep -f niri-autosplit >/dev/null || setsid -f ~/.local/bin/niri-autosplit
-pgrep -f niri-autosplit >/dev/null && ok "niri-autosplit" || bad "niri-autosplit"
 pgrep -x ghostty >/dev/null || setsid -f ghostty --initial-window=false >/dev/null 2>&1; ok "ghostty resident"
 niri validate >/dev/null 2>&1 && ok "niri config valid" || bad "niri config invalid — run: niri validate"
 

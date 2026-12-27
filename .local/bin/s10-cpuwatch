@@ -1,0 +1,87 @@
+#!/usr/bin/python3
+"""
+s10-cpuwatch — records who is eating the CPU when the whole machine spikes.
+
+Samples /proc every 2 s (about 0.1% CPU itself). When total CPU stays above 85 %
+for 3 samples in a row, it logs the top 8 processes once per spike to
+~/.local/state/s10/cpu-spikes.log (kept under 2 MB).
+
+  s10-cpuwatch            run (the systemd user service does this)
+  s10-cpuwatch --report   show which processes caused spikes, most frequent first
+"""
+import collections, os, sys, time
+from pathlib import Path
+
+LOG = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "s10/cpu-spikes.log"
+THRESH, NEED, EVERY = 85.0, 3, 2.0
+HZ = os.sysconf("SC_CLK_TCK")
+NCPU = os.cpu_count() or 1
+
+def total():
+    v = list(map(int, open("/proc/stat").readline().split()[1:9]))
+    return sum(v), v[3] + v[4]
+
+def procs():
+    out = {}
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                raw = f.read()
+            name = raw[raw.index("(") + 1:raw.rindex(")")]
+            fields = raw[raw.rindex(")") + 2:].split()
+            out[int(pid)] = (name, int(fields[11]) + int(fields[12]))
+        except (OSError, ValueError, IndexError):
+            continue
+    return out
+
+def cmdline(pid):
+    try:
+        return open(f"/proc/{pid}/cmdline", "rb").read().replace(b"\0", b" ").decode(errors="replace").strip()[:160]
+    except OSError:
+        return ""
+
+def report():
+    if not LOG.exists():
+        print("No spikes recorded yet.")
+        return
+    count = collections.Counter()
+    spikes = 0
+    for line in LOG.read_text().splitlines():
+        if line.startswith("=="):
+            spikes += 1
+        elif line.startswith("  ") and "%" in line:
+            parts = line.split(None, 3)
+            if len(parts) >= 3:
+                count[parts[2]] += 1
+    print(f"{spikes} spikes recorded in {LOG}\nProcesses seen in the top list:")
+    for name, n in count.most_common(12):
+        print(f"  {n:4d}  {name}")
+
+def main():
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    t0, p0, hot, logged = total(), procs(), 0, False
+    while True:
+        time.sleep(EVERY)
+        t1, p1 = total(), procs()
+        dt, di = t1[0] - t0[0], t1[1] - t0[1]
+        busy = 100.0 * (1 - di / dt) if dt > 0 else 0.0
+        hot = hot + 1 if busy >= THRESH else 0
+        if hot == 0:
+            logged = False
+        if hot >= NEED and not logged:
+            secs = dt / HZ / NCPU
+            top = sorted(((p1[p][1] - p0[p][1], p, p1[p][0]) for p in p1 if p in p0), reverse=True)[:8]
+            with LOG.open("a") as f:
+                f.write(f"== {time.strftime('%Y-%m-%d %H:%M:%S')}  total {busy:.0f}%\n")
+                for ticks, pid, name in top:
+                    pct = 100.0 * ticks / HZ / secs / NCPU if secs else 0
+                    f.write(f"  {pct:5.1f}% {pid:>7} {name:<16} {cmdline(pid)}\n")
+            if LOG.stat().st_size > 2_000_000:
+                LOG.write_text(LOG.read_text()[-1_000_000:])
+            logged = True
+        t0, p0 = t1, p1
+
+if __name__ == "__main__":
+    report() if "--report" in sys.argv else main()

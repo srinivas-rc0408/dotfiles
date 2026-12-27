@@ -559,7 +559,7 @@ window-rule {
 
 spawn-sh-at-startup "sleep 20; ~/.local/bin/shutdown-check"
 
-spawn-at-startup "~/.local/bin/niri-autosplit"
+spawn-at-startup "systemctl" "--user" "restart" "niri-autosplit" "s10-cpuwatch"
 
 spawn-at-startup "~/.local/bin/viz-daemon"
 
