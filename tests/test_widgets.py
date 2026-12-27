@@ -1,33 +1,70 @@
 """Headless state, metrics and static regression tests for the widget daemon."""
+import datetime as dt
 import runpy
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 module = runpy.run_path(str(Path(__file__).resolve().parents[1] / ".local/bin/s10-widgets"), run_name="s10_widgets")
 load, save = module["load_state"], module["save_state"]
-class WidgetTests(unittest.TestCase):
+G = load.__globals__
+
+
+def fake_supply(root, name, **files):
+    d = Path(root) / name
+    d.mkdir()
+    for key, value in files.items():
+        (d / key).write_text(f"{value}\n")
+
+
+class StateTests(unittest.TestCase):
     def test_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "data" / "layout.json"
-            with patch.dict(load.__globals__, STATE=path):
+            with patch.dict(G, STATE=path):
                 self.assertIn("clock", load()[0])
-                save({"clock":{"x":0.7,"y":0.25}}, "hello", True)
-                self.assertEqual(load(), ({"clock":{"x":0.7,"y":0.25}}, "hello", True))
+                save({"clock": {"x": 0.7, "y": 0.25}}, "hello", True)
+                self.assertEqual(load(), ({"clock": {"x": 0.7, "y": 0.25}}, "hello", True))
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
                 path.write_text('{"widgets":{"clock":{"x":50,"y":-2},"unknown":{}}}')
-                self.assertEqual(load()[0], {"clock":{"x":1.0,"y":0.0}})
+                self.assertEqual(load()[0], {"clock": {"x": 1.0, "y": 0.0}})
                 path.write_text("not-json")
                 self.assertIn("clock", load()[0])
+
+    def test_prefs_roundtrip_and_clamp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "layout.json"
+            with patch.dict(G, STATE=path):
+                self.assertEqual(module["load_prefs"](), module["DEFAULT_PREFS"])
+                save({}, "", False, {"opacity": .4, "accent": "rose", "clock24": False})
+                self.assertEqual(module["load_prefs"](), {"opacity": .4, "panel": .72, "accent": "rose", "clock24": False})
+                save({}, "", False)  # prefs are preserved when not passed
+                self.assertEqual(module["load_prefs"]()["accent"], "rose")
+                path.write_text('{"prefs":{"opacity":7,"panel":0,"accent":"nope"}}')
+                prefs = module["load_prefs"]()
+                self.assertEqual((prefs["opacity"], prefs["panel"], prefs["accent"]), (.95, .35, "mint"))
+
+
+class MetricTests(unittest.TestCase):
     def test_metrics(self):
         total, idle = module["cpu_snapshot"]()
         self.assertGreater(total, 0)
         self.assertLessEqual(idle, total)
         self.assertGreaterEqual(module["memory"](), 0)
         self.assertLessEqual(module["memory"](), 1)
+
     def test_catalog(self):
-        self.assertEqual(len(module["CATALOG"]), 8)
+        specs = module["SPECS"]
+        self.assertGreaterEqual(len(specs), 16)
+        for key in ("clock", "system", "calendar", "battery", "media", "search", "storage", "note"):
+            self.assertIn(key, specs)
+        for spec in specs.values():
+            self.assertIn(spec.cat, module["CATEGORIES"])
+            self.assertGreater(spec.w, 100)
+            self.assertGreater(spec.h, 60)
+            self.assertGreaterEqual(spec.every, 1)
         self.assertEqual(module["clamp"](-1), 0)
         self.assertEqual(module["clamp"](9), 1)
     def test_theme_is_monochrome(self):
@@ -42,6 +79,147 @@ class WidgetTests(unittest.TestCase):
         self.assertIn("Restart=always", unit)
         self.assertIn("ensure_service", module)
         self.assertIn('namespace="^s10-widget$"', (root / ".config/niri/config.kdl").read_text())
+
+    def test_formatters(self):
+        self.assertEqual(module["fmt_hm"](3.2), "3h 12m")
+        self.assertEqual(module["fmt_hm"](.5), "30m")
+        self.assertEqual(module["fmt_rate"](512), "512 B/s")
+        self.assertEqual(module["fmt_rate"](1536), "1.5 KB/s")
+        self.assertEqual(module["fmt_rate"](5 * 2**20), "5.0 MB/s")
+        self.assertEqual(module["fmt_uptime"](90061), "1d 1h")
+        self.assertEqual(module["fmt_uptime"](3720), "1h 02m")
+        moment = dt.datetime(2026, 12, 20, 9, 5)
+        self.assertEqual(module["fmt_time"](moment, True), "09:05")
+        self.assertEqual(module["fmt_time"](moment, False), "9:05 AM")
+
+    def test_stat_parsing_handles_odd_names(self):
+        raw = "42 (we ird) name) S 1 2 3 4 5 6 7 8 9 10 111 222 0 0 20 0 1 0 5 100 50"
+        self.assertEqual(module["parse_stat"](raw), ("we ird) name", 333))
+
+    def test_weather_codes(self):
+        self.assertEqual(module["wmo"](0, 1), ("Clear", "☀"))
+        self.assertEqual(module["wmo"](0, 0)[0], "Clear night")
+        self.assertEqual(module["wmo"](95)[1], "⚡")
+        self.assertEqual(module["wmo"](12345)[0], "Unknown")
+
+    def test_quote_split(self):
+        self.assertEqual(module["split_quote"]("“Hard work beats talent.” — Tim Notke"), ("Hard work beats talent.", "Tim Notke"))
+        self.assertEqual(module["split_quote"]("No author here"), ("No author here", ""))
+
+
+class PowerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def info(self):
+        with patch.dict(G, PS_ROOT=self.root):
+            return module["power_info"]()
+
+    def test_plugged_in_near_full_is_not_reported_as_not_charging(self):
+        fake_supply(self.root, "ACAD", type="Mains", online=1)
+        fake_supply(self.root, "BAT1", type="Battery", status="Not charging", capacity=96)
+        info = self.info()
+        self.assertEqual((info["label"], info["charge"], info["ac"]), ("Plugged in", 96, True))
+
+    def test_charging_and_eta(self):
+        fake_supply(self.root, "ACAD", type="Mains", online=1)
+        fake_supply(self.root, "BAT1", type="Battery", status="Charging", capacity=50,
+                    energy_now=40_000_000, energy_full=80_000_000, energy_full_design=90_000_000, power_now=20_000_000)
+        info = self.info()
+        self.assertEqual(info["label"], "Charging")
+        self.assertEqual(info["eta"], "2h 00m to full")
+        self.assertEqual(info["health"], 89)
+        self.assertAlmostEqual(info["watts"], 20.0)
+
+    def test_discharging(self):
+        fake_supply(self.root, "ACAD", type="Mains", online=0)
+        fake_supply(self.root, "BAT1", type="Battery", status="Discharging", capacity=60,
+                    energy_now=30_000_000, energy_full=50_000_000, power_now=10_000_000)
+        info = self.info()
+        self.assertEqual((info["label"], info["eta"]), ("On battery", "3h 00m left"))
+
+    def test_full_and_unplugged_idle(self):
+        fake_supply(self.root, "ACAD", type="Mains", online=1)
+        fake_supply(self.root, "BAT1", type="Battery", status="Full", capacity=100)
+        self.assertEqual(self.info()["label"], "Fully charged")
+
+    def test_peripheral_batteries_are_ignored(self):
+        fake_supply(self.root, "hidpp_battery_0", type="Battery", scope="Device", status="Discharging", capacity=12)
+        self.assertIsNone(self.info())
+        fake_supply(self.root, "BAT1", type="Battery", status="Discharging", capacity=70)
+        self.assertEqual(self.info()["charge"], 70)
+
+    def test_no_battery(self):
+        self.assertIsNone(self.info())
+
+
+class GpuTests(unittest.TestCase):
+    def test_sleeping_gpu_is_never_woken(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dev = Path(tmp) / "0000:01:00.0"
+            (dev / "power").mkdir(parents=True)
+            (dev / "vendor").write_text("0x10de\n")
+            (dev / "class").write_text("0x030200\n")
+            (dev / "power/runtime_status").write_text("suspended\n")
+            with patch.dict(G, PCI_ROOT=Path(tmp)), patch("subprocess.run", side_effect=AssertionError("woke GPU")):
+                self.assertEqual(module["gpu_status"](query=True), {"awake": False})
+                (dev / "power/runtime_status").write_text("active\n")
+                self.assertEqual(module["gpu_status"](query=False), {"awake": True})
+
+
+class PlacementTests(unittest.TestCase):
+    def test_place_unplace_roundtrip_at_any_resolution(self):
+        for width, height in ((1920, 1080), (2560, 1440), (1366, 768), (3840, 2160)):
+            pos = module["unplace"](400, 300, width, height)
+            self.assertEqual(module["place"](pos, (270, 116), width, height), (400, 300))
+
+    def test_cards_are_clamped_on_screen_and_below_the_bar(self):
+        place = module["place"]
+        self.assertEqual(place({"x": 0, "y": 0}, (270, 116), 1920, 1080), (12, 48))
+        x, y = place({"x": 1, "y": 1}, (270, 116), 1920, 1080)
+        self.assertEqual((x, y), (1920 - 270 - 12, 1080 - 116 - 16))
+        x, y = place({"x": .9, "y": .9}, (270, 116), 800, 600)  # tiny screen: still never off-screen
+        self.assertLessEqual(x + 270, 800)
+        self.assertLessEqual(y + 116, 600)
+
+    def test_legacy_layouts_land_on_the_same_pixel(self):
+        old = {"x": .025, "y": .035}
+        size = (270, 116)
+        legacy_px = (round(12 + .025 * (1920 - 270 - 24)), round(48 + .035 * (1080 - 116 - 64)))
+        new = module["legacy_to_pos"](old, size, 1920, 1080)
+        px = module["place"](new, size, 1920, 1080)
+        self.assertLessEqual(abs(px[0] - legacy_px[0]), 1)
+        self.assertLessEqual(abs(px[1] - legacy_px[1]), 1)
+
+    def test_snap_aligns_edges_centres_and_gaps(self):
+        snap = module["snap_position"]
+        other = (100, 200, 270, 116)
+        x, y, gx, gy = snap(104, 505, (270, 116), 1920, 1080, [other])
+        self.assertEqual((x, gx), (100, 100))            # left edges line up
+        x, y, gx, gy = snap(100 + 270 + 14, 300, (200, 100), 1920, 1080, [other])
+        self.assertEqual(x, 100 + 270 + 12)               # 12 px gap beside the other card
+        x, y, gx, gy = snap(1920 / 2 - 135 + 5, 400, (270, 116), 1920, 1080, [])
+        self.assertEqual((x, gx), (1920 / 2 - 135, 1920 / 2))  # centred on the screen
+        x, y, gx, gy = snap(700, 600, (270, 116), 1920, 1080, [other])
+        self.assertEqual((x, y, gx, gy), (700, 600, None, None))  # far from everything: untouched
+
+    def test_free_slot_never_overlaps(self):
+        geom = SimpleNamespace(width=1920, height=1080)
+        size_of = lambda k: (module["SPECS"][k].w, module["SPECS"][k].h)
+        app = SimpleNamespace(widgets={"clock": {"x": .027, "y": .074}}, size_of=size_of)
+        with patch.dict(G, monitor_geom=lambda: geom):
+            for key in ("system", "analog", "weather", "net", "battery", "calendar", "world"):
+                slot = module["Widgets"].free_slot(app, key)
+                w, h = size_of(key)
+                x, y = module["place"](slot, (w, h), geom.width, geom.height)
+                for k, p in app.widgets.items():
+                    tw, th = size_of(k)
+                    tx, ty = module["place"](p, (tw, th), geom.width, geom.height)
+                    self.assertTrue(x + w <= tx or tx + tw <= x or y + h <= ty or ty + th <= y, f"{key} overlaps {k}")
+                app.widgets[key] = slot
+
 
 if __name__ == "__main__":
     unittest.main()

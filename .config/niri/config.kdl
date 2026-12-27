@@ -634,3 +634,12 @@ window-rule {
 }
 
 spawn-at-startup "systemctl" "--user" "start" "s10-widgets.service"
+
+// S10 transparent widget glass
+layer-rule {
+    match namespace="^s10-widget$"
+    background-effect {
+        blur true
+        xray true
+    }
+}
