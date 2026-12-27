@@ -15,7 +15,7 @@ State is kept from niri's event stream itself: no subprocess per event, so title
 changes (browsers, terminals, video timers) cost nothing. Bursts are debounced.
 Runs under systemd (niri-autosplit.service) and reconnects if niri's stream ends.
 """
-import json, os, selectors, subprocess, sys, time
+import json, os, queue, subprocess, sys, threading, time
 
 DEBOUNCE = 0.06          # seconds; merges the burst of events a single open produces
 
@@ -78,28 +78,34 @@ class Layout:
                 set_width(wid, "100%" if alone else "50%")
 
 def run_stream(layout):
+    """Read events on a thread into a queue: a burst arriving in one chunk is never stranded
+    in a read buffer (the bug that left 2 freshly opened windows un-split)."""
     proc = subprocess.Popen(["niri", "msg", "--json", "event-stream"],
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
-    sel = selectors.DefaultSelector()
-    sel.register(proc.stdout, selectors.EVENT_READ)
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    q = queue.Queue()
+    def pump():
+        for line in proc.stdout:
+            if line.startswith('{"Window'):       # skip workspace/keyboard/overview noise
+                q.put(line)
+        q.put(None)
+    threading.Thread(target=pump, daemon=True).start()
     due = None
     try:
         while True:
             timeout = None if due is None else max(0.0, due - time.monotonic())
-            if sel.select(timeout):
-                line = proc.stdout.readline()
-                if not line:
-                    return                      # niri stream ended
-                if not line.startswith('{"Window'):
-                    continue                    # ignore workspace/keyboard/overview noise cheaply
-                try:
-                    if layout.apply(json.loads(line)) and due is None:
-                        due = time.monotonic() + DEBOUNCE
-                except (ValueError, KeyError, TypeError):
-                    continue
-            elif due is not None:
+            try:
+                line = q.get(timeout=timeout)
+            except queue.Empty:
                 due = None
                 layout.rebalance()
+                continue
+            if line is None:
+                return                              # niri stream ended
+            try:
+                if layout.apply(json.loads(line)) and due is None:
+                    due = time.monotonic() + DEBOUNCE
+            except (ValueError, KeyError, TypeError):
+                continue
     finally:
         proc.kill()
 

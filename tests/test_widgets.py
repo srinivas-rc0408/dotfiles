@@ -99,6 +99,7 @@ class PowerTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        G["_RATE"].clear()
 
     def info(self):
         with patch.dict(G, PS_ROOT=self.root):
@@ -109,6 +110,35 @@ class PowerTests(unittest.TestCase):
         fake_supply(self.root, "BAT1", type="Battery", status="Not charging", capacity=96)
         info = self.info()
         self.assertEqual((info["label"], info["charge"], info["ac"]), ("Plugged in", 96, True))
+
+    def test_charge_limit_eta_and_label(self):
+        G["_RATE"].clear()
+        fake_supply(self.root, "ACAD", type="Mains", online=1)
+        fake_supply(self.root, "BAT1", type="Battery", status="Charging", capacity=50,
+                    energy_now=30_000_000, energy_full=60_000_000, power_now=12_000_000,
+                    charge_control_end_threshold=80)
+        self.assertEqual(self.info()["eta"], "1h 30m to 80%")   # (48 - 30) Wh / 12 W
+
+    def test_held_at_limit(self):
+        fake_supply(self.root, "ACAD", type="Mains", online=1)
+        fake_supply(self.root, "BAT1", type="Battery", status="Not charging", capacity=80,
+                    charge_control_end_threshold=80)
+        self.assertEqual(self.info()["label"], "Held at 80%")
+
+    def test_watts_from_current_and_voltage(self):
+        G["_RATE"].clear()
+        fake_supply(self.root, "BAT1", type="Battery", status="Discharging", capacity=60,
+                    charge_now=3_000_000, charge_full=4_000_000, current_now=1_500_000, voltage_now=12_000_000)
+        info = self.info()
+        self.assertAlmostEqual(info["watts"], 18.0)
+        self.assertEqual(info["eta"], "2h 00m left")
+
+    def test_rate_is_smoothed(self):
+        G["_RATE"].clear()
+        smooth = module["smooth_rate"]
+        smooth("B", "Discharging", 10)
+        self.assertAlmostEqual(smooth("B", "Discharging", 20), 13.0)
+        self.assertEqual(smooth("B", "Charging", 40), 40)       # status change resets
 
     def test_charging_and_eta(self):
         fake_supply(self.root, "ACAD", type="Mains", online=1)
@@ -206,6 +236,45 @@ class PlacementTests(unittest.TestCase):
                     tx, ty = module["place"](p, (tw, th), geom.width, geom.height)
                     self.assertTrue(x + w <= tx or tx + tw <= x or y + h <= ty or ty + th <= y, f"{key} overlaps {k}")
                 app.widgets[key] = slot
+
+
+
+
+class SchedulerTests(unittest.TestCase):
+    def test_clocks_tick_every_second_others_keep_rates(self):
+        specs = module["SPECS"]
+        for key in ("clock", "analog", "world"):
+            self.assertEqual(specs[key].every, 1)
+        self.assertEqual(specs["battery"].every, 15)
+        self.assertEqual(specs["storage"].every, 60)
+
+
+class AutosplitTests(unittest.TestCase):
+    def test_burst_in_one_chunk_splits_two_windows(self):
+        import json, os, subprocess, sys, textwrap
+        with tempfile.TemporaryDirectory() as tmp:
+            w = lambda i, c: {"id": i, "workspace_id": 1, "is_floating": False,
+                              "layout": {"pos_in_scrolling_layout": [c, 1]}}
+            burst = "".join(json.dumps(e) + "\n" for e in (
+                {"WindowsChanged": {"windows": [w(1, 1)]}},
+                {"WindowOpenedOrChanged": {"window": w(2, 2)}}))
+            Path(tmp, "burst").write_text(burst)
+            fake = Path(tmp, "niri")
+            fake.write_text(textwrap.dedent(f"""\
+                #!/bin/sh
+                if [ "$3" = event-stream ]; then cat {tmp}/burst; sleep 3; exit 0; fi
+                echo "$*" >> {tmp}/actions
+                """))
+            fake.chmod(0o755)
+            env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}", NIRI_SOCKET="x")
+            script = Path(__file__).resolve().parents[1] / ".local/bin/niri-autosplit"
+            try:
+                subprocess.run([sys.executable, str(script)], env=env, timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+            actions = Path(tmp, "actions").read_text().split("\n")
+            self.assertIn("msg action set-window-width --id 1 50%", actions)
+            self.assertIn("msg action set-window-width --id 2 50%", actions)
 
 
 if __name__ == "__main__":

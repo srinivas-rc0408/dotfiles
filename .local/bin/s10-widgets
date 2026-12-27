@@ -105,15 +105,25 @@ def hex_rgb(value):
     return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4))
 
 
+_CFG = [None, None]
+
+
 def config():
-    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    """User config merged over defaults; re-read only when the file changes."""
     try:
-        user = json.loads(USER_CONFIG.read_text())
-        if isinstance(user, dict):
-            cfg.update({k: v for k, v in user.items() if k in cfg})
-    except (OSError, ValueError):
-        pass
-    return cfg
+        stamp = USER_CONFIG.stat().st_mtime_ns
+    except OSError:
+        stamp = 0
+    if _CFG[0] != stamp or _CFG[1] is None:
+        cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        try:
+            user = json.loads(USER_CONFIG.read_text())
+            if isinstance(user, dict):
+                cfg.update({k: v for k, v in user.items() if k in cfg})
+        except (OSError, ValueError):
+            pass
+        _CFG[0], _CFG[1] = stamp, cfg
+    return json.loads(json.dumps(_CFG[1]))
 
 
 def load_raw():
@@ -230,13 +240,21 @@ def power_info():
     full = num(bat / "energy_full") or num(bat / "charge_full")
     design = num(bat / "energy_full_design") or num(bat / "charge_full_design")
     rate = num(bat / "power_now") or num(bat / "current_now")
+    rate = smooth_rate(bat.name, raw, rate)
+    limit = num(bat / "charge_control_end_threshold")
+    limit = limit if limit and 50 <= limit < 100 else None
+    target = full * limit / 100 if full and limit else full
     eta = ""
     if rate and now is not None and full:
         if raw == "Discharging":
             eta = f"{fmt_hm(now / rate)} left"
-        elif raw == "Charging":
-            eta = f"{fmt_hm(max(0, full - now) / rate)} to full"
-    watts = rate / 1e6 if rate and num(bat / "power_now") else None
+        elif raw == "Charging" and target > now:
+            eta = f"{fmt_hm((target - now) / rate)} to " + (f"{limit}%" if limit else "full")
+    if num(bat / "power_now"):
+        watts = rate / 1e6 if rate else None
+    else:
+        volts = num(bat / "voltage_now")
+        watts = rate * volts / 1e12 if rate and volts else None
     if raw == "Charging":
         label = "Charging"
     elif raw == "Discharging":
@@ -244,9 +262,23 @@ def power_info():
     elif raw == "Full":
         label = "Fully charged"
     else:
-        label = "Plugged in" if ac else raw
+        label = (f"Held at {limit}%" if limit and charge >= limit - 2 else "Plugged in") if ac else raw
     health = round(100 * full / design) if full and design else None
-    return {"charge": charge, "raw": raw, "ac": ac, "label": label, "eta": eta, "health": health, "watts": watts}
+    return {"charge": charge, "raw": raw, "ac": ac, "label": label, "eta": eta, "health": health, "watts": watts,
+            "limit": limit}
+
+
+_RATE = {}
+
+
+def smooth_rate(name, status, rate):
+    """Exponential average of the battery's power draw, so the time estimate stops jumping on every reading."""
+    if not rate:
+        return rate
+    prev = _RATE.get(name)
+    value = rate if prev is None or prev[0] != status else prev[1] * .7 + rate * .3
+    _RATE[name] = (status, value)
+    return value
 
 
 def cpu_temp():
@@ -484,7 +516,9 @@ SPECS = {}
 
 def widget(key, name, desc, cat, icon, w, h, every=1):
     def register(cls):
-        cls.key, cls.name, cls.desc, cls.cat, cls.icon, cls.w, cls.h, cls.every = key, name, desc, cat, icon, w, h, every
+        # every = units of 5 s (unchanged meaning); the scheduler ticks each second, clocks every tick
+        ticks = 1 if cat == "Time" else every * 5
+        cls.key, cls.name, cls.desc, cls.cat, cls.icon, cls.w, cls.h, cls.every = key, name, desc, cat, icon, w, h, ticks
         SPECS[key] = cls
         return cls
     return register
@@ -737,10 +771,16 @@ class StorageW:
         c.s["home"], c.s["root"] = c.meter("Home"), c.meter("Root")
 
     def update(self, c):
-        for key, path, name in (("home", HOME, "Home"), ("root", "/", "Root")):
+        same = os.stat(HOME).st_dev == os.stat("/").st_dev
+        for key, path, name in (("home", HOME, "Home"), ("root", "/", "Disk" if same else "Root")):
+            lbl, bar = c.s[key]
+            if same and key == "home":
+                lbl.hide(), bar.hide()
+                continue
             disk = shutil.disk_usage(path)
-            frac = disk.used / disk.total
-            c.set_meter(c.s[key], f"{name}   {disk.free / 2**30:.1f} GiB free", frac, "hot" if frac > .95 else "warn" if frac > .85 else "")
+            frac = disk.used / max(1, disk.used + disk.free)   # same % as df
+            c.set_meter(c.s[key], f"{name}   {disk.free / 1e9:.0f} GB free of {disk.total / 1e9:.0f} GB  ·  {frac:.0%}",
+                        frac, "hot" if frac > .95 else "warn" if frac > .85 else "")
 
 
 @widget("uptime", "Uptime", "Uptime, load average and kernel", "System", "⏱", 270, 112, 6)
@@ -859,7 +899,7 @@ class MediaW:
         c.s["title"] = c.value("Nothing playing", "s10-value")
         c.s["sub"] = c.value("Open a music player", "s10-muted")
         row = box(False, 5)
-        for title, cmd in (("◀", "previous"), ("Play / Pause", "play-pause"), ("▶", "next")):
+        for title, cmd in (("⏮", "previous"), ("⏯", "play-pause"), ("⏭", "next")):
             row.pack_start(button(title, lambda cmd=cmd: run("playerctl", cmd)), True, True, 0)
         c.body.pack_start(row, False, False, 0)
 
@@ -870,9 +910,14 @@ class MediaW:
 
         def work():
             try:
-                p = subprocess.run(["playerctl", "metadata", "--format", "{{title}}\n{{artist}}\n{{status}}"],
+                p = subprocess.run(["playerctl", "-a", "metadata", "--format", "{{status}}\t{{title}}\t{{artist}}"],
                                    capture_output=True, text=True, timeout=2, check=True)
-                return (p.stdout.strip().split("\n") + [""] * 3)[:3]
+                rows = [(r.split("\t") + ["", "", ""])[:3] for r in p.stdout.strip().splitlines() if r]
+                if not rows:
+                    raise subprocess.SubprocessError
+                rank = {"Playing": 0, "Paused": 1}
+                status, title, artist = min(rows, key=lambda r: rank.get(r[0], 2))
+                return [title, artist, status]
             except (OSError, subprocess.SubprocessError):
                 return ["Nothing playing", "Open a music player", ""]
 
@@ -880,7 +925,8 @@ class MediaW:
             c.s["busy"] = False
             if c.alive and not isinstance(result, Exception):
                 c.s["title"].set_text(result[0] or "Untitled")
-                c.s["sub"].set_text(result[1] or result[2] or "Music")
+                mark = {"Playing": "▶  ", "Paused": "❚❚  "}.get(result[2], "")
+                c.s["sub"].set_text(mark + (result[1] or result[2] or "Music"))
             return False
         bg(work, done)
 
@@ -934,7 +980,7 @@ class Card:
         self.body = box()
         self.body.get_style_context().add_class("s10-card")
         self.win.add(self.body)
-        self.body.set_size_request(self.width, self.height)
+        self.body.set_size_request(self.width, -1)   # height follows content: no empty band at the bottom
         self.body.pack_start(label(self.spec.name.upper(), "s10-cap"), False, False, 0)
         self.impl.build(self)
         self.win.connect("size-allocate", lambda *_: self.position())
@@ -1007,7 +1053,7 @@ class Widgets(Gtk.Application):
         self.apply_css()
         self.migrate_layout()
         self.refresh()
-        GLib.timeout_add_seconds(5, self.tick)
+        GLib.timeout_add_seconds(1, self.tick)
         screen.connect("monitors-changed", lambda *_: self.reposition())
 
     def do_shutdown(self):

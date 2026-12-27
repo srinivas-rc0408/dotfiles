@@ -15,7 +15,7 @@ window.s10-widget { background: transparent; color: #f7f7f9; }
 .s10-card button, .s10-manager button, .s10-arrange-bar button {
   background-image: none; background-color: rgba(255,255,255,.08);
   color: #fff; border: 1px solid rgba(255,255,255,.10);
-  border-radius: 10px; box-shadow: none; padding: 6px 10px;
+  border-radius: 10px; box-shadow: none; padding: 6px 10px; font-size: 14px;
   transition: background-color 140ms ease;
 }
 .s10-card button:hover, .s10-manager button:hover, .s10-arrange-bar button:hover { background-color: rgba(255,255,255,.20); }
