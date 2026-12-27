@@ -2,7 +2,6 @@
 window.s10-widget { background: transparent; color: #f5f5f7; }
 
 .s10-card {
-<<<<<<< Updated upstream
   background-color: rgba(10, 11, 14, 0.52);
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 20px;
@@ -73,73 +72,3 @@ window.s10-widget { background: transparent; color: #f5f5f7; }
 .s10-manager switch:checked slider { background-color: #0e0f12; }
 .s10-manager scrollbar { background: transparent; border: none; }
 .s10-manager .s10-canvas { border-radius: 14px; }
-=======
-  background-color: rgba(17, 19, 24, .58);
-  border: 1px solid rgba(255,255,255,.14);
-  border-radius: 20px; padding: 15px 17px;
-}
-.s10-card:hover { border-color: rgba(255,255,255,.32); }
-.s10-cap { color: #b0b7c6; font-size: 10px; font-weight: 700; letter-spacing: 1px; }
-.s10-clock { font-size: 38px; font-weight: 300; color: #fff; }
-.s10-big { font-size: 30px; font-weight: 300; color: #fff; }
-.s10-value { font-size: 22px; font-weight: 600; color: #f9fafb; }
-.s10-muted { color: #b0b7c6; font-size: 12px; }
-.s10-body { color: #f3f4f6; font-size: 13px; }
-.s10-accent { color: #8fdfcc; font-size: 12px; font-weight: 600; }
-.s10-card button, .s10-manager button, .s10-arrange-bar button {
-  background-image: none; background-color: rgba(255,255,255,.08);
-  color: #fff; border: 1px solid rgba(255,255,255,.10);
-  border-radius: 10px; box-shadow: none; padding: 6px 10px;
-  transition: background-color 140ms ease;
-}
-.s10-card button:hover, .s10-manager button:hover, .s10-arrange-bar button:hover { background-color: rgba(255,255,255,.20); }
-.s10-card button:active, .s10-manager button:active, .s10-arrange-bar button:active { background-color: rgba(126,218,196,.30); }
-.s10-card progressbar trough { background: rgba(255,255,255,.14); border: none; border-radius: 5px; min-height: 5px; }
-.s10-card progressbar progress { background: #8fdfcc; border: none; border-radius: 5px; min-height: 5px; }
-.s10-card progressbar.warn progress { background: #ffcf70; }
-.s10-card progressbar.low progress, .s10-card progressbar.hot progress { background: #ff8f8f; }
-
-.s10-card calendar { background: transparent; color: #e8eaf0; border: none; padding: 0; }
-.s10-card calendar.header { color: #fff; font-weight: 600; background: transparent; border: none; }
-.s10-card calendar.button { color: #b0b7c6; background: transparent; border: none; }
-.s10-card calendar.highlight { color: #8fdfcc; font-weight: 600; }
-.s10-card calendar:indeterminate { color: #5f6675; }
-.s10-card calendar:selected { background-color: rgba(143,223,204,.28); color: #fff; border-radius: 8px; }
-
-.s10-manager { background: #101216; color: #f5f5f7; }
-.s10-manager .s10-heading { font-size: 26px; font-weight: 600; }
-.s10-manager .s10-cat { color: #8b93a5; font-size: 11px; font-weight: 600; padding: 14px 4px 5px 4px; }
-.s10-manager .s10-icon { color: #b0b7c6; font-size: 18px; min-width: 24px; }
-.s10-manager entry, .s10-manager textview, .s10-manager searchentry {
-  background-color: rgba(27,30,37,.65); color: #fff; border: 1px solid rgba(255,255,255,.10); border-radius: 10px; padding: 7px 10px;
-}
-.s10-manager list { background: transparent; }
-.s10-manager row.s10-row { border-radius: 12px; padding: 8px 10px; margin: 1px 0; border-bottom: none; }
-.s10-manager row.s10-row:hover { background-color: #181b21; }
-.s10-manager .s10-canvas { background: #0b0c10; border-radius: 12px; }
-.s10-manager switch { background-image: none; background-color: #2a2e38; border: none; border-radius: 14px; }
-.s10-manager switch slider { background-image: none; background-color: #f5f5f7; border: none; border-radius: 12px; }
-.s10-manager scale trough { background-color: #2a2e38; border: none; border-radius: 4px; min-height: 5px; }
-.s10-manager scale highlight { background-color: #8fdfcc; border: none; border-radius: 4px; }
-.s10-manager scale slider { background-image: none; background-color: #f5f5f7; border: none; border-radius: 9px; min-width: 16px; min-height: 16px; }
-.s10-manager button.s10-chip { min-width: 20px; min-height: 20px; padding: 0; border-radius: 13px; border: 2px solid transparent; }
-.s10-manager button.s10-chip.on { border-color: #ffffff; }
-.s10-manager button.s10-chip.mint { background-color: #8fdfcc; }
-.s10-manager button.s10-chip.sky { background-color: #7cc4ff; }
-.s10-manager button.s10-chip.violet { background-color: #b79cff; }
-.s10-manager button.s10-chip.amber { background-color: #ffcf70; }
-.s10-manager button.s10-chip.rose { background-color: #ff9ab8; }
-.s10-manager entry:focus, .s10-manager searchentry:focus { border-color: #8fdfcc; box-shadow: none; }
-
-.s10-manager button.s10-primary, .s10-arrange-bar button.s10-primary {
-  background-color: #8fdfcc; color: #0d1512; font-weight: 600; border: none; padding: 9px 18px;
-}
-.s10-manager button.s10-primary:hover, .s10-arrange-bar button.s10-primary:hover { background-color: #b4ecdf; }
-window.s10-arrange { background: transparent; }
-.s10-arrange-bar {
-  background-color: rgba(17,19,24,.90); border: 1px solid rgba(255,255,255,.16);
-  border-radius: 18px; padding: 12px 16px; color: #f3f4f6;
-}
-.s10-arrange-bar switch { background-image: none; background-color: #2a2e38; border: none; border-radius: 14px; }
-.s10-arrange-bar switch slider { background-image: none; background-color: #f5f5f7; border: none; border-radius: 12px; }
->>>>>>> Stashed changes
