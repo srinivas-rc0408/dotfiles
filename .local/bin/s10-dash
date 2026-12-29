@@ -458,6 +458,9 @@ class App(Gtk.Application):
         act = Gio.SimpleAction.new("toggle", None)
         act.connect("activate", lambda *_: self.do_activate())
         self.add_action(act)
+        hide = Gio.SimpleAction.new("hide", None)
+        hide.connect("activate", lambda *_: self.win.hide_dash() if self.win else None)
+        self.add_action(hide)
 
     def do_activate(self):
         if self.win is None:

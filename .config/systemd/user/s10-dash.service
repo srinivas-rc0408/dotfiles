@@ -5,6 +5,7 @@ PartOf=graphical-session.target
 After=graphical-session.target
 
 [Service]
+Environment=__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json __GLX_VENDOR_LIBRARY_NAME=mesa VK_DRIVER_FILES=/usr/share/vulkan/icd.d/intel_icd.x86_64.json
 ExecStart=/usr/bin/python3 %h/.local/bin/s10-dash --hidden
 Restart=always
 RestartSec=2

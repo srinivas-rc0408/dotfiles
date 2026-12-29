@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# s10-checkup — read-only full-system report (changes nothing, never wakes the NVIDIA GPU).
+# Writes ~/.local/state/s10/checkup-<ac|battery>.txt.  Run once plugged in, once on battery.
+set -u
+ST="${XDG_STATE_HOME:-$HOME/.local/state}/s10"; mkdir -p "$ST"
+ac=0; for a in /sys/class/power_supply/{AC,ACAD,ADP}*/online; do [ -r "$a" ] && [ "$(cat "$a")" = 1 ] && ac=1; done
+MODE=$([ $ac = 1 ] && echo ac || echo battery)
+OUT="$ST/checkup-$MODE.txt"
+h() { printf '\n===== %s =====\n' "$1"; }
+r() { [ -r "$1" ] && printf '%s: %s\n' "$1" "$(cat "$1" 2>/dev/null)"; }
+{
+echo "S10 checkup — $(date '+%F %T') — power: $MODE"
+h "system"
+uname -r; cat /proc/cmdline; uptime
+pacman -Q linux linux-lts nvidia-open nvidia nvidia-utils mesa niri hyprlock asusctl power-profiles-daemon tlp 2>/dev/null
+echo "pending updates:"; (checkupdates 2>/dev/null || echo "(checkupdates unavailable)") | head -40
+
+h "failed units"
+systemctl --failed --no-legend --plain; systemctl --user --failed --no-legend --plain
+
+h "errors this boot (deduplicated)"
+journalctl -b -p 3 --no-pager -o cat 2>/dev/null | grep -v -- '-- No entries --' | sort | uniq -c | sort -rn | head -40
+h "warnings this boot (top)"
+journalctl -b -p 4 --no-pager -o cat 2>/dev/null | sort | uniq -c | sort -rn | head -25
+h "previous boot: last 40 lines (how it ended)"
+journalctl -b -1 -n 40 --no-pager -o short 2>/dev/null
+h "kernel: gpu / i915 / nvidia / resume messages"
+journalctl -k -b --no-pager -o cat 2>/dev/null | grep -iE 'i915|nvidia|drm|gpu hang|psr|resume|suspend|thermal|throttl' | tail -40
+
+h "session processes"
+for p in niri waybar swww-daemon mpvpaper swaync swayosd-server swayidle hyprlock ghostty easyeffects kitty cava; do
+  printf '%-16s %s\n' "$p" "$(pgrep -x "$p" | tr '\n' ' ')"
+done
+systemctl --user is-active s10-dash s10-dash-input s10-eyes s10-widgets niri-autosplit s10-cpuwatch 2>&1 | paste -sd' '
+[ -f "$ST/session-start.log" ] && { echo "session-start log:"; tail -10 "$ST/session-start.log"; }
+ls -l ~/.config/systemd/user/*.service 2>/dev/null | awk '{print $9, $10, $11}'
+
+h "top CPU (5 s sample)"
+top -b -d 5 -n 2 -o %CPU -w 200 2>/dev/null | awk '/^top -/{n++} n==2' | sed -n '1,5p;7,25p'
+h "top memory"
+ps -eo rss,pid,comm --sort=-rss | head -12
+free -h; swapon --show; cat /proc/pressure/cpu /proc/pressure/memory /proc/pressure/io 2>/dev/null
+
+h "power: profile, governor, EPP, turbo"
+asusctl profile -p 2>/dev/null || asusctl profile get 2>/dev/null
+powerprofilesctl get 2>/dev/null
+systemctl is-active asusd power-profiles-daemon tlp auto-cpufreq thermald 2>&1 | paste -sd' '
+r /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver
+r /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor
+r /sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference
+r /sys/devices/system/cpu/intel_pstate/no_turbo
+r /sys/devices/system/cpu/intel_pstate/status
+r /sys/devices/system/cpu/intel_pstate/min_perf_pct
+r /sys/devices/system/cpu/intel_pstate/max_perf_pct
+echo "cur MHz per core:"; awk '/MHz/{printf "%d ", $4}' /proc/cpuinfo; echo
+for z in /sys/class/powercap/intel-rapl:0 /sys/class/powercap/intel-rapl:0:*; do
+  [ -d "$z" ] || continue
+  printf '%s %s  limit0=%s W  limit1=%s W\n' "$z" "$(cat "$z/name")" \
+    "$(( $(cat "$z/constraint_0_power_limit_uw" 2>/dev/null || echo 0) / 1000000 ))" \
+    "$(( $(cat "$z/constraint_1_power_limit_uw" 2>/dev/null || echo 0) / 1000000 ))"
+done
+e1=$(cat /sys/class/powercap/intel-rapl:0/energy_uj 2>/dev/null || echo 0); sleep 3
+e2=$(cat /sys/class/powercap/intel-rapl:0/energy_uj 2>/dev/null || echo 0)
+echo "CPU package power now: $(( (e2 - e1) / 3000000 )) W"
+echo "ac_adapter.sh:"; cat /etc/acpi/actions/ac_adapter.sh 2>/dev/null
+ls /etc/udev/rules.d/ 2>/dev/null; cat /etc/udev/rules.d/*power* 2>/dev/null
+
+h "battery"
+for b in /sys/class/power_supply/BAT*; do
+  for k in status capacity energy_now energy_full energy_full_design power_now current_now voltage_now charge_control_end_threshold cycle_count; do r "$b/$k"; done
+done
+pn=$(cat /sys/class/power_supply/BAT*/power_now 2>/dev/null | head -1)
+[ -n "$pn" ] && echo "battery draw: $((pn / 1000000)) W"
+
+h "gpu (no wake)"
+for d in /sys/bus/pci/devices/*; do
+  [ "$(cat "$d/vendor" 2>/dev/null)" = 0x10de ] && [ "$(cat "$d/class" 2>/dev/null | cut -c1-6)" = 0x0300 ] || continue
+  echo "nvidia $d: runtime_status=$(cat "$d/power/runtime_status") control=$(cat "$d/power/control") d3cold=$(cat "$d/d3cold_allowed" 2>/dev/null)"
+done
+cat /proc/driver/nvidia/gpus/*/power 2>/dev/null
+grep -rh . /etc/modprobe.d/ 2>/dev/null
+echo "processes holding /dev/nvidia*:"; fuser -v /dev/nvidia* 2>&1 | grep -v '^ *$' | head -15
+r /sys/class/drm/card*/device/power_dpm_force_performance_level
+r /sys/kernel/debug/dri/0/i915_frequency_info 2>/dev/null
+for g in /sys/class/drm/card*/gt_cur_freq_mhz /sys/class/drm/card*/gt_max_freq_mhz /sys/class/drm/card*/gt_RP0_freq_mhz; do r "$g"; done
+
+h "display"
+niri msg outputs 2>/dev/null
+grep -nE 'mode |variable-refresh|vrr' ~/.config/niri/config.kdl
+
+h "thermals"
+for t in /sys/class/thermal/thermal_zone*; do printf '%s %s %s\n' "$(cat "$t/type")" "$(( $(cat "$t/temp") / 1000 ))C" "$t"; done
+sensors 2>/dev/null | grep -E 'Package|Core 0|fan|edge' | head
+
+h "wakeups / interrupts (top 12 in 5 s)"
+a=$(mktemp); cp /proc/interrupts "$a"; sleep 5
+awk 'NR==FNR{for(i=2;i<=NF;i++) if($i~/^[0-9]+$/) s[$1]+=$i; next} {t=0; for(i=2;i<=NF;i++) if($i~/^[0-9]+$/) t+=$i; d=t-s[$1]; if(d>0) print d, $0}' "$a" /proc/interrupts \
+  | sort -rn | head -12 | cut -c1-120; rm -f "$a"
+
+h "storage"
+df -h / /home /boot 2>/dev/null; lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINTS,ROTA
+cat /sys/block/nvme0n1/queue/scheduler 2>/dev/null; systemctl is-enabled fstrim.timer 2>&1
+
+h "wallpaper / video"
+ls -l ~/.config/s10/video-wall 2>/dev/null; pgrep -a mpvpaper
+
+h "dotfiles drift (live file is a copy that differs from the repo, or missing)"
+REPO="$HOME/Linux-Customizations"
+( cd "$REPO" && git ls-files .config .local ) | while IFS= read -r f; do
+  live="$HOME/$f"; src="$REPO/$f"
+  if [ -L "$live" ]; then [ "$(readlink -f "$live")" = "$(readlink -f "$src")" ] || echo "LINK-ELSEWHERE $f"
+  elif [ -e "$live" ]; then cmp -s "$live" "$src" && echo "COPY-SAME $f" || echo "COPY-DIFFERS $f"
+  else echo "MISSING $f"; fi
+done | sort | awk '{c[$1]++; if ($1 != "COPY-SAME") print} END {for (k in c) print "count", k, c[k]}'
+
+h "spikes recorded"
+"$HOME/.local/bin/s10-cpuwatch" --report 2>/dev/null | head -20
+} > "$OUT" 2>&1
+echo "saved: $OUT  ($(wc -l < "$OUT") lines)"

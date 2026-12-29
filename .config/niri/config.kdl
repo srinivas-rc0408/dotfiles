@@ -515,7 +515,11 @@ layer-rule {
 
 environment {
     QT_QPA_PLATFORMTHEME "kde"
-    QT_QPA_PLATFORMTHEME "kde"
+    // Apps draw on the Intel GPU that drives the screen. Drawing on NVIDIA and showing on Intel
+    // stalls every frame (i915_flip waits on NVIDIA) and keeps the dGPU awake. Use prime-run for NVIDIA.
+    __EGL_VENDOR_LIBRARY_FILENAMES "/usr/share/glvnd/egl_vendor.d/50_mesa.json"
+    __GLX_VENDOR_LIBRARY_NAME "mesa"
+    VK_DRIVER_FILES "/usr/share/vulkan/icd.d/intel_icd.x86_64.json"
 }
 
 prefer-no-csd

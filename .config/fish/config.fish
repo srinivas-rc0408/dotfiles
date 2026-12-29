@@ -95,8 +95,8 @@ if status is-interactive
         echo "─────────────────"
     end
 
-    function prime-run
-        command prime-run $argv
+    function prime-run --description "run on the NVIDIA GPU"
+        env -u __EGL_VENDOR_LIBRARY_FILENAMES -u __GLX_VENDOR_LIBRARY_NAME -u VK_DRIVER_FILES prime-run $argv
     end
 
     function comb
