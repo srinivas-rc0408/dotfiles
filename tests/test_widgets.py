@@ -545,9 +545,29 @@ class SplashTests(unittest.TestCase):
             data, stride, edge = bytes(picture.get_data()), picture.get_stride(), (picture.get_width() - 160) // 2
             return b"".join(data[(edge + y) * stride + edge * 4:(edge + y) * stride + (edge + 160) * 4:4] for y in range(160))
         for before, after in (("wake", "split"), ("split", "turn"), ("turn", "turn"), ("turn", "melt"), ("melt", "back"), ("back", "wink"),
-                              ("wink", "glance"), ("glance", "wink"), ("doze", "sleep"), ("sleep", "sleep")):
+                              ("wink", "glance"), ("glance", "wink"), ("sleep", "sleep")):
             a, b = middle(f"boot/{before}-{scenes[before] - 1}.png"), middle(f"boot/{after}-0.png")
             self.assertLess(sum(abs(p - q) for p, q in zip(a, b)) / len(a), 6, f"{before} -> {after}")
+
+    def test_power_menu_hands_over_to_the_shutdown_animation(self):
+        """What the power menu shows last is what the boot theme shows first, so switching off is one movement."""
+        import cairo, io, math, zipfile
+        pack = zipfile.ZipFile(self.ROOT / "system/usr/share/plymouth/themes/s10/frames.zip")
+
+        def power(name):
+            data = pack.read(f"power/{name}.raw")
+            side, half = math.isqrt(len(data)), 60
+            return b"".join(data[(side // 2 + y) * side + side // 2 - half:(side // 2 + y) * side + side // 2 + half] for y in range(-half, half))
+
+        def boot(name):
+            picture = cairo.ImageSurface.create_from_png(io.BytesIO(pack.read(f"boot/{name}.png")))
+            data, stride, mid, half = bytes(picture.get_data()), picture.get_stride(), picture.get_width() // 2, 60
+            return b"".join(data[(mid + y) * stride + (mid - half) * 4:(mid + y) * stride + (mid + half) * 4:4] for y in range(-half, half))
+        count = {s: sum(n.startswith(f"power/{s}-") for n in pack.namelist()) for s in ("pearl", "doze", "ready", "split", "turn")}
+        self.assertTrue(all(count.values()), count)
+        for a, b in ((power(f"doze-{count['doze'] - 1}"), boot("sleep-0")), (power("turn-0"), boot("turn-0")),
+                     (power(f"ready-{count['ready'] - 1}"), power("split-0")), (power(f"split-{count['split'] - 1}"), power("turn-0"))):
+            self.assertLess(sum(abs(p - q) for p, q in zip(a, b)) / len(a), 5)
 
     def test_lts_entry_is_never_written(self):
         script = (self.ROOT / ".local/bin/s10-splash").read_text()
@@ -563,7 +583,7 @@ class SoundTests(unittest.TestCase):
         script = Path(__file__).resolve().parents[1] / ".local/bin/s10-sound"
         with tempfile.TemporaryDirectory() as tmp:
             subprocess.run([sys.executable, str(script), "--make", tmp], check=True)
-            for name, limit in (("rise", .46), ("sleep", .51), ("hold", .23)):
+            for name, limit in (("rise", .46), ("sleep", .51), ("again", .46), ("hold", .23)):
                 with wave.open(f"{tmp}/{name}.wav") as f:
                     data = array("h", f.readframes(f.getnframes()))
                 self.assertLess(max(map(abs, data)) / 32768, limit)

@@ -114,7 +114,8 @@ your wallpaper, so text behind it never shows through. If it is not running, `la
 
 `s10-splash` installs a Plymouth theme: a drop of black chrome lands, opens the two eyes from the bar, splits into three
 that circle while the laptop starts, and melts back together near the end. On the first lock screen after start-up the
-drop opens to a ring and becomes the clock (`s10-drop`). At power off its eyes close and it shrinks to a breathing bead.
+drop opens to a ring and becomes the clock (`s10-drop`). In the power menu it sits in the middle: the button you hold becomes a bead that it swallows. Then it falls
+asleep and shrinks to a breathing light (power off) or splits and circles (restart), and Plymouth goes on from that picture.
 Every picture is rendered beforehand with reflections and motion blur (`render.py` makes `frames.zip`; you only need it
 after changing the design), so Plymouth just plays them.
 
@@ -126,9 +127,8 @@ old one. The LTS entry is never touched. `s10-splash --undo` goes back.
 
 ## Sounds
 
-`s10-sound` makes three soft sounds from sine waves: a water drop and three quiet notes on the first lock screen
-after start-up, a hum while you
-hold a power button, and falling notes when the laptop goes to sleep or off. They follow your volume and mute.
+`s10-sound` makes its sounds from sine waves: a water drop and three quiet notes on the first lock screen after
+start-up, a hum while you hold a power button, falling notes for sleep and power off, rising ones for a restart. They follow your volume and mute.
 `s10-sound off` silences them, `s10-sound on` brings them back.
 
 ## Everyday commands

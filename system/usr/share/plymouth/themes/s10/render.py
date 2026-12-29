@@ -2,10 +2,10 @@
 """Renders the S10 drop: a drop of black chrome with the two eyes from the bar. Result: frames.zip, next to this file.
 
 Only needed after changing the design (python-numpy, a few minutes):   python3 render.py [frames.zip]
-s10-splash takes the boot pictures from frames.zip, s10-drop the ones for the lock screen, so both always match.
+s10-splash takes the boot pictures from frames.zip, s10-drop the ones for the lock screen and the power menu, so all of them match.
 
 The drop is a real surface: distance to the shape -> slope -> what a mirror with that slope reflects in a dark studio
-with one soft light above, one low, one at the side. Every picture is the average of several moments (motion blur) and
+with a single soft light above. Every picture is the average of several moments (motion blur) and
 drawn at double size, so edges stay clean. Units are screen pixels.
 """
 import math
@@ -49,25 +49,30 @@ def spring(t, pace=1.5, calm=5.5):
 
 def draw(size, drops=(), hole=0., tube=BALL, k=0., apart=0., squash=0., light=1., lamp=0.,
          eyes=0., lid=1., look=(0., 0.), grow=0., flat=0.):
-    """One moment. drops: (x, y, radius); hole > 0 opens the drop to a ring of that radius and `tube` thickness.
+    """One moment. drops: (x, y, radius, direction, rush); hole > 0 opens the drop to a ring of that radius and `tube` thickness.
     lamp 1 lifts the studio light off the face. eyes: brightness, lid: 0 closed 1 open, look: where to, in radians."""
     ss = 2
     y, x = np.mgrid[0:size * ss, 0:size * ss].astype(np.float32)
     x, y = (x + .5) / ss - size / 2, (y + .5) / ss - size / 2
     sx, sy = x / (1 + squash), y / (1 - squash)
+    shade = 1
     if drops:
         fields = []
-        for cx, cy, r in drops:
-            dx, dy = sx - cx, sy - cy
-            q = np.sqrt(dx * dx + dy * dy) + 1e-4
-            fields.append((q - r, dx / q, dy / q, r))
+        for cx, cy, r, way, rush in drops:         # moving fast (rush 1) a drop is long, with a rounder front and a slim tail
+            c, n = math.cos(way), math.sin(way)
+            long = 1 + .20 * rush
+            along, across = ((sx - cx) * c + (sy - cy) * n) / long, (sy - cy) * c - (sx - cx) * n
+            across = across * math.sqrt(long) / (1 + .17 * rush * np.clip(along / r, -1.2, 1.2))
+            q = np.sqrt(along * along + across * across) + 1e-4
+            fields.append((q - r, (along * c - across * n) / q, (along * n + across * c) / q, r))
         low = np.minimum.reduce([f[0] for f in fields])
         total = gx = gy = depth = 0
         for d, a, b, r in fields:                 # drops melt into each other
             e = np.exp(-(d - low) / k)
             total, gx, gy, depth = total + e, gx + e * a, gy + e * b, depth + e * r
-        d = low - k * np.log(total) + k * math.log(len(fields)) * (1 - apart)
+        d = low - k * np.log(total) + k * math.log(3) * (1 - apart)
         gx, gy, depth = gx / total, gy / total, depth / total
+        shade = soft((np.hypot(gx, gy) - .78) / .20)      # the light sits on the drops, never in the necks between them
     else:
         q = np.sqrt(sx * sx + sy * sy) + 1e-4
         side = np.sign(q - hole) if hole else 1
@@ -76,13 +81,12 @@ def draw(size, drops=(), hole=0., tube=BALL, k=0., apart=0., squash=0., light=1.
     u = c01(1 + d / np.maximum(depth, .1))
     nx, ny = gx * u, gy * u
     nz = np.sqrt(c01(1 - nx * nx - ny * ny))
-    rx, up = 2 * nz * nx, -2 * nz * ny
-    low_edge = .42 + .40 * lamp
-    v = .030 + .075 * c01(up + .2)
-    v = v + (1 - .18 * lamp) * soft((up - low_edge) / .10) * soft((.95 + .2 * lamp - up) / .10) * soft((.80 - np.abs(rx + .12)) / .14)
-    v = v + (.50 - .30 * lamp) * soft((-up - .60 - .16 * lamp) / .16) * soft((.97 + .2 * lamp + up) / .12) * soft((.62 - np.abs(rx)) / .2)
-    v = v + (.70 - .70 * lamp) * soft((rx - .72) / .10) * soft((.30 - np.abs(up)) / .2)
-    v = v + (.35 + .25 * lamp) * (1 - nz) ** 3
+    up = -2 * nz * ny
+    oval = np.hypot((ny + .60 + .05 * lamp) / (.25 - .085 * lamp), nx / (.47 - .13 * lamp))
+    echo = np.hypot((ny - .74) / .16, nx / .36)
+    v = .022 + .050 * c01(up + .1)                # one soft oval light above, its faint echo below, a thin bright edge: nothing else
+    v = v + soft((1.13 - oval) / .26) * shade * (1 - .10 * lamp) + (.12 - .08 * lamp) * soft((1.2 - echo) / .7) * shade
+    v = v + (.42 + .20 * lamp) * (1 - nz) ** 3.2
     if hole:                                      # no stray sparkle while the hole is still tiny
         v = np.where(q < hole, v * smooth((hole - 85) / 60), v)
     plain = flat ** 5                             # a line this thin has no room for reflections
@@ -121,15 +125,15 @@ def rest(size=320, **more):
 
 
 TURN = .96                                        # a third of a circle; looks the same after it, so it repeats without a seam
-WAKE = 1.86
+WAKE = 1.50
 
 
 def wake(t):
     size = max(.02, spring(t - .02))
-    lid = glide((t - .52) / .30) * (1 if t < 1.0 else blink(t, 1.02))
-    away = glide((t - 1.58) / .22)
-    seen = smooth((t - .46) / .10) * (1 - smooth((t - 1.70) / .12))
-    lamp = glide((t - .28) / .32) * (1 - glide((t - 1.62) / .24))
+    lid = glide((t - .46) / .32)
+    away = glide((t - 1.14) / .20)
+    seen = smooth((t - .40) / .10) * (1 - smooth((t - 1.29) / .10))
+    lamp = glide((t - .24) / .32) * (1 - glide((t - 1.20) / .29))
     return draw(320, tube=BALL * size, squash=.09 * math.exp(-5 * t) * math.sin(15 * t), light=smooth(t / .10),
                 lamp=lamp, eyes=seen, lid=max(0., lid - away))
 
@@ -139,8 +143,11 @@ def three(t, apart):
     turn = TAU / 3 * (p - .115 * math.sin(TAU * p)) - math.pi / 2          # never stops, but breathes
     circle = ORBIT * apart * (1 - .055 * math.cos(TAU * p) * apart)
     r = BALL + (DROP - BALL) * apart
-    return draw(500, [(circle * math.cos(turn + i * TAU / 3), circle * math.sin(turn + i * TAU / 3), r) for i in range(3)],
-                k=20 + 12 * (1 - apart), apart=apart)
+    speed = (1 - .72 * math.cos(TAU * p)) / 1.72                            # 0.16 to 1: a fast drop is long, a slow one round
+    rush = (speed - .16) / .84 * apart
+    places = [turn + i * TAU / 3 for i in range(3)]
+    return draw(500, [(circle * math.cos(a), circle * math.sin(a), r, a + math.pi / 2 - .22 * rush, rush) for a in places],
+                k=15 + 17 * (1 - apart), apart=apart)
 
 
 def split(t):
@@ -179,29 +186,39 @@ def opening(t):                                   # the drop opens to the ring; 
     side = glide((t - 1.02) / .24)
     shut = glide((t - 1.34) / .17)
     return draw(500, hole=RING * o, tube=tube, lamp=1, flat=o, grow=o, eyes=1 - smooth((t - 1.47) / .10),
-                lid=min(1, blink(t, .10, .10, .05, .30)) * (1 - shut), look=(.17 * side, -.09 * side))
+                lid=1 - shut, look=(.17 * side, -.09 * side))
 
 
-def doze(t):                                      # power off: tired eyes, once more half open, then the drop shrinks to a bead
-    lid = 1 - .55 * glide((t - .30) / .35) - .45 * glide((t - .72) / .28) + .42 * glide((t - 1.06) / .24) - .42 * glide((t - 1.40) / .30)
-    small = glide((t - 1.78) / .72)
-    ready = .035 * math.sin(math.pi * smooth((t - 1.55) / .34)) if 1.55 < t < 1.89 else 0
-    return draw(320, tube=BALL * (1 + ready) * (1 - small) + 9 * small, light=smooth(t / .32), lamp=1 - glide((t - 1.60) / .3), flat=small,
-                eyes=1 - smooth((t - 1.70) / .14), lid=max(0., lid))
+def doze(t):                                      # power off: heavy eyes close, the drop shrinks to a bead of light
+    lid = 1 - .62 * glide(t / .42) - .38 * glide((t - .46) / .24)
+    small = glide((t - .78) / .66)
+    ready = .04 * math.sin(math.pi * smooth((t - .60) / .32)) if .60 < t < .92 else 0
+    return draw(320, tube=BALL * (1 + ready) * (1 - small) + 9 * small, lamp=1 - glide((t - .66) / .3), flat=small,
+                eyes=1 - smooth((t - .70) / .10), lid=max(0., lid))
 
 
 def sleep(t):                                     # and breathes until the laptop is off
     return draw(160, tube=9, flat=1, light=.60 + .40 * math.cos(TAU * t / 2.4))
 
 
-SCENES = {"wake": (wake, WAKE, 3), "split": (split, TURN, 4), "turn": (turn, TURN, 4), "melt": (melt, TURN, 4), "back": (back, .92, 2),
-          "wink": (wink, .34, 2), "glance": (glance, 1.64, 2), "doze": (doze, 2.52, 3), "sleep": (sleep, 2.4, 1),
-          "open": (opening, OPEN, 4)}
+def ready(t):                                     # restart: eyes shut, and off it goes (split, then turn)
+    return draw(320, lamp=1 - glide(t / .30), eyes=1 - smooth((t - .18) / .10), lid=1 - glide(t / .20))
+
+
+def pearl(t):                                     # the drop of the power menu; its eyes are live and drawn there
+    return draw(320, lamp=1)
+
+
+BOOT = {"wake": (wake, WAKE, 3), "split": (split, TURN, 4), "turn": (turn, TURN, 4), "melt": (melt, TURN, 4), "back": (back, .92, 2),
+        "wink": (wink, .34, 2), "glance": (glance, 1.64, 2), "sleep": (sleep, 2.4, 1)}          # start-up and switching off
+LOCK = {"open": (opening, OPEN, 4)}                                                             # first lock screen
+POWER = {"pearl": (pearl, .01, 1), "doze": (doze, 1.46, 3), "ready": (ready, .30, 2), "split": (split, TURN, 4), "turn": (turn, TURN, 4)}
+SETS = {"boot": (BOOT, BOOT_FPS), "lock": (LOCK, LOCK_FPS), "power": (POWER, LOCK_FPS)}
 
 
 def picture(job):
-    scene, t, step = job
-    paint, _, moments = SCENES[scene]
+    group, scene, t, step = job
+    paint, _, moments = SETS[group][0][scene]
     v = sum(paint(t + step * .6 * i / moments) for i in range(moments)) / moments
     return (v * 255 + .5).astype(np.uint8)
 
@@ -222,18 +239,18 @@ def png(v):
 def main():
     target = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).with_name("frames.zip")
     jobs, names = [], []
-    for scene, (_, length, _) in SCENES.items():
-        fps = LOCK_FPS if scene == "open" else BOOT_FPS
-        for n in range(round(length * fps)):
-            jobs.append((scene, n / fps, 1 / fps))
-            names.append((scene, n))
+    for group, (scenes, fps) in SETS.items():
+        for scene, (_, length, _) in scenes.items():
+            for n in range(max(1, round(length * fps))):
+                jobs.append((group, scene, n / fps, 1 / fps))
+                names.append((group, scene, n))
     with Pool() as pool, zipfile.ZipFile(target, "w") as pack:
         y, x = np.mgrid[0:10, 0:10] - 4.5         # one typed character, if a disk password is ever asked
         pack.writestr(zipfile.ZipInfo("boot/dot.png", (2026, 1, 1, 0, 0, 0)), png((c01(4.5 - np.hypot(x, y)) * 255).astype(np.uint8)))
-        for (scene, n), v in zip(names, pool.imap(picture, jobs, 2)):
-            lock = scene == "open"                # the lock screen wants plain brightness: quick to load, and see-through
-            info = zipfile.ZipInfo(f"{'lock' if lock else 'boot'}/{scene}-{n}.{'raw' if lock else 'png'}", (2026, 1, 1, 0, 0, 0))
-            pack.writestr(info, v.tobytes() if lock else png(v), zipfile.ZIP_DEFLATED if lock else zipfile.ZIP_STORED, 9)
+        for (group, scene, n), v in zip(names, pool.imap(picture, jobs, 2)):
+            raw = group != "boot"                 # the desktop wants plain brightness: quick to load, and see-through
+            info = zipfile.ZipInfo(f"{group}/{scene}-{n}.{'raw' if raw else 'png'}", (2026, 1, 1, 0, 0, 0))
+            pack.writestr(info, v.tobytes() if raw else png(v), zipfile.ZIP_DEFLATED if raw else zipfile.ZIP_STORED, 9)
     print(f"{len(jobs)} pictures, {target.stat().st_size / 1e6:.1f} MB")
 
 

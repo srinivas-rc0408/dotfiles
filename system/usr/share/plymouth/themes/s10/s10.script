@@ -2,7 +2,8 @@
 #
 # Start      the drop lands and opens its eyes, splits into three that circle while the laptop starts, melts back
 #            together near the end and looks at you. On the lock screen the same drop opens and becomes the clock.
-# Power off  tired eyes close, the drop shrinks to a bead of light that breathes until the laptop is off.
+# Power off  the power menu (s10-powerscreen) ends with a breathing bead of light: it goes on here until the laptop is off.
+# Restart    the menu ends with the three circling drops: they go on here.
 #
 # Everything is rendered beforehand (render.py), one picture per refresh; this script only decides which scene is next.
 # Scenes start and end with matching pictures, so every change of scene is invisible.
@@ -24,11 +25,10 @@ fun scene(name, count) {
   global.counts[scenes] = count;
   global.scenes++;
 }
-if (leaving) {
-  scene("doze", 126);
-  scene("sleep", 120);
-} else {
-  scene("wake", 93);
+if (mode == "reboot") scene("turn", 48);
+else if (leaving) scene("sleep", 120);
+else {
+  scene("wake", 75);
   scene("split", 48);
   scene("turn", 48);
   scene("melt", 48);
@@ -58,6 +58,7 @@ n = 0;                                      # next picture of the scene
 last = counts[0];
 rest = 0;                                   # refreshes to wait before the next blink
 looks = 0;
+light = 0;                                  # when leaving, the picture comes up softly out of the black
 ready = 0;                                  # the start-up is nearly over
 asking = 0;
 
@@ -76,7 +77,7 @@ fun play(name) {
 }
 
 fun next_scene() {
-  if (playing == "doze" || playing == "sleep") play("sleep");
+  if (leaving) play(playing);
   else if (playing == "wake") play("split");
   else if (playing == "split" || playing == "turn") {
     if (ready) play("melt"); else play("turn");
@@ -95,6 +96,11 @@ fun refresh() {
   if (rest > 0) {
     global.rest--;
     return;
+  }
+  if (leaving && light < 1) {
+    global.light += 0.04;
+    if (light > 1) global.light = 1;
+    drop.SetOpacity(light * light * (3 - 2 * light));
   }
   show(picture[playing][n]);
   global.n++;
@@ -135,7 +141,7 @@ Plymouth.SetDisplayNormalFunction(normal);
 
 fun password(prompt, count) {
   global.asking = 1;                        # the drop waits, eyes open
-  show(picture["wake"][45]);
+  show(picture["wake"][50]);
   say(prompt);
   for (i = 0; i < count || bullet[i]; i++) {
     if (!bullet[i]) bullet[i] = Sprite(dot);
