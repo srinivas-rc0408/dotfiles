@@ -1,0 +1,428 @@
+#!/usr/bin/python3
+"""s10-powerscreen — the full-screen power menu (bar icon or Win+X). Loaded by s10-panels.
+
+  L lock    S sleep         one tap or click
+  E log out R restart U power off      hold: the ring fills, the hum climbs; let go early and nothing happens
+  arrows + Enter work too; Esc or a click on empty space leaves
+
+The eyes watch your pointer and react to the choice. When a hold completes they close and drift to the middle of
+the screen, which is exactly where the shutdown animation (s10-splash) picks them up.
+"""
+import math
+import os
+import subprocess
+import time
+from pathlib import Path
+
+from gi.repository import Gdk, GdkPixbuf, GLib, GtkLayerShell as Layer
+
+WHITE, AMBER, RED, BLUE = (1., 1., 1.), (1., .76, .36), (1., .42, .42), (.62, .74, 1.)
+HOLD, W, H, GAP, SIZE = .75, 1000, 640, 136, 92
+EYES_Y, ROW_Y = 176, 420
+HOME = Path.home()
+JOBS = {"pacman": "a package update", "yay": "a package update", "paru": "a package update", "makepkg": "a package build",
+        "mkinitcpio": "a boot image build", "fwupdmgr": "a firmware update", "dd": "a disk copy", "rsync": "a file copy", "cp": "a file copy",
+        "mv": "a file move", "ffmpeg": "a video job", "wf-recorder": "a screen recording", "gpu-screen-reco": "a screen recording",
+        "fastboot": "a phone flash", "mtk": "a phone backup or flash", "mtk.py": "a phone backup or flash", "edl": "a phone backup or flash"}
+#        letter  name         icon                   colour  hold   eyes  what it says                     command
+CHOICES = (("l", "Lock", "system-lock-screen", WHITE, False, .62, "Lock the screen", ["sh", f"{HOME}/.local/bin/s10-lock", "-f"]),
+           ("s", "Sleep", "weather-clear-night", BLUE, False, .30, "Save power, wake in a second", ["systemctl", "suspend"]),
+           ("e", "Log out", "system-log-out", WHITE, True, 1.0, "Close everything and sign out", ["niri", "msg", "action", "quit", "--skip-confirmation"]),
+           ("r", "Restart", "system-reboot", AMBER, True, 1.12, "Start fresh", ["systemctl", "reboot"]),
+           ("u", "Power off", "system-shutdown", RED, True, .80, "See you soon", ["systemctl", "poweroff"]))
+
+
+def running_jobs(proc=Path("/proc")):
+    """Work that switching off would destroy, in plain words. Reads program names only."""
+    found = []
+    for entry in proc.glob("[0-9]*"):
+        try:
+            words = (entry / "cmdline").read_bytes().split(b"\0")
+            names = {(entry / "comm").read_text().strip()} | {os.path.basename(w.decode(errors="replace")) for w in words[:2]}
+        except OSError:
+            continue
+        found += [JOBS[n] for n in names if n in JOBS]
+    return sorted(set(found))
+
+
+def follow(value, goal, dt, speed, near=.002):
+    value += (goal - value) * (1 - math.exp(-dt * speed))
+    return goal if abs(goal - value) < near else value
+
+
+def smooth(t):
+    t = max(0., min(1., t))
+    return t * t * (3 - 2 * t)
+
+
+class Button:
+    def __init__(self, spec):
+        self.key, self.name, self.icon_name, self.colour, self.hold, self.eyes, self.about, self.command = spec
+        self.fill, self.lit, self.rise, self.wait, self.icon, self.burst = 0., 0., 0., 0., None, 0.
+
+
+class PowerScreen:
+    def __init__(self, app, stage, kit):
+        self.app, self.kit = app, kit
+        self.goal, self.shown, self.t, self.last, self.tick = 0., 0., 0., 0., 0
+        self.buttons, self.at, self.down, self.done, self.gone = [Button(c) for c in CHOICES], None, None, None, 0.
+        self.gaze, self.look, self.open_, self.blink, self.next_blink = [0., 0.], [0., 0.], 0., 9., 1.
+        self.title, self.about, self.warning, self.hum, self.back = "", "", "", None, None
+        edge = Layer.Edge
+        self.win = stage.layer(edge.TOP, edge.BOTTOM, edge.LEFT, edge.RIGHT)
+        Layer.set_exclusive_zone(self.win, -1)         # over the bar as well
+        self.win.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.POINTER_MOTION_MASK)
+        self.win.connect("draw", self.paint)
+        self.win.connect("motion-notify-event", self.motion)
+        self.win.connect("button-press-event", self.press)
+        self.win.connect("button-release-event", lambda *_: self.let_go() or True)
+        self.win.connect("key-press-event", self.key)
+        self.win.connect("key-release-event", self.key_up)
+        self.sound("--make")                           # built once, so the hum starts the moment you press
+
+    # ---- open and close
+    def toggle(self):
+        self.close() if self.goal else self.open()
+
+    def open(self):
+        self.goal, self.at, self.down, self.done, self.gone, self.t = 1., None, None, None, 0., 0.
+        self.open_, self.blink, self.next_blink, self.mouse = 0., 9., 1.5, None
+        self.gaze, self.look = [0., 0.], [0., 0.]
+        for i, b in enumerate(self.buttons):
+            b.fill = b.lit = b.rise = b.burst = 0.
+            b.wait = .07 + .045 * i
+            if b.icon is None:
+                b.icon = self.kit.icon(b.icon_name, size=28).get_property("surface")
+        up, info = float(self.kit.read("/proc/uptime", "0").split()[0]) / 3600, self.kit.battery()
+        self.title = time.strftime("%H:%M")
+        self.idle = f"On for {self.kit.hours(up)}" + (f"   ·   battery {info['percent']}%" if info else "")
+        self.about = self.idle
+        jobs = running_jobs()
+        self.warning = f"Still running: {', '.join(jobs)}. Let it finish first." if jobs else ""
+        self.make_back()
+        self.win.show_all()
+        Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.EXCLUSIVE)
+        self.animate()
+
+    def close(self):
+        if self.goal and not self.done:
+            self.goal = 0.
+            self.let_go()
+            Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.NONE)
+            self.animate()
+
+    # ---- sound
+    def sound(self, name):
+        self.hush()
+        try:
+            return subprocess.Popen([os.environ.get("S10_PY", "/usr/bin/python3"), str(HOME / ".local/bin/s10-sound"), name],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            return None
+
+    def hush(self):
+        if self.hum and self.hum.poll() is None:
+            self.hum.terminate()
+        self.hum = None
+
+    # ---- input
+    def spot(self, i):
+        return W / 2 + (i - (len(self.buttons) - 1) / 2) * GAP, ROW_Y
+
+    def under(self, x, y):
+        for i in range(len(self.buttons)):
+            cx, cy = self.spot(i)
+            if abs(x - cx) < GAP / 2 and -SIZE / 2 - 10 < y - cy < SIZE / 2 + 40:
+                return i
+        return None
+
+    def watch(self, dx, dy):
+        far = math.hypot(dx, dy) or 1
+        reach = min(1, far / 260)
+        self.look = [dx / far * reach, dy / far * reach]
+
+    def corner(self):
+        """Top left of the drawing, which sits in the middle of the screen."""
+        return (self.win.get_allocated_width() - W) / 2, (self.win.get_allocated_height() - H) / 2
+
+    def motion(self, _w, ev):
+        ox, oy = self.corner()
+        self.watch(ev.x - ox - W / 2, ev.y - oy - EYES_Y)
+        moved = self.mouse and math.hypot(ev.x - self.mouse[0], ev.y - self.mouse[1]) > 2
+        self.mouse = (ev.x, ev.y)
+        index = self.under(ev.x - ox, ev.y - oy)
+        if moved and not self.done:
+            if self.down is not None and index != self.down:
+                self.let_go()                          # sliding off cancels
+            self.choose(index)
+        self.win.get_window().set_cursor(Gdk.Cursor.new_from_name(self.win.get_display(), "pointer" if index is not None else "default"))
+        return True
+
+    def choose(self, index):
+        self.at = index
+        self.about = self.idle if index is None else self.buttons[index].about
+
+    def press(self, _w, ev):
+        ox, oy = self.corner()
+        index = self.under(ev.x - ox, ev.y - oy)
+        if index is None:
+            self.close()
+        elif ev.type == Gdk.EventType.BUTTON_PRESS:
+            self.start(index)
+        return True
+
+    def start(self, index):
+        if self.done or self.down is not None:
+            return
+        self.choose(index)
+        button = self.buttons[index]
+        if button.hold:
+            self.down = index
+            self.about = f"Keep holding to {button.name.lower()}"
+            self.hum = self.sound("hold")
+        else:
+            button.burst = .001
+            self.finish(button)
+
+    def let_go(self):
+        if self.down is not None and not self.done:
+            self.down = None
+            self.hush()
+            self.choose(self.at)
+
+    def key(self, _w, ev):
+        name = (Gdk.keyval_name(ev.keyval) or "").lower()
+        letters = [b.key for b in self.buttons]
+        if name == "escape":
+            self.close()
+        elif name in ("left", "right", "tab", "iso_left_tab") and self.down is None and not self.done:
+            step = 1 if name in ("right", "tab") else -1
+            self.choose((self.at + step) % len(letters) if self.at is not None else 0 if step > 0 else len(letters) - 1)
+            self.watch((self.spot(self.at)[0] - W / 2) * 1.2, 160)
+        elif name in ("return", "kp_enter", "space") and self.at is not None:
+            self.start(self.at)
+        elif name in letters:
+            self.watch((self.spot(letters.index(name))[0] - W / 2) * 1.2, 160)
+            self.start(letters.index(name))
+        else:
+            return False
+        return True
+
+    def key_up(self, _w, ev):
+        name = (Gdk.keyval_name(ev.keyval) or "").lower()
+        if self.down is not None and name in (self.buttons[self.down].key, "return", "kp_enter", "space"):
+            self.let_go()
+        return True
+
+    # ---- acting
+    def finish(self, button):
+        self.done, self.down = button, None
+        self.hush()
+        if button.key in "sru":
+            self.sound("sleep")
+        self.about = {"l": "", "s": "Good night", "e": "Bye for now", "r": "Back in a moment", "u": "Good night"}[button.key]
+        GLib.timeout_add(260 if button.key == "l" else 1150, self.act, button)
+
+    def act(self, button):
+        def answered(ok, _out):
+            if not ok:
+                self.refused("Something is blocking it, or permission is missing")
+        self.kit.run(button.command, answered)
+        if button.key in "ls":                         # the desktop is still there afterwards
+            GLib.timeout_add(700, self.leave)
+        else:
+            GLib.timeout_add_seconds(25, self.refused, "It is taking unusually long")
+        return False
+
+    def leave(self):
+        self.done = None
+        self.close()
+        return False
+
+    def refused(self, why):
+        """Never leave you on a black screen: bring the menu back and say why."""
+        if self.goal and self.done:
+            self.done, self.gone, self.warning, self.at = None, 0., why, None
+            self.about = self.idle
+            for b in self.buttons:
+                b.burst = b.fill = 0.
+            self.animate()
+        return False
+
+    # ---- motion
+    def animate(self):
+        if not self.tick:
+            self.last = time.monotonic()
+            self.tick = self.win.add_tick_callback(self.frame)
+
+    def frame(self, *_):
+        now = time.monotonic()
+        settled = self.shown == self.goal and self.gone in (0., 1.)
+        calm = settled and self.down is None and self.blink > .3 and self.t > 1.2 and self.gaze == self.look and all(
+            b.fill == 0 and b.burst in (0., 1.) and b.lit == float(i == self.at) for i, b in enumerate(self.buttons))
+        if settled and now - self.last < (.060 if calm else .0125):      # quick while something moves, slow while it waits
+            return True
+        dt, self.last = min(now - self.last, .034), now
+        self.t += dt
+        before = self.shown, self.gone
+        self.shown = follow(self.shown, self.goal, dt, 11 if self.goal else 19, .004)
+        self.gone = min(1., self.gone + dt / .95) if self.done and self.done.key != "l" else max(0., self.gone - dt * 3)
+        for i, b in enumerate(self.buttons):
+            if b.wait > 0:
+                b.wait -= dt
+                continue
+            b.rise = follow(b.rise, 1., dt, 11)
+            b.lit = follow(b.lit, float(i in (self.at, self.down)), dt, 15)
+            if self.down == i:
+                b.fill = min(1., b.fill + dt / HOLD)
+                if b.fill >= 1:
+                    b.burst = .001
+                    self.finish(b)
+            elif self.done is not b:
+                b.fill = max(0., b.fill - dt * 3.2)
+            if b.burst:
+                b.burst = min(1., b.burst + dt / .6)
+        if self.t > self.next_blink:
+            self.blink, self.next_blink = 0., self.t + 2.4 + (self.t * 7.3) % 2.8
+        self.blink += dt
+        self.gaze = [follow(g, 0. if self.done else v, dt, 9) for g, v in zip(self.gaze, self.look)]
+        want = 1.
+        if self.done:
+            want = 0. if self.done.key != "l" else .5
+        elif self.down is not None:
+            want = max(.12, 1 - .88 * smooth(self.buttons[self.down].fill))       # heavier and heavier
+        elif self.at is not None:
+            want = self.buttons[self.at].eyes
+        self.open_ = follow(self.open_, want if self.t > .15 else 0., dt, 6 if self.done else 11)
+        if self.shown == self.goal == 0:
+            self.tick = 0
+            self.win.hide()
+            return False
+        if before != (self.shown, self.gone):
+            self.win.queue_draw()
+        else:                                          # the backdrop stands still: redraw the middle only
+            self.win.queue_draw_area(*map(int, self.corner()), W, H)
+        return True
+
+    # ---- drawing
+    def make_back(self):
+        """Your wallpaper, blurred. Same recipe as the launcher's glass, for the whole screen."""
+        try:
+            path = (HOME / "Pictures/wall.jpg").resolve(strict=True)
+            stamp = str(path), path.stat().st_mtime
+        except OSError:
+            stamp = None
+        if self.back and self.back[0] == stamp:
+            return
+        surface = None
+        if stamp:
+            try:
+                pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(stamp[0], 192, 108, False)
+                for size in ((40, 22), (96, 54), (30, 17), (240, 135)):
+                    pix = pix.scale_simple(*size, GdkPixbuf.InterpType.BILINEAR)
+                surface = Gdk.cairo_surface_create_from_pixbuf(pix, 1, None)
+            except GLib.Error:
+                pass
+        self.back = stamp, surface
+
+    def paint_back(self, cr):
+        w, h = self.win.get_allocated_width(), self.win.get_allocated_height()
+        cr.set_operator(1)                             # replace what was there: this window is one flat layer
+        cr.set_source_rgba(.022, .022, .03, self.shown)
+        cr.paint()
+        cr.set_operator(2)
+        if self.back and self.back[1] and self.gone < 1:
+            surface = self.back[1]
+            cr.save()
+            cr.scale(w / surface.get_width(), h / surface.get_height())
+            cr.set_source_surface(surface, 0, 0)
+            cr.paint_with_alpha(.26 * self.shown * (1 - smooth(self.gone)))
+            cr.restore()
+
+    def eye(self, cr, cx, cy, width, height, light):
+        for i in range(9, 0, -1):                      # soft light around it
+            grow = i * 4.4
+            self.kit.rounded(cr, cx - width / 2 - grow, cy - height / 2 - grow, width + 2 * grow, height + 2 * grow, min(width, height) / 2 + grow)
+            cr.set_source_rgba(.58, .70, 1., .0035 * (10 - i) * light)
+            cr.fill()
+        self.kit.rounded(cr, cx - width / 2, cy - height / 2, width, height, min(width, height) / 2)
+        cr.set_source_rgba(.985, .99, 1., light)
+        cr.fill()
+
+    def paint(self, _w, cr):
+        self.paint_back(cr)
+        cr.translate(*map(int, self.corner()))
+        shown, away = self.shown, smooth(self.gone * 1.8)
+        text, eased = self.kit.text, self.kit.ease(self.shown)
+        # eyes: at the top, or on their way to the exact middle of the screen, where the shutdown animation has them
+        lid = 1.
+        if self.blink < .26 and not self.done:
+            lid = 1 - smooth(self.blink / .08) + smooth((self.blink - .10) / .16)
+        tall = 4 + 54 * max(0., self.open_ * lid)
+        ey = EYES_Y + (H / 2 - EYES_Y) * smooth(self.gone)
+        gx, gy = self.gaze[0] * 15, self.gaze[1] * 8
+        lean = self.gaze[0] * 5                        # the nearer eye grows a little: it reads as turning the head
+        for side in (-1, 1):
+            self.eye(cr, W / 2 + side * 29 + gx, ey + gy + 14 * (1 - eased), 26, tall + (side * lean if tall > 20 else 0), shown * (1 - .25 * smooth(self.gone)))
+        rest = shown * (1 - away)
+        if rest > .01:
+            text(cr, self.title, W / 2, 292, 40, (1, 1, 1, rest), 1, .5)
+            warn = self.warning and not self.done and (self.at is None or self.buttons[self.at].key != "l")    # locking harms nothing
+            text(cr, self.warning if warn else self.about, W / 2, 322, 14, (*(AMBER if warn else (.68, .68, .73)), rest), 0, .5)
+        for i, b in enumerate(self.buttons):
+            cx, cy = self.spot(i)
+            mine = b is self.done
+            alpha = shown * b.rise * (1 - (smooth(self.gone * 1.5) if mine else away))
+            if self.down is not None and i != self.down:
+                alpha *= 1 - .72 * smooth(self.buttons[self.down].fill * 2)       # the others step back while you hold
+            if alpha < .01:
+                continue
+            cy += 34 * (1 - self.kit.ease(b.rise))
+            cr.new_path()                              # text leaves a point behind that the next circle would connect to
+            size = SIZE / 2 * (1 + .07 * b.lit - .05 * (self.down == i))
+            if b.burst:                                # a ring of light runs outwards when it goes through
+                reach = self.kit.ease(b.burst)
+                cr.set_line_width(3 * (1 - reach) + .2)
+                cr.set_source_rgba(*b.colour, .8 * (1 - reach) * shown)
+                cr.arc(cx, cy, size + 6 + 46 * reach, 0, 2 * math.pi)
+                cr.stroke()
+            cr.arc(cx, cy, size, 0, 2 * math.pi)
+            cr.set_source_rgba(1, 1, 1, (.075 + .085 * b.lit) * alpha)
+            cr.fill_preserve()
+            cr.set_line_width(1)
+            cr.set_source_rgba(1, 1, 1, (.10 + .16 * b.lit) * alpha)
+            cr.stroke()
+            level = b.fill
+            if level > 0:
+                cr.save()                              # colour rises inside while the ring closes around it
+                cr.arc(cx, cy, size - .5, 0, 2 * math.pi)
+                cr.clip()
+                top = cy + size - 2 * size * level
+                cr.move_to(cx - size, cy + size)
+                for x in range(-int(size) - 4, int(size) + 5, 4):
+                    cr.line_to(cx + x, top + 2.6 * math.sin(x * .085 + self.t * 7) * min(1, 5 * level * (1.02 - level)))
+                cr.line_to(cx + size, cy + size)
+                cr.close_path()
+                cr.set_source_rgba(*b.colour, .92 * alpha)
+                cr.fill()
+                cr.restore()
+                end = -math.pi / 2 + 2 * math.pi * level
+                for width, glow in ((9, .16), (3.2, 1.)):
+                    cr.set_line_width(width)
+                    cr.set_line_cap(1)
+                    cr.set_source_rgba(*b.colour, glow * alpha)
+                    cr.arc(cx, cy, size + 7, -math.pi / 2, end)
+                    cr.stroke()
+            if b.icon:
+                iw, ih = b.icon.get_width() / b.icon.get_device_scale()[0], b.icon.get_height() / b.icon.get_device_scale()[1]
+                cr.save()
+                cr.translate(cx, cy)
+                cr.scale(1 + .08 * b.lit, 1 + .08 * b.lit)
+                shade = .95 - .87 * smooth((level - .42) / .16)      # turns dark as the colour passes behind it
+                cr.set_source_rgba(shade, shade, shade, alpha)
+                cr.mask_surface(b.icon, -iw / 2, -ih / 2)
+                cr.restore()
+            text(cr, b.name, cx, cy + SIZE / 2 + 32, 14, (1, 1, 1, (.70 + .30 * b.lit) * alpha), 1 if b.lit > .5 else 0, .5)
+        if rest > .01:
+            text(cr, "Hold  E  R  U          tap  L  S          Esc to go back", W / 2, H - 42, 12, (1, 1, 1, .30 * rest), 0, .5)
+        return True

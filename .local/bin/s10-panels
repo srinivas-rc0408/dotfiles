@@ -44,7 +44,7 @@ SYS = Path(os.environ.get("S10_SYS", "/sys/class"))
 INNER = WIDTH - 2 * PAD
 GREEN, AMBER, RED, BLUE, WHITE = (.45, .90, .62), (1., .76, .36), (1., .45, .45), (.48, .74, 1.), (1., 1., 1.)
 # distance of each bar item's centre from the right screen edge
-SPOT = {"sound": 413, "wifi": 340, "bluetooth": 279, "battery": 230, "power": 34}
+SPOT = {"sound": 413, "wifi": 340, "bluetooth": 279, "battery": 230}
 
 CSS = b"""
 window.s10-stage { background: transparent; }
@@ -55,7 +55,6 @@ window.s10-stage { background: transparent; }
 .page label.dim { color: #9a9aa4; font-size: 12px; }
 .page label.cap { color: #7d7d88; font-size: 11px; font-weight: 600; letter-spacing: .4px; }
 .page label.bad { color: #ff8f8f; font-size: 12px; }
-.page label.warn { color: #ffc25c; font-size: 12.5px; }
 .page label.big { font-size: 20px; font-weight: 700; }
 .page label.code { font-size: 26px; font-weight: 700; letter-spacing: 6px; }
 .page button { background-image: none; background-color: rgba(255,255,255,.075); color: #ececf0; border: none; outline: none;
@@ -1686,7 +1685,7 @@ class Sound(Page):
             pill.set_opacity(.45 if muted else 1)
             if kind == "sink":
                 self.status.set_text("Muted" if muted else now.get("description", ""))
-        playing = {s["index"]: s for s in data.get("sink_inputs", []) if "easyeffects" not in str(s.get("properties", {})).lower()}
+        playing = {s["index"]: s for s in data.get("sink_inputs", []) if not any(w in str(s.get("properties", {})).lower() for w in ("easyeffects", "s10/sounds"))}
         for index in set(self.apps) - set(playing):
             self.apps.pop(index).destroy()
         for index, item in playing.items():
@@ -1731,140 +1730,6 @@ class Sound(Page):
         self.app.close()
 
 
-# ------------------------------------------------------------------ power
-JOBS = {"pacman": "a package update", "yay": "a package update", "paru": "a package update", "makepkg": "a package build",
-        "mkinitcpio": "a boot image build", "fwupdmgr": "a firmware update", "dd": "a disk copy", "rsync": "a file copy", "cp": "a file copy",
-        "mv": "a file move", "ffmpeg": "a video job", "wf-recorder": "a screen recording", "gpu-screen-reco": "a screen recording",
-        "fastboot": "a phone flash", "mtk": "a phone backup or flash", "mtk.py": "a phone backup or flash", "edl": "a phone backup or flash"}
-
-
-def running_jobs(proc=Path("/proc")):
-    """Work that switching off would destroy, in plain words. Reads program names only."""
-    found = []
-    for entry in proc.glob("[0-9]*"):
-        try:
-            words = (entry / "cmdline").read_bytes().split(b"\0")
-        except OSError:
-            continue
-        names = {read(entry / "comm")} | {os.path.basename(w.decode(errors="replace")) for w in words[:2]}
-        found += [JOBS[n] for n in names if n in JOBS]
-    return sorted(set(found))
-
-
-class Tile(Canvas):
-    """Button that acts at once, or, with `hold`, only after its fill has reached the end."""
-    HOLD = .75
-
-    def __init__(self, title, key, names, action, hold=False, colour=WHITE):
-        super().__init__((INNER - 10) // 2 if not hold else INNER, 74 if not hold else 50)
-        self.title, self.letter, self.action, self.hold, self.colour = title, key, action, hold, colour
-        self.fill, self.down, self.over, self.lit, self.fired = 0., False, False, 0., False
-        self.image = icon(*names, size=20).get_property("surface")
-        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
-        self.connect("button-press-event", lambda *_: self.press(True))
-        self.connect("button-release-event", lambda *_: self.press(False))
-        self.connect("enter-notify-event", lambda *_: self.hover(True))
-        self.connect("leave-notify-event", lambda *_: self.hover(False))
-
-    def reset(self):
-        self.fill, self.down, self.over, self.fired = 0., False, False, False
-
-    def hover(self, on):
-        self.over = on
-        if not on:
-            self.down = False                          # sliding off cancels
-        self.wake()
-
-    def press(self, on):
-        if on and not self.hold and not self.fired:
-            self.fired = True
-            self.action()
-        self.down = on
-        self.wake()
-        return True
-
-    def step(self, dt):
-        self.lit += (float(self.over or self.down) - self.lit) * min(1, dt * 14)
-        if self.hold and not self.fired:
-            self.fill = clamp(self.fill + (dt / self.HOLD if self.down else -dt * 3.5))
-            if self.fill >= 1:
-                self.fired = True
-                self.action()
-        return self.down or (0 < self.fill < 1) or abs(self.lit - float(self.over)) > .01
-
-    def paint(self, cr):
-        w, h, tall = self.get_allocated_width(), self.get_allocated_height(), not self.hold
-        rounded(cr, 0, 0, w, h, 16)
-        cr.clip()
-        cr.set_source_rgba(1, 1, 1, .07 + .07 * self.lit)
-        cr.paint()
-        self.content(cr, w, h, tall, WHITE)
-        if self.fill:
-            cr.rectangle(0, 0, w * ease(self.fill) if self.fill >= 1 else w * self.fill, h)
-            cr.clip()
-            cr.set_source_rgb(*self.colour)
-            cr.paint()
-            self.content(cr, w, h, tall, (.06, .06, .08))
-
-    def content(self, cr, w, h, tall, colour):
-        x, y = (w / 2 - 10, 15) if tall else (16, h / 2 - 10)
-        cr.set_source_rgb(*colour)
-        if self.image:
-            cr.mask_surface(self.image, x, y)
-        if tall:
-            text(cr, self.title, w / 2, 56, 13, (*colour, 1), 1, .5)
-        else:
-            text(cr, self.title, 50, h / 2 + 5, 13.5, (*colour, 1), 1)
-            text(cr, "Keep holding" if self.down else f"Hold  {self.letter.upper()}", w - 16, h / 2 + 4, 11.5, (*colour, .55), 0, 1.)
-
-
-class Power(Page):
-    def __init__(self, app):
-        super().__init__(app, "Power")
-        lock = Tile("Lock", "l", ("system-lock-screen",), lambda: self.go(["sh", os.path.expanduser("~/.local/bin/s10-lock"), "-f"], "Locking…"))
-        nap = Tile("Sleep", "s", ("weather-clear-night",), lambda: self.go(["systemctl", "suspend"], "Going to sleep…"))
-        away = Tile("Log out", "e", ("system-log-out",), lambda: self.go(["niri", "msg", "action", "quit", "--skip-confirmation"], "Logging out…"), True)
-        again = Tile("Restart", "r", ("system-reboot",), lambda: self.go(["systemctl", "reboot"], "Restarting…", False), True, AMBER)
-        off = Tile("Power off", "u", ("system-shutdown",), lambda: self.go(["systemctl", "poweroff"], "Switching off…", False), True, RED)
-        self.tiles = {t.letter: t for t in (lock, nap, away, again, off)}
-        self.warning = label("", "warn", True)
-        self.warn_box = Slide(self.warning)
-        self.add(self.warn_box, box(False, 10, lock, nap), box(True, 8, away, again, off))
-
-    def start(self):
-        super().start()
-        for tile in self.tiles.values():
-            tile.reset()
-        up = float(read("/proc/uptime", "0").split()[0]) / 3600
-        info = battery()
-        self.status.set_text(f"On for {hours(up)}" + (f"  ·  battery {info['percent']}%" if info else ""))
-        jobs = running_jobs()
-        self.warning.set_text(f"Still running: {', '.join(jobs)}. Let it finish, or you could lose the work.")
-        self.warn_box.reveal(bool(jobs))
-
-    def go(self, command, saying, close=True):
-        """Lock, sleep and log out close the panel first. Restart and power off keep it, to show why if refused."""
-        self.status.set_text(saying)
-
-        def done(ok, _out):
-            if not ok and self.live:
-                self.status.set_text("Refused: a program is blocking it, or permission is missing")
-                for tile in self.tiles.values():
-                    tile.reset()
-                    tile.wake()
-        if close:
-            self.app.close()
-            GLib.timeout_add(220, lambda: run(command) and False)
-        else:
-            run(command, done)
-
-    def key(self, name, down):
-        tile = self.tiles.get(name.lower())
-        if tile and down != tile.down:
-            tile.press(down)
-        return tile is not None
-
-
 # ------------------------------------------------------------------ stage
 class Card(Gtk.EventBox):
     """The visible panel. Opening and closing scale and fade everything it contains."""
@@ -1895,7 +1760,7 @@ class Stage:
     Two windows because GTK copies a window's whole buffer every frame: 8 MB for a full screen, 1 MB for
     the card. The sheet is drawn once. It starts below the bar, so the bar stays clickable for switching.
     """
-    PAGES = {"wifi": Wifi, "bluetooth": Bluetooth, "battery": Battery, "sound": Sound, "power": Power}
+    PAGES = {"wifi": Wifi, "bluetooth": Bluetooth, "battery": Battery, "sound": Sound}
 
     def __init__(self, app):
         self.app, self.name, self.goal, self.x, self.tick, self.last = app, None, 0., None, 0, 0.
@@ -1906,7 +1771,6 @@ class Stage:
         self.win.set_size_request(WIDTH + 2, min(860, screen - 80))
         Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.EXCLUSIVE)
         self.win.connect("key-press-event", self.key)
-        self.win.connect("key-release-event", lambda _w, ev: self.page_key(ev, False))
         self.card = Card()
         self.card.set_halign(Gtk.Align.CENTER)
         self.card.set_valign(Gtk.Align.START)
@@ -2007,17 +1871,13 @@ class Stage:
         if Gdk.keyval_name(ev.keyval) == "Escape":
             self.close()
             return True
-        return self.page_key(ev, True)
-
-    def page_key(self, ev, down):
-        page = self.pages.get(self.name) if self.goal else None
-        return page.key(Gdk.keyval_name(ev.keyval) or "", down) if isinstance(page, Power) else False
+        return False
 
 
 class App(Gtk.Application):
     def __init__(self):
         super().__init__(application_id="dev.s10.panels", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
-        self.stage = self.launchpad = None
+        self.stage = self.launchpad = self.power = None
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
@@ -2045,26 +1905,30 @@ class App(Gtk.Application):
             self.stage = Stage(self)
         if self.launchpad is None:
             self.launchpad = load("s10-launchpad").Launchpad(self, self.stage, sys.modules[__name__])
+            self.power = load("s10-powerscreen").PowerScreen(self, self.stage, sys.modules[__name__])
         return False
 
     def toggle(self, name):
         if self.stage is None:
             self.stage = Stage(self)
         subprocess.Popen(["pkill", "-f", "python3 .*/s10-bright-panel$"])      # one panel at a time
-        if name == "launcher":
-            self.prepare()
+        self.prepare()
+        full = {"launcher": self.launchpad, "power": self.power}
+        for other, screen in full.items():
+            if other != name:
+                screen.close()
+        if name in full:
             self.stage.close()
-            self.launchpad.toggle()
+            full[name].toggle()
             return
-        if self.launchpad:
-            self.launchpad.close()
         self.stage.toggle(name)
 
     def close(self):
         if self.stage:
             self.stage.close()
-        if self.launchpad:
-            self.launchpad.close()
+        for screen in (self.launchpad, self.power):
+            if screen:
+                screen.close()
 
 
 if __name__ == "__main__":

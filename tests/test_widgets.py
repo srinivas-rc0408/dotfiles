@@ -401,13 +401,11 @@ class PanelTests(unittest.TestCase):
                 Path(tmp, pid).mkdir()
                 Path(tmp, pid, "comm").write_text(comm)
                 Path(tmp, pid, "cmdline").write_bytes(cmd)
-            self.assertEqual(self.p.running_jobs(Path(tmp)), ["a package update", "a phone backup or flash"])
+            self.assertEqual(self.p.load("s10-powerscreen").running_jobs(Path(tmp)), ["a package update", "a phone backup or flash"])
 
     def test_dangerous_power_actions_need_holding(self):
-        import re
-        source = (self.ROOT / ".local/bin/s10-panels").read_text()
-        for command in ('"reboot"', '"poweroff"', '"quit"'):
-            self.assertRegex(source, re.escape(command) + r"[^\n]*\), True")
+        holds = {name: hold for _key, name, _icon, _colour, hold, *_rest in self.p.load("s10-powerscreen").CHOICES}
+        self.assertEqual(holds, {"Lock": False, "Sleep": False, "Log out": True, "Restart": True, "Power off": True})
 
     def test_popups_are_solid(self):
         """See-through popups print their text over the text behind them (29 Dec screenshots)."""
@@ -503,6 +501,22 @@ class SplashTests(unittest.TestCase):
         self.assertNotIn("mkinitcpio -P", script)
 
 
+class SoundTests(unittest.TestCase):
+    def test_sounds_are_clean(self):
+        """No clipping, no click at either end, and nothing that would make you jump."""
+        import subprocess, sys, wave
+        from array import array
+        script = Path(__file__).resolve().parents[1] / ".local/bin/s10-sound"
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run([sys.executable, str(script), "--make", tmp], check=True)
+            for name, limit in (("wake", .56), ("sleep", .51), ("hold", .23)):
+                with wave.open(f"{tmp}/{name}.wav") as f:
+                    data = array("h", f.readframes(f.getnframes()))
+                self.assertLess(max(map(abs, data)) / 32768, limit)
+                self.assertGreater(max(map(abs, data)) / 32768, .1)
+                self.assertLess(max(abs(v) for v in [*data[:40], *data[-40:]]), 400)
+
+
 class SafetyTests(unittest.TestCase):
     def test_no_script_restarts_journald(self):
         """Restarting journald from a live desktop kills every app niri started (grey screen, 29 Dec)."""
@@ -594,7 +608,7 @@ class LockSafetyTests(unittest.TestCase):
         self.assertIn('/usr/bin/python3 "$BIN/s10-lock-ui"', (self.root / ".local/bin/s10-lock").read_text())
 
     def test_everything_locks_through_the_safety_net(self):
-        for f in (".config/niri/config.kdl", ".local/bin/s10-awake", ".local/bin/s10-panels", ".local/bin/quick-actions",
+        for f in (".config/niri/config.kdl", ".local/bin/s10-awake", ".local/bin/s10-powerscreen", ".local/bin/quick-actions",
                   ".config/wlogout/layout", ".local/bin/s10-session-start"):
             text = (self.root / f).read_text()
             self.assertIn("s10-lock", text, f)

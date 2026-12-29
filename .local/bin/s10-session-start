@@ -15,6 +15,8 @@ t0=$(date +%s%N)
 sh "$HOME/.local/bin/s10-lock" -f || echo "lock not confirmed within 3 s"
 echo "locked after $(( ($(date +%s%N) - t0) / 1000000 )) ms"
 
+setsid -f /usr/bin/python3 "$HOME/.local/bin/s10-sound" wake >/dev/null 2>&1      # chime as the lock screen appears; off: s10-sound off
+
 # Desktop, behind the lock.
 setsid -f swww-daemon >/dev/null 2>&1
 setsid -f waybar >/dev/null 2>&1

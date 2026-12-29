@@ -2,16 +2,14 @@
 """Draws the pictures the boot animation needs. s10-splash runs it while installing:
     python3 draw-frames.py FOLDER
 """
+import math
+import random
 import sys
 
 import cairo
 
 OUT = sys.argv[1]
-W, H, EYE_W, OPEN, SHUT, FRAMES = 120, 140, 26, 58, 4, 16
-
-
-def ease(t):
-    return t * t * (3 - 2 * t)
+W, H, EYE_W, OPEN, TALL, SHUT, FRAMES = 120, 140, 26, 58, 66, 4, 32
 
 
 def pill(height):
@@ -61,24 +59,88 @@ def eye(height):
     return surface
 
 
+def canvas(w, h):
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+    return surface, cairo.Context(surface)
+
+
+def tick(number):
+    """One of the 60 marks of the ring, already turned to its place. Every fifth is longer."""
+    surface, cr = canvas(28, 28)
+    major = number % 5 == 0
+    cr.translate(14, 14)
+    cr.rotate(number * math.pi / 30)
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    reach = 7.5 if major else 5
+    for width, alpha in ((6, .10), (2.6 if major else 1.8, 1)):
+        cr.set_line_width(width)
+        cr.set_source_rgba(.93, .96, 1, alpha)
+        cr.move_to(0, -reach)
+        cr.line_to(0, reach)
+        cr.stroke()
+    return surface
+
+
+def aura(size=560):
+    """Large, very faint light. Random grain hides the steps an 8-bit screen would show in such a soft gradient."""
+    rnd = random.Random(10)
+    surface, _cr = canvas(size, size)
+    data, stride, half = surface.get_data(), surface.get_stride(), size / 2
+    for j in range(size):
+        for i in range(size):
+            d = math.hypot(i + .5 - half, j + .5 - half) / half
+            if d < 1:
+                a = 30 * (1 - d * d * (3 - 2 * d)) + rnd.random()
+                at = j * stride + i * 4
+                data[at:at + 4] = bytes((int(a), int(a * .72), int(a * .58), int(a)))
+    surface.mark_dirty()
+    return surface
+
+
+def spark():
+    surface, cr = canvas(64, 64)
+    glow = cairo.RadialGradient(32, 32, 0, 32, 32, 32)
+    for at, alpha in ((0, 1), (.08, .95), (.16, .40), (.45, .10), (1, 0)):
+        glow.add_color_stop_rgba(at, .90, .95, 1, alpha)
+    cr.set_source(glow)
+    cr.paint()
+    return surface
+
+
+def mote():
+    surface, cr = canvas(8, 8)
+    glow = cairo.RadialGradient(4, 4, 0, 4, 4, 4)
+    glow.add_color_stop_rgba(0, 1, 1, 1, .9)
+    glow.add_color_stop_rgba(1, .7, .8, 1, 0)
+    cr.set_source(glow)
+    cr.paint()
+    return surface
+
+
+def letter(char):
+    surface, cr = canvas(30, 34)
+    cr.select_font_face("Inter", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+    cr.set_font_size(23)
+    box = cr.text_extents(char)
+    cr.move_to(15 - box.width / 2 - box.x_bearing, 26)
+    cr.set_source_rgb(.93, .95, 1)
+    cr.show_text(char)
+    return surface
+
+
 def dot():
-    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 10, 10)
-    cr = cairo.Context(surface)
+    surface, cr = canvas(10, 10)
     cr.set_source_rgb(1, 1, 1)
     cr.arc(5, 5, 4, 0, 7)
     cr.fill()
     return surface
 
 
-def bar():
-    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 8, 2)
-    cr = cairo.Context(surface)
-    cr.set_source_rgb(1, 1, 1)
-    cr.paint()
-    return surface
-
-
 for number in range(FRAMES):
-    eye(SHUT + (OPEN - SHUT) * ease(number / (FRAMES - 1))).write_to_png(f"{OUT}/eye-{number}.png")
-bar().write_to_png(f"{OUT}/bar.png")
-dot().write_to_png(f"{OUT}/dot.png")
+    eye(SHUT + (TALL - SHUT) * number / (FRAMES - 1)).write_to_png(f"{OUT}/eye-{number}.png")
+for number in range(60):
+    tick(number).write_to_png(f"{OUT}/tick-{number}.png")
+for number, char in enumerate("S10"):
+    letter(char).write_to_png(f"{OUT}/letter-{number}.png")
+for name, make in (("aura", aura), ("spark", spark), ("mote", mote), ("dot", dot)):
+    make().write_to_png(f"{OUT}/{name}.png")

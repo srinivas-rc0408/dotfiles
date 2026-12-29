@@ -91,11 +91,18 @@ moving and resizing share one spring without bounce. If the service stops, windo
 
 ## Bar panels
 
-`s10-panels` is one resident program with five panels: Wi-Fi, Bluetooth, battery, sound and power, plus the app launcher. Click the item on the bar.
+`s10-panels` is one resident program with four panels: Wi-Fi, Bluetooth, battery and sound, plus the app launcher and the power screen. Click the item on the bar.
 Wi-Fi and Bluetooth talk to NetworkManager and BlueZ over D-Bus, so the radar turns exactly as long as the real scan
 runs and every dot is a device that was found. Passwords go straight to NetworkManager and never appear on a command
 line. Pairing requests are refused unless the Bluetooth panel is open. Nothing polls or draws while the panels are closed.
-Log out, restart and power off must be held, and the power panel warns when an update, copy or phone backup is running.
+
+
+### Power screen
+
+`Win+X` or the bar icon opens `s10-powerscreen`. Lock and sleep act at once; log out, restart and power off must be held
+until the ring closes. It warns when an update, copy or phone backup is still running, and comes back with the reason if
+the system refuses. When a hold completes the eyes fall asleep in the middle of the screen, where the shutdown animation
+picks them up.
 
 ### Launcher
 
@@ -105,12 +112,18 @@ your wallpaper, so text behind it never shows through. If it is not running, `la
 
 ## Boot animation
 
-`s10-splash` installs a Plymouth theme: two eyes wake up, blink and look around while a line follows the real boot
-progress; they fall asleep at power off. It builds the new start-up image next to the current one, checks it, and keeps the
+`s10-splash` installs a Plymouth theme: a spark splits into two eyes, a ring of 60 marks fills with the real boot
+progress, and at power off it all unwinds again. The pictures are drawn during installation (`draw-frames.py`). It builds the new start-up image next to the current one, checks it, and keeps the
 old one. The LTS entry is never touched. `s10-splash --undo` goes back.
 
 `s10-btfix` stops the Bluetooth chip from auto-suspending and restarts it when its firmware fails to load
 (`--status` shows what the chip is doing, `--undo` removes everything).
+
+## Sounds
+
+`s10-sound` makes three soft sounds from sine waves: a chime when the lock screen appears at start-up, a hum while you
+hold a power button, and the chime backwards when the laptop goes to sleep or off. They follow your volume and mute.
+`s10-sound off` silences them, `s10-sound on` brings them back.
 
 ## Everyday commands
 

@@ -74,7 +74,7 @@ fi
 
 [ -f "$SRC/s10.script" ] || die "theme files not found in $SRC"
 WORK=$(mktemp -d); trap 'rm -rf "$NEW" "$WORK"' EXIT
-"${S10_PY:-/usr/bin/python3}" -I "$SRC/draw-frames.py" "$WORK" && [ "$(ls "$WORK"/eye-*.png | wc -l)" = 16 ] || die "could not draw the pictures (python-cairo missing?)"
+"${S10_PY:-/usr/bin/python3}" -I "$SRC/draw-frames.py" "$WORK" && [ "$(ls "$WORK"/*.png | wc -l)" = 99 ] || die "could not draw the pictures (python-cairo missing?)"
 now=$(plymouth-set-default-theme)
 [ "$now" = s10 ] || echo "$now" > "$KEEP/previous"
 rm -rf "$THEMES/s10"; mkdir -p "$THEMES"
