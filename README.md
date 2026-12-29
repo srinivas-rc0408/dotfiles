@@ -82,6 +82,13 @@ takes over. The screen unlocks in one place only, after PAM accepts the password
 wait after a wrong password for the lock screen alone, and tests the new rules with the real password before
 installing them. Failed attempts still count towards the lockout (`faillock`).
 
+## Window layout
+
+`niri-autosplit` keeps windows in screen-wide pairs: one window is full width, two share the screen, a third
+opens full width beside them. It talks to niri's socket directly. When a pair forms it holds the view still
+while the old window shrinks, so the new one slides in attached to its edge as a single movement. Scrolling,
+moving and resizing share one spring without bounce. If the service stops, windows open full width.
+
 ## Everyday commands
 
 | Command | What it does |

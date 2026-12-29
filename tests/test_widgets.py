@@ -252,35 +252,87 @@ class SchedulerTests(unittest.TestCase):
 
 
 class AutosplitTests(unittest.TestCase):
-    def test_burst_in_one_chunk_splits_two_windows(self):
-        import json, os, subprocess, sys, textwrap
+    def run_autosplit(self, script_events, seconds=1.0):
+        """Run niri-autosplit against a fake niri socket; return the actions it asked for, in order."""
+        import json, os, socket, subprocess, sys, threading, time
+        actions = []
         with tempfile.TemporaryDirectory() as tmp:
-            w = lambda i, c: {"id": i, "workspace_id": 1, "is_floating": False, "is_focused": i == 2,
-                              "layout": {"pos_in_scrolling_layout": [c, 1]}}
-            burst = "".join(json.dumps(e) + "\n" for e in (
-                {"WindowsChanged": {"windows": [w(1, 1)]}},
-                {"WindowOpenedOrChanged": {"window": w(2, 2)}},
-                {"WindowFocusChanged": {"id": 2}}))
-            Path(tmp, "burst").write_text(burst)
-            fake = Path(tmp, "niri")
-            fake.write_text(textwrap.dedent(f"""\
-                #!/bin/sh
-                if [ "$3" = event-stream ]; then cat {tmp}/burst; sleep 3; exit 0; fi
-                echo "$*" >> {tmp}/actions
-                """))
-            fake.chmod(0o755)
-            env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}", NIRI_SOCKET="x")
+            srv = socket.socket(socket.AF_UNIX)
+            srv.bind(f"{tmp}/niri.sock")
+            srv.listen(16)
+            def stream(conn):
+                for pause, events in script_events:
+                    time.sleep(pause)
+                    conn.sendall("".join(json.dumps(e) + "\n" for e in events).encode())
+            def serve():
+                while True:
+                    try:
+                        conn, _ = srv.accept()
+                    except OSError:
+                        return
+                    req = json.loads(conn.makefile("rb").readline())
+                    if req == "EventStream":
+                        threading.Thread(target=stream, args=(conn,), daemon=True).start()
+                        continue
+                    ok = "Handled"
+                    if req == "Outputs":
+                        ok = {"Outputs": {"eDP-1": {"logical": {"width": 1920}}}}
+                    elif req == "Workspaces":
+                        ok = {"Workspaces": [{"id": 1, "output": "eDP-1"}]}
+                    else:
+                        (kind, a), = req["Action"].items()
+                        actions.append((kind, a["id"]) + ((a["change"]["SetProportion"],) if "change" in a else ()))
+                    conn.sendall(json.dumps({"Ok": ok}).encode() + b"\n")
+                    conn.close()
+            threading.Thread(target=serve, daemon=True).start()
             script = Path(__file__).resolve().parents[1] / ".local/bin/niri-autosplit"
             try:
-                subprocess.run([sys.executable, str(script)], env=env, timeout=1)
+                subprocess.run([sys.executable, str(script)], timeout=seconds,
+                               env=dict(os.environ, NIRI_SOCKET=f"{tmp}/niri.sock"))
             except subprocess.TimeoutExpired:
                 pass
-            actions = Path(tmp, "actions").read_text().split("\n")
-            self.assertIn("msg action set-window-width --id 1 50%", actions)
-            self.assertIn("msg action set-window-width --id 2 50%", actions)
-            # both halves brought on screen, focus ends on the new window
-            focus = [a for a in actions if "focus-window" in a]
-            self.assertEqual(focus, ["msg action focus-window --id 1", "msg action focus-window --id 2"])
+            srv.close()
+        return actions
+
+    @staticmethod
+    def win(i, col, width, focused=False):
+        return {"id": i, "workspace_id": 1, "is_floating": False, "is_focused": focused,
+                "layout": {"pos_in_scrolling_layout": [col, 1], "tile_size": [width, 1000]}}
+
+    def test_pair_slides_in_as_one_movement(self):
+        full, half = 1888, 936
+        actions = self.run_autosplit([
+            (0, [{"WindowsChanged": {"windows": [self.win(1, 1, full, True)]}}]),
+            (.2, [{"WindowOpenedOrChanged": {"window": self.win(2, 2, full, True)}},
+                  {"WindowFocusChanged": {"id": 2}}]),
+            (.05, [{"WindowFocusChanged": {"id": 1}}]),
+            (.05, [{"WindowLayoutsChanged": {"changes": [[1, self.win(1, 1, half)["layout"]],
+                                                         [2, self.win(2, 2, half)["layout"]]]}}])])
+        # hold the view and halve both together; hand focus over only after that
+        self.assertEqual(set(actions[:3]), {("FocusWindow", 1), ("SetWindowWidth", 1, 50.0), ("SetWindowWidth", 2, 50.0)})
+        self.assertEqual(actions[3:], [("FocusWindow", 1), ("FocusWindow", 2)])
+
+    def test_right_sized_windows_are_left_alone(self):
+        actions = self.run_autosplit([
+            (0, [{"WindowsChanged": {"windows": [self.win(1, 1, 936), self.win(2, 2, 936, True)]}}]),
+            (.3, [{"WindowOpenedOrChanged": {"window": self.win(3, 3, 1888, True)}}])])
+        self.assertEqual([a for a in actions if a[0] == "SetWindowWidth"], [])
+        self.assertNotIn(("FocusWindow", 3), actions)
+
+    def test_moving_on_during_a_hold_is_respected(self):
+        actions = self.run_autosplit([
+            (0, [{"WindowsChanged": {"windows": [self.win(1, 1, 1888, True)]}}]),
+            (.2, [{"WindowOpenedOrChanged": {"window": self.win(2, 2, 1888, True)}}]),
+            (.05, [{"WindowFocusChanged": {"id": 99}}])], seconds=1.2)
+        self.assertNotIn(("FocusWindow", 2), actions)
+
+    def test_scroll_move_and_resize_share_one_spring(self):
+        import re
+        cfg = (Path(__file__).resolve().parents[1] / ".config/niri/config.kdl").read_text()
+        springs = {re.search(name + r" \{\s*(spring [^\n]*)", cfg).group(1)
+                   for name in ("horizontal-view-movement", "window-movement", "window-resize")}
+        self.assertEqual(len(springs), 1)
+        self.assertIn("damping-ratio=1.0", springs.pop())
 
 
 class SafetyTests(unittest.TestCase):

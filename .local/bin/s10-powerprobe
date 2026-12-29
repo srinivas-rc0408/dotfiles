@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# s10-powerprobe — 40 s measurement: battery watts, NVIDIA wake state, display-stall %, at 144 Hz
+# s10-powerprobe — 40 s measurement: battery watts, NVIDIA wake state, at 144 Hz
 # and then at 60 Hz (restored to 144 Hz at the end). Read-only apart from that temporary mode switch.
 set -u
 ST="${XDG_STATE_HOME:-$HOME/.local/state}/s10"; mkdir -p "$ST"; OUT="$ST/powerprobe.txt"
@@ -9,16 +9,13 @@ OUTPUT=eDP-1
 watts() {  # battery draw in W, from power_now or current x voltage
   awk -v p="$(cat "$BAT/power_now" 2>/dev/null)" -v i="$(cat "$BAT/current_now" 2>/dev/null)" \
       -v v="$(cat "$BAT/voltage_now" 2>/dev/null)" 'BEGIN { printf "%.1f", (p != "" ? p / 1e6 : i * v / 1e12) }'; }
-iototal() { awk '/^full/{split($5,a,"="); print a[2]}' /proc/pressure/io; }
 phase() {  # phase NAME SECONDS
-  local name=$1 secs=$2 i t0 t1 a0 a1
+  local name=$1 secs=$2 i a0 a1
   echo "--- $name ---"
   a0=$(cat "$NV/power/runtime_active_time" 2>/dev/null || echo 0)
   for i in $(seq "$secs"); do
-    t0=$(iototal); sleep 1; t1=$(iototal)
-    printf '%2ds  battery %5s W   nvidia %-9s  display-stall %3d%%   D-state: %s\n' "$i" "$(watts)" \
-      "$(cat "$NV/power/runtime_status")" "$(( (t1 - t0) / 10000 ))" \
-      "$(ps -eo stat,comm | awk '$1 ~ /^D/ {print $2}' | paste -sd, -)"
+    sleep 1
+    printf '%2ds  battery %5s W   nvidia %s\n' "$i" "$(watts)" "$(cat "$NV/power/runtime_status")"
   done
   a1=$(cat "$NV/power/runtime_active_time" 2>/dev/null || echo 0)
   echo "nvidia awake for $(( (a1 - a0) / 1000 )) of $secs s"

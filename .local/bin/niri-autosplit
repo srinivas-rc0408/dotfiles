@@ -11,29 +11,69 @@ niri-autosplit — pair layout for every workspace.
 Runs only when a workspace's column count changes (open / close / move / stack / unstack),
 so widths you set by hand stay until then. Stacked windows count as one column.
 
-State is kept from niri's event stream itself: no subprocess per event, so title
-changes (browsers, terminals, video timers) cost nothing. Bursts are debounced.
+Smoothness rules (measured frame by frame on real niri, see tests):
+  - windows open full width (niri config), so windows 1, 3, 5... need no resize at all;
+  - when a new window needs a resize, focus steps back to where you were before niri has drawn
+    a frame of its scroll. The old window shrinks, the new one slides in attached to its edge,
+    and focus returns as soon as the apps have redrawn: one movement instead of two;
+  - never touch a window that already has the right width.
+If this script is not running, windows simply open full width with niri's normal scroll.
+
+State comes from niri's event stream, so title changes (browsers, video timers) cost nothing.
 Runs under systemd (niri-autosplit.service) and reconnects if niri's stream ends.
 """
-import json, os, queue, subprocess, sys, threading, time
+import json, os, socket, sys, time
 
-DEBOUNCE = 0.06          # seconds; merges the burst of events a single open produces
+SETTLE = 0.35            # seconds; longest wait for a slow app to redraw at its new width
+FULL, HALF = 100.0, 50.0
 
-def set_width(wid, width):
-    subprocess.run(["niri", "msg", "action", "set-window-width", "--id", str(wid), width],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+
+def connect():
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(os.environ["NIRI_SOCKET"])
+    return s
+
+
+def request(*reqs):
+    """Send every request at once, then collect the replies (the Ok payload, or None if refused).
+    One connection each: niri runs one action per frame per connection, so this lands them together."""
+    socks = [connect() for _ in reqs]
+    try:
+        for s, req in zip(socks, reqs):
+            s.settimeout(2)
+            s.sendall(json.dumps(req).encode() + b"\n")
+        return [json.loads(s.makefile("rb").readline() or b"{}").get("Ok") for s in socks]
+    finally:
+        for s in socks:
+            s.close()
+
+
+def set_width(wid, percent):
+    return {"Action": {"SetWindowWidth": {"id": wid, "change": {"SetProportion": percent}}}}
+
 
 def focus(wid):
-    subprocess.run(["niri", "msg", "action", "focus-window", "--id", str(wid)],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+    return {"Action": {"FocusWindow": {"id": wid}}}
+
+
+def workspace_widths():
+    """workspace id -> width of its monitor in logical pixels"""
+    outs, spaces = request("Outputs", "Workspaces")
+    outs, spaces = (outs or {}).get("Outputs", {}), (spaces or {}).get("Workspaces", [])
+    return {w["id"]: ((outs.get(w.get("output")) or {}).get("logical") or {}).get("width") for w in spaces}
 
 
 class Layout:
     def __init__(self):
-        self.wins = {}   # id -> window dict
-        self.last = {}   # workspace id -> column count already balanced
+        self.wins = {}        # id -> window dict
+        self.screens = {}     # workspace id -> monitor width; looked up again for a workspace not seen yet
+        self.last = {}        # workspace id -> columns, left to right, already arranged
         self.focused = None
-        self.pending = None   # (pair window ids, give-up time): show the pair once the apps have resized
+        self.newest = None    # last window that opened with focus
+        self.back = None      # window that had focus before it opened
+        self.asked = {}       # window id -> width last asked for (its app may not have redrawn yet)
+        self.ours = ((), 0)   # windows this script focused last, and when: not a choice you made
+        self.pending = None   # {"mine", "held", "want", "screen", "until"}: finish once these widths are real
 
     def apply(self, ev):
         """Update state from one event. Return True if column layout may have changed."""
@@ -46,6 +86,9 @@ class Layout:
             return False
         if "WindowOpenedOrChanged" in ev:
             w = ev["WindowOpenedOrChanged"]["window"]
+            # A window that opens during a handover can lose focus to it before niri reports it.
+            if w["id"] not in self.wins and not w.get("is_floating") and (w.get("is_focused") or self.handing_over()):
+                self.newest, self.back = w["id"], self.focused
             if w.get("is_focused"):
                 self.focused = w["id"]
             old = self.wins.get(w["id"])
@@ -65,111 +108,126 @@ class Layout:
             return changed
         return False
 
+    def handing_over(self):
+        """True while focus sits where this script just put it."""
+        return bool(self.pending and self.pending["held"]) or (
+            self.focused in self.ours[0] and time.monotonic() - self.ours[1] < 0.5)
+
     @staticmethod
     def key(w):
         pos = (w.get("layout") or {}).get("pos_in_scrolling_layout")
         return (w.get("workspace_id"), w.get("is_floating"), pos[0] if pos else None)
 
-    def rebalance(self):
+    def columns(self):
+        """workspace id -> one window id per column, left to right"""
         per_ws = {}
         for w in self.wins.values():
             ws, floating, col = self.key(w)
             if floating or ws is None or col is None:
                 continue
-            per_ws.setdefault(ws, {}).setdefault(col, w["id"])   # one id per column
-        for ws in list(self.last):
-            if ws not in per_ws:
-                del self.last[ws]
-        for ws, cols in per_ws.items():
-            n = len(cols)
-            if self.last.get(ws) == n:
-                continue
-            self.last[ws] = n
-            ordered = [cols[k] for k in sorted(cols)]
-            for i, wid in enumerate(ordered):
-                alone = i == n - 1 and n % 2 == 1
-                set_width(wid, "100%" if alone else "50%")
-            self.queue_pair(ordered)
+            per_ws.setdefault(ws, {}).setdefault(col, w["id"])
+        return {ws: [cols[k] for k in sorted(cols)] for ws, cols in per_ws.items()}
 
-    def queue_pair(self, ordered):
-        """niri keeps the old scroll offset after a resize, so a fresh pair can sit half off-screen.
-        The resize only lands once each app redraws at the new size, so wait for that first."""
-        if self.focused not in ordered:
-            return
-        i = ordered.index(self.focused)
-        partner = i - 1 if i % 2 else i + 1
-        if partner >= len(ordered):
-            return                                   # unpaired full-width window: already fills the view
-        pair = (ordered[partner], self.focused)
-        widths = {wid: self.width(wid) for wid in pair}
-        self.pending = (pair, widths, time.monotonic() + 0.6)
-
-    def width(self, wid):
+    def is_width(self, wid, percent, screen):
+        """True if the window really is that wide now, leaving room for the gaps around it."""
         size = (self.wins.get(wid, {}).get("layout") or {}).get("tile_size")
-        return round(size[0]) if size else None
+        return bool(size and screen) and -2 <= screen * percent / 100 - size[0] <= 70
 
-    def pair_ready(self):
-        """True once both windows report a new width (resize done) or the wait ran out."""
-        pair, before, give_up = self.pending
-        if any(wid not in self.wins for wid in pair):
-            self.pending = None
-            return False
-        resized = all(self.width(wid) is not None and self.width(wid) != before[wid] for wid in pair)
-        return resized or time.monotonic() >= give_up
+    def rebalance(self):
+        now = self.columns()
+        todo = {ws: ids for ws, ids in now.items() if len(ids) != len(self.last.get(ws, ()))}
+        before, self.last = self.last, now
+        self.asked = {wid: pc for wid, pc in self.asked.items() if wid in self.wins}
+        if not todo:
+            return
+        if any(not self.screens.get(ws) for ws in todo):
+            self.screens = workspace_widths()
+        for ws, ids in todo.items():
+            n, screen = len(ids), self.screens.get(ws)
+            want = {wid: FULL if i == n - 1 and n % 2 else HALF for i, wid in enumerate(ids)}
+            wrong = [wid for wid in ids if not self.is_width(wid, want[wid], screen)
+                     or self.asked.get(wid, want[wid]) != want[wid]]
+            self.asked.update(want)
+            opened = set(ids) - set(before.get(ws, ()))
+            self.arrange(ids, opened, want, wrong, screen)
 
-    def show_pending(self):
-        """Touch the partner, then the window you opened: niri scrolls until both are fully visible."""
-        pair, _, _ = self.pending
-        self.pending = None
-        partner, mine = pair
-        if self.focused != mine:
-            return                                   # you moved on meanwhile: leave the view alone
-        focus(partner)
-        focus(mine)
+    def arrange(self, ids, opened, want, wrong, screen):
+        mine, held = self.focused, None
+        holding = self.pending and self.pending["held"]
+        if holding and mine in (holding, self.pending["mine"], self.newest):
+            mine, held = self.newest, holding      # more windows opened during a hold: keep holding
+        elif self.newest in opened and mine != self.newest and self.handing_over():
+            mine, held = self.newest, mine         # it opened while this script was handing focus over
+        elif wrong and mine in opened and mine == self.newest and self.back in ids and self.back != mine:
+            held = self.back
+        # The focus step cancels niri's scroll before it is visible.
+        steps = ([focus(held)] if held else []) + [set_width(wid, want[wid]) for wid in wrong]
+        if steps:
+            request(*steps)
+        if mine in ids:
+            self.pending = {"mine": mine, "held": held, "partner": self.partner(ids, mine),
+                            "want": want, "screen": screen, "until": time.monotonic() + SETTLE}
+
+    @staticmethod
+    def partner(ids, wid):
+        """The other half of this window's pair, or None for an unpaired full-width window."""
+        i = ids.index(wid)
+        j = i - 1 if i % 2 else i + 1
+        return ids[j] if j < len(ids) else None
+
+    def settled(self):
+        """True once every window has its new width, or the wait ran out."""
+        p = self.pending
+        return (time.monotonic() >= p["until"]
+                or all(self.is_width(w, pc, p["screen"]) for w, pc in p["want"].items() if w in self.wins))
+
+    def finish(self):
+        """Give focus to your window with its whole pair in view. niri does not scroll if it already is."""
+        p, self.pending = self.pending, None
+        if p["mine"] not in self.wins or self.focused not in (p["mine"], p["held"], p["partner"]):
+            return                                 # closed, or you moved on meanwhile: leave it alone
+        steps = [w for w in (p["partner"], p["mine"]) if w in self.wins]
+        if p["held"] or len(steps) == 2:
+            self.ours = (steps, time.monotonic())
+            for wid in steps:
+                request(focus(wid))
+
 
 def run_stream(layout):
-    """Read events on a thread into a queue: a burst arriving in one chunk is never stranded
-    in a read buffer (the bug that left 2 freshly opened windows un-split)."""
-    proc = subprocess.Popen(["niri", "msg", "--json", "event-stream"],
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    q = queue.Queue()
-    def pump():
-        for line in proc.stdout:
-            if line.startswith('{"Window'):       # skip workspace/keyboard/overview noise
-                q.put(line)
-        q.put(None)
-    threading.Thread(target=pump, daemon=True).start()
-    due = None
-    try:
+    """Handle every event niri has already sent as one batch, then act at once."""
+    with connect() as s:
+        s.sendall(b'"EventStream"\n')
+        buf = b""
         while True:
-            waits = [t for t in (due, layout.pending and layout.pending[2]) if t]
-            timeout = max(0.0, min(waits) - time.monotonic()) if waits else None
+            p = layout.pending
+            s.settimeout(max(0.001, p["until"] - time.monotonic()) if p else None)
             try:
-                line = q.get(timeout=timeout)
-            except queue.Empty:
-                line = ""
-            if line is None:
-                return                              # niri stream ended
-            if line:
-                try:
-                    if layout.apply(json.loads(line)) and due is None:
-                        due = time.monotonic() + DEBOUNCE
-                except (ValueError, KeyError, TypeError):
-                    pass
-            if due is not None and time.monotonic() >= due:
-                due = None
+                chunk = s.recv(1 << 16)
+                if not chunk:
+                    return                 # niri closed the stream
+                buf += chunk
+            except TimeoutError:
+                pass
+            *lines, buf = buf.split(b"\n")
+            changed = False
+            for line in lines:
+                if line.startswith(b'{"Window'):      # skip workspace/keyboard/overview noise
+                    try:
+                        changed |= layout.apply(json.loads(line))
+                    except (ValueError, KeyError, TypeError):
+                        pass
+            if changed:
                 layout.rebalance()
-            if layout.pending and layout.pair_ready():
-                layout.show_pending()
-    finally:
-        proc.kill()
+            if layout.pending and layout.settled():
+                layout.finish()
+
 
 if __name__ == "__main__":
     if not os.environ.get("NIRI_SOCKET"):
         sys.exit("niri-autosplit: NIRI_SOCKET not set (not inside a niri session)")
     while True:
         try:
-            run_stream(Layout())   # fresh state: the stream starts with a full WindowsChanged
-        except (OSError, subprocess.SubprocessError) as e:
+            run_stream(Layout())           # fresh state: the stream starts with a full WindowsChanged
+        except (OSError, ValueError) as e:
             print(f"niri-autosplit: {e}", file=sys.stderr, flush=True)
         time.sleep(1)

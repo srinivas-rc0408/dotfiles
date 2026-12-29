@@ -145,7 +145,7 @@ layout {
     // preset-window-heights { }
 
     // You can change the default width of the new windows.
-    default-column-width { proportion 0.5; }   // new windows open as a half: a fresh pair appears in place, no scroll; niri-autosplit widens a lone window
+    default-column-width { proportion 1.0; }   // a lone window opens full at once; niri-autosplit halves pairs as they slide in
     // If you leave the brackets empty, the windows themselves will decide their initial width.
     // default-column-width {}
 
@@ -311,16 +311,38 @@ screenshot-path "~/Pictures/Screenshots/Screenshot from %Y-%m-%d %H-%M-%S.png"
 animations {
     slowdown 0.8
     workspace-switch {
-        spring damping-ratio=0.85 stiffness=1200 epsilon=0.0001
+        spring damping-ratio=1.0 stiffness=1000 epsilon=0.0001
     }
+    // These three must share one spring with no bounce (damping 1.0): opening a window scrolls,
+    // moves and resizes at once, and different springs make windows slide over each other.
     horizontal-view-movement {
-        spring damping-ratio=0.88 stiffness=850 epsilon=0.0001
+        spring damping-ratio=1.0 stiffness=700 epsilon=0.0001
     }
     window-movement {
-        spring damping-ratio=0.86 stiffness=900 epsilon=0.0001
+        spring damping-ratio=1.0 stiffness=700 epsilon=0.0001
     }
     window-resize {
-        spring damping-ratio=0.86 stiffness=900 epsilon=0.0001
+        spring damping-ratio=1.0 stiffness=700 epsilon=0.0001
+        // Old and new content stay unstretched and pinned to the top left, with a short fade
+        // between them. niri's default stretches both, so text looks doubled mid-resize.
+        custom-shader r"
+            bool inside(vec3 c) {
+                return c.x >= 0.0 && c.x <= 1.0 && c.y >= 0.0 && c.y <= 1.0;
+            }
+            vec4 resize_color(vec3 coords_curr_geo, vec3 size_curr_geo) {
+                if (!inside(coords_curr_geo))
+                    return vec4(0.0);
+                vec3 prev_geo = niri_curr_geo_to_prev_geo * coords_curr_geo;
+                vec3 next_geo = niri_curr_geo_to_next_geo * coords_curr_geo;
+                vec4 prev = texture2D(niri_tex_prev, (niri_geo_to_tex_prev * prev_geo).st);
+                vec4 next = texture2D(niri_tex_next, (niri_geo_to_tex_next * next_geo).st);
+                if (!inside(next_geo))
+                    return prev;
+                if (!inside(prev_geo))
+                    return next;
+                return mix(prev, next, smoothstep(0.0, 0.35, niri_clamped_progress));
+            }
+        "
     }
     window-open {
         duration-ms 240
@@ -338,7 +360,7 @@ animations {
         "
     }
     window-close {
-        duration-ms 170
+        duration-ms 120
         curve "ease-out-quad"
         custom-shader r"
             vec4 close_color(vec3 coords_geo, vec3 size_geo) {
