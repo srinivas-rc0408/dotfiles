@@ -3,7 +3,8 @@
 
   dial       digital time inside a ring of 60 marks, with a second hand that sweeps every frame
   rings      battery, CPU, memory
-  card       playing track with progress, or a quote
+  now        playing track with progress, or a quote
+  lenses     the glasses in the wallpaper glow as you type, burn red on a wrong password
   password   a breathing pill that stretches into the password bar when you type; shakes on a wrong
              password, closes into a tick on the right one. Every key ripples through the dial.
 
@@ -44,6 +45,8 @@ WALL = Path.home() / "Pictures/lock.jpg"
 READY = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "s10-lock.ready"
 PAM_SERVICE = "hyprlock"
 USER = pwd.getpwuid(os.getuid()).pw_name
+LENS_ART = (1200, 555)                         # the glow only runs on the wallpaper it was measured for
+LENSES = ((377, 251, 26, 32), (477, 239, 28, 32))   # centre and radii, in that picture's pixels
 COL = 440                                      # width of the content column
 TAU = 2 * math.pi
 
@@ -58,10 +61,11 @@ window { background: #000; }
 .stage.gone { opacity: 0; }
 label { font-family: "Inter", sans-serif; color: #fff; }
 .date { font-size: 19px; font-weight: 500; color: #a9a9b1; }
-.card { background-color: rgba(22,22,27,.72); border: 1px solid rgba(255,255,255,.09); border-radius: 22px; padding: 16px 20px; }
-.title { font-size: 17px; font-weight: 600; }
-.sub { font-size: 14px; color: #a3a3ab; }
-.gauge { font-size: 13px; color: #a3a3ab; }
+.shade { background-image: linear-gradient(to right, rgba(0,0,0,0) 56%, rgba(0,0,0,.62) 82%); }
+.title { font-size: 18px; font-weight: 600; }
+.sub { font-size: 14px; color: #a9a9b1; }
+.name { font-size: 14px; font-weight: 600; color: #e6e6ea; }
+.gauge { font-size: 13px; color: #a9a9b1; }
 """
 
 
@@ -306,10 +310,10 @@ class Dial(Animated):
             self.old, self.shown, self.flip = self.shown, text, time.monotonic()
         k = ease_out((time.monotonic() - self.flip) / .55) if self.flip > 1 else 1.
         if k < 1:                                      # the old time lifts away, the new one rises in
-            self.text(snap, self.old, 98, 600, c, c - 12 - 34 * k, rgba(1, 1, 1, 1 - k * 1.6))
-        self.text(snap, self.shown, 98, 600, c, c - 12 + 34 * (1 - k), rgba(1, 1, 1, k))
-        self.text(snap, f"{t.tm_sec:02d}", 24, 500, c - 6, c + 62, rgba(1, 1, 1, .92), 1.)
-        self.text(snap, time.strftime("%p", t), 24, 500, c + 6, c + 62, rgba(.64, .64, .67), 0.)
+            self.text(snap, self.old, 98, 600, c, c - 8 - 34 * k, rgba(1, 1, 1, 1 - k * 1.6))
+        self.text(snap, self.shown, 98, 600, c, c - 8 + 34 * (1 - k), rgba(1, 1, 1, k))
+        self.text(snap, time.strftime("%p", t), 17, 600, c, c - 84, rgba(.68, .68, .72))
+        self.text(snap, f"{t.tm_sec:02d}", 26, 500, c, c + 62, rgba(.86, .86, .89))
 
 
 class Ring(Animated):
@@ -335,9 +339,9 @@ class Ring(Animated):
     def do_snapshot(self, snap):
         cr = snap.append_cairo(rect(0, 0, self.w, self.h))
         c, r = self.SIZE / 2, self.SIZE / 2 - 5
-        cr.set_line_width(5)
+        cr.set_line_width(4)
         cr.set_line_cap(1)
-        cr.set_source_rgba(1, 1, 1, .11)
+        cr.set_source_rgba(1, 1, 1, .13)
         cr.arc(c, c, r, 0, TAU)
         cr.stroke()
         if self.at > .004:
@@ -351,7 +355,7 @@ class Track(Animated):
     """Song progress, extrapolated between readings so it glides."""
 
     def __init__(self):
-        super().__init__(COL - 42, 4)
+        super().__init__(300, 4)
         self.pos, self.length, self.stamp, self.playing = 0., 1., 0., False
         GLib.timeout_add(200, lambda: (self.queue_draw() if self.playing and self.get_visible() else None, True)[1])
 
@@ -366,6 +370,79 @@ class Track(Animated):
         snap.append_color(rgba(1, 1, 1, .15), rect(0, 0, w, 4))
         snap.append_color(rgba(1, 1, 1, .95), rect(0, 0, w * min(1., at / self.length), 4))
         snap.pop()
+
+
+class Beat(Animated):
+    """Small equaliser that dances while music plays and rests when it's paused."""
+    W, H = 30, 30
+
+    def __init__(self):
+        super().__init__(self.W, self.H)
+        self.bars, self.playing = [.12] * 4, False
+
+    def put(self, playing):
+        if playing != self.playing:
+            self.playing = playing
+            self.animate()
+
+    def step(self, now, dt):
+        moving = self.playing
+        for i in range(4):
+            want = .2 + .8 * abs(math.sin(now * (2.3 + i * .7) + i * 1.9) * math.cos(now * (1.1 + i * .3))) if self.playing else .12
+            self.bars[i] += (want - self.bars[i]) * toward(dt, 12)
+            moving |= abs(want - self.bars[i]) > .01
+        return moving
+
+    def do_snapshot(self, snap):
+        for i, size in enumerate(self.bars):
+            h = max(4., size * self.H)
+            snap.push_rounded_clip(rounded(i * 8, self.H - h, 5, h, 2.5))
+            snap.append_color(rgba(1, 1, 1, .95), rect(i * 8, self.H - h, 5, h))
+            snap.pop()
+
+
+class Lenses(Animated):
+    """Light in the character's glasses. Idle costs nothing: frames are drawn only while it glows."""
+
+    def __init__(self, texture):
+        super().__init__(1, 1)
+        self.art, self.glow, self.red, self.goal = (texture.get_width(), texture.get_height()), 0., 0., 0.
+        self.set_can_target(False)
+        GLib.timeout_add_seconds(8, lambda: (self.kick(.42), True)[1])    # a slow glint now and then
+
+    def kick(self, power, red=0.):
+        self.goal = max(self.goal, power)
+        self.red = max(self.red * .5, red)
+        self.animate()
+
+    def step(self, _now, dt):
+        self.glow += (self.goal - self.glow) * toward(dt, 14)
+        self.goal *= math.exp(-dt * (1.5 if self.red > .1 else 2.6))
+        self.red *= math.exp(-dt * .9) if self.goal > .05 else math.exp(-dt * 5)
+        if self.goal < .004 and self.glow < .006:
+            self.goal = self.glow = self.red = 0.
+            return False
+        return True
+
+    def do_snapshot(self, snap):
+        if self.glow <= 0:
+            return
+        w, h = self.get_width(), self.get_height()
+        scale = max(w / self.art[0], h / self.art[1])                      # same maths as the picture's cover fit
+        ox, oy = (w - self.art[0] * scale) / 2, (h - self.art[1] * scale) / 2
+        k, red = min(1., self.glow), min(1., self.red)
+        tint = (1, 1 - .84 * red, 1 - .88 * red) if red else (.80, .88, 1)
+        for x, y, rx, ry in LENSES:
+            cx, cy = ox + x * scale, oy + y * scale
+            for size, stops in ((5.2, ((0, .55 * k), (.18, .32 * k), (.38, .13 * k), (.65, .035 * k), (1, 0))),            # halo in the air
+                                (1.12, ((0, (.45 + .45 * red) * k), (.86, (.45 + .40 * red) * k), (1, 0)))):   # the glass itself
+                hx, hy = rx * scale * size, ry * scale * size
+                colour_stops = []
+                for off, a in stops:
+                    stop = Gsk.ColorStop()
+                    stop.offset, stop.color = off, rgba(*tint, a)
+                    colour_stops.append(stop)
+                snap.append_radial_gradient(rect(cx - hx, cy - hy, 2 * hx, 2 * hy), point(cx, cy), hx, hy, 0, 1, colour_stops)
 
 
 class PasswordBar(Animated):
@@ -505,7 +582,15 @@ class View:
             root.set_child(pic)
         else:
             root.set_child(Gtk.Box())
-        self.stage = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, halign=Gtk.Align.END, valign=Gtk.Align.CENTER)
+        shade = Gtk.Box()                              # keeps the text column readable on any wallpaper
+        shade.add_css_class("shade")
+        shade.add_css_class("wall")
+        root.add_overlay(shade)
+        self.lenses = None
+        if texture and (texture.get_width(), texture.get_height()) == LENS_ART:
+            self.lenses = Lenses(texture)
+            root.add_overlay(self.lenses)
+        self.stage = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=26, halign=Gtk.Align.END, valign=Gtk.Align.CENTER)
         self.stage.set_margin_end(150)
         self.stage.set_size_request(COL, -1)
         self.stage.add_css_class("stage")
@@ -519,28 +604,40 @@ class View:
         row = self.add(Gtk.Box(homogeneous=True), "rise", "d2")
         self.gauges = {}
         for name in ("battery", "cpu", "memory"):
-            cell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, halign=Gtk.Align.CENTER)
-            ring, caption = Ring(), Gtk.Label()
+            cell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, halign=Gtk.Align.CENTER)
+            ring, title, caption = Ring(), Gtk.Label(label={"battery": "Battery", "cpu": "CPU", "memory": "Memory"}[name]), Gtk.Label()
             ring.set_halign(Gtk.Align.CENTER)
+            ring.set_margin_bottom(9)
+            title.add_css_class("name")
             caption.add_css_class("gauge")
-            cell.append(ring)
-            cell.append(caption)
+            for part in (ring, title, caption):
+                cell.append(part)
             row.append(cell)
             self.gauges[name] = (cell, ring, caption)
 
-        card = self.add(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4), "card", "rise", "d3")
-        self.title, self.sub, self.track = Gtk.Label(xalign=0), Gtk.Label(xalign=0), Track()
+        slot = self.add(Gtk.Box(orientation=Gtk.Orientation.VERTICAL), "rise", "d3")
+        slot.set_size_request(-1, 122)                 # same height for a song or a quote: the column never jumps
+        now = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5, valign=Gtk.Align.CENTER, vexpand=True)
+        now.set_margin_start(42)                       # narrower lines break more evenly
+        now.set_margin_end(42)
+        slot.append(now)
+        self.title, self.sub, self.track, self.beat = Gtk.Label(), Gtk.Label(), Track(), Beat()
         self.title.add_css_class("title")
         self.title.set_wrap(True)
         self.title.set_lines(2)
+        self.title.set_justify(Gtk.Justification.CENTER)
         self.sub.add_css_class("sub")
+        self.beat.set_halign(Gtk.Align.CENTER)
+        self.beat.set_margin_bottom(8)
+        now.append(self.beat)
         for lab in (self.title, self.sub):
             lab.set_ellipsize(Pango.EllipsizeMode.END)
             lab.set_max_width_chars(1)
             lab.set_hexpand(True)
-            card.append(lab)
-        self.track.set_margin_top(8)
-        card.append(self.track)
+            now.append(lab)
+        self.track.set_margin_top(12)
+        self.track.set_halign(Gtk.Align.CENTER)
+        now.append(self.track)
         self.bar = PasswordBar()
         self.add(self.bar, "rise", "d4")
 
@@ -557,10 +654,13 @@ class View:
             cell.set_visible(item is not None)
             if item:
                 ring.put(item[0], item[1], item[3])
+                caption.set_visible(bool(item[2]))
                 caption.set_text(item[2])
         self.title.set_text(d["title"])
         self.sub.set_text(d["sub"])
         self.sub.set_visible(bool(d["sub"]))
+        self.beat.set_visible(d["playing"] is not None)
+        self.beat.put(bool(d["playing"]))
         self.track.set_visible(d["track"] is not None)
         if d["track"]:
             self.track.put(*d["track"])
@@ -637,22 +737,35 @@ class Locker:
         new = INFO["cpu_ticks"]()
         load, self.ticks = INFO["cpu_load"](self.ticks, new), new
         temp, (used, gib), bat = INFO["cpu_temp"](), INFO["memory_data"](), INFO["battery_data"]()
-        out = {"date": time.strftime("%A, %-d %B"), "track": None, "gauges": {
+        out = {"date": time.strftime("%A, %-d %B"), "track": None, "playing": None, "gauges": {
             "battery": bat and (bat["pct"] / 100, f'{bat["pct"]}%', bat["note"], bat["low"]),
-            "cpu": (load, f"{load:.0%}", f"CPU  ·  {temp}°" if temp else "CPU", bool(temp and temp >= 90)),
-            "memory": (used, f"{used:.0%}", f"RAM  ·  {gib:.1f} GiB", used >= .92)}}
+            "cpu": (load, f"{load:.0%}", f"{temp}°C" if temp else "", bool(temp and temp >= 90)),
+            "memory": (used, f"{used:.0%}", f"{gib:.1f} GiB", used >= .92)}}
+        waiting = self.notifications()
+        if waiting:
+            out["date"] += f"   ·   {waiting} notification{'s' * (waiting != 1)}"
         try:
             row = INFO["track"]()
         except (OSError, subprocess.SubprocessError):
             row = None
         if row:
             state, out["title"], artist, pos, length = row
+            out["playing"] = state == "Playing"
             out["sub"] = (artist or "Now playing") + ("  ·  paused" if state == "Paused" else "")
             if pos.isdigit() and length.isdigit() and int(length):
                 out["track"] = (int(pos) / 1e6, int(length) / 1e6, state == "Playing")
         else:
             out["title"], out["sub"] = INFO["quote_of_the_hour"]()
         return out
+
+    @staticmethod
+    def notifications():
+        """How many are waiting. Only the number: their text stays private."""
+        try:
+            out = subprocess.run(["swaync-client", "-c", "-sw"], capture_output=True, text=True, timeout=1).stdout.strip()
+            return int(out) if out.isdigit() else 0
+        except (OSError, subprocess.SubprocessError):
+            return 0
 
     def show(self, data):
         self.reading = False
@@ -661,6 +774,11 @@ class Locker:
             for view in self.views:
                 view.show_data(data)
         return False
+
+    def eyes(self, power, red=0.):
+        for view in self.views:
+            if view.lenses:
+                view.lenses.kick(power, red)
 
     # ---- typing
     def each(self, **state):
@@ -695,6 +813,7 @@ class Locker:
                 self.typed.append(chr(char))
                 for view in self.views:
                     view.dial.ripple()
+                self.eyes(.8)
             self.each(open=True, message="")
         for view in self.views:
             view.bar.sync(len(self.typed))
@@ -739,6 +858,7 @@ class Locker:
             self.each(busy=False, done=True)
             for view in self.views:
                 view.dial.react("good")
+            self.eyes(1.6)
             GLib.timeout_add(330, lambda: ([v.stage.add_css_class("gone") for v in self.views], False)[1])
             GLib.timeout_add(480, self.release)
             return False
@@ -746,6 +866,7 @@ class Locker:
         for view in self.views:
             view.bar.sync(0)
             view.dial.react("bad")
+        self.eyes(1.5, red=1.)
         self.each(open=True, busy=False, message=text, mood="bad", shake=True)
         return False
 
