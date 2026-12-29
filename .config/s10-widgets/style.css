@@ -25,7 +25,7 @@ window.s10-widget { background: transparent; color: #f7f7f9; }
 .s10-card progressbar.warn progress { background: #ffcf70; }
 .s10-card progressbar.low progress, .s10-card progressbar.hot progress { background: #ff8f8f; }
 
-.s10-card calendar { background: transparent; color: #e8eaf0; border: none; padding: 0; }
+.s10-card calendar { background: transparent; color: #e8eaf0; border: none; padding: 0; font-size: 12px; }
 .s10-card calendar.header { color: #fff; font-weight: 600; background: transparent; border: none; }
 .s10-card calendar.button { color: #b0b7c6; background: transparent; border: none; }
 .s10-card calendar.highlight { color: #8fdfcc; font-weight: 600; }
@@ -50,6 +50,8 @@ window.s10-widget { background: transparent; color: #f7f7f9; }
 .s10-manager scale slider { background-image: none; background-color: #f5f5f7; border: none; border-radius: 9px; min-width: 16px; min-height: 16px; }
 .s10-manager button.s10-chip { min-width: 20px; min-height: 20px; padding: 0; border-radius: 13px; border: 2px solid transparent; }
 .s10-manager button.s10-chip.on { border-color: #ffffff; }
+.s10-manager button.s10-chip.mono { background-color: #ffffff; }
+.s10-manager button.s10-chip.on.mono { border-color: #8b93a5; }
 .s10-manager button.s10-chip.mint { background-color: #8fdfcc; }
 .s10-manager button.s10-chip.sky { background-color: #7cc4ff; }
 .s10-manager button.s10-chip.violet { background-color: #b79cff; }
@@ -68,3 +70,7 @@ window.s10-arrange { background: transparent; }
 }
 .s10-arrange-bar switch { background-image: none; background-color: #2a2e38; border: none; border-radius: 14px; }
 .s10-arrange-bar switch slider { background-image: none; background-color: #f5f5f7; border: none; border-radius: 12px; }
+
+/* cards fade in instead of popping up */
+@keyframes s10-in { from { opacity: 0; } to { opacity: 1; } }
+.s10-card { animation: s10-in 480ms cubic-bezier(.22,1,.36,1); }

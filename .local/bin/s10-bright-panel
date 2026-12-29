@@ -3,17 +3,21 @@
 
   dial      drag the sun, or scroll, or arrow keys: screen brightness
   warmth    eye-friendly colour temperature (needs gammastep)
-  keyboard  keyboard backlight, in the steps the hardware has
+  keyboard  backlight level, colour (swatches or the hue strip) and effect, through asusctl;
+            the little keyboard shows what the real one is doing
   presets   Night / Indoor / Day / Max  (keys 1-4)
 
 Esc, a click outside, or running it again closes it. Nothing keeps running afterwards
 except gammastep while warmth is on.
 """
+import colorsys
+import json
 import math
 import os
 import random
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import gi
@@ -25,13 +29,17 @@ from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell as Layer  # noqa: E
 
 SYS = Path(os.environ.get("S10_SYS", "/sys/class"))
 STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "s10/warmth"
+KEYS_STATE = STATE.with_name("keyboard.json")
 COOL, WARM = 6500, 2700           # kelvin at warmth 0 and 1
 WIDTH, PAD = 372, 20
 WHITE, AMBER = (1., 1., 1.), (1., .70, .34)
 PRESETS = (("Night", 8, .65), ("Indoor", 45, .25), ("Day", 80, 0.), ("Max", 100, 0.))
+SWATCHES = ("ffffff", "ff2020", "ff7a00", "ffd000", "20ff40", "00e5ff", "2060ff", "b030ff")
+EFFECTS = (("Solid", "static"), ("Breathe", "breathe"), ("Rainbow", "rainbow-cycle"))
 CSS = b"""
 window { background: transparent; }
-.panel { background-color: rgba(14,14,18,.66); border: 1px solid rgba(255,255,255,.12); border-radius: 24px; padding: 16px 20px 20px 20px; }
+.panel { background-color: rgba(14,14,18,.90); border: 1px solid rgba(255,255,255,.12); border-radius: 24px; padding: 16px 20px 20px 20px; animation: drop 240ms cubic-bezier(.22,1,.36,1); }
+@keyframes drop { from { opacity: 0; margin-top: -14px; margin-bottom: 14px; } to { opacity: 1; margin-top: 0; margin-bottom: 0; } }
 button { background-image: none; background-color: rgba(255,255,255,.07); color: #e9e9ec; border: 1px solid rgba(255,255,255,.08);
   border-radius: 12px; box-shadow: none; text-shadow: none; padding: 8px 0; font: 600 12px "Inter", sans-serif; transition: background-color 140ms ease, color 140ms ease; }
 button:hover { background-color: rgba(255,255,255,.16); }
@@ -121,6 +129,61 @@ class Warmth:
         if value >= .03:
             subprocess.Popen(["gammastep", "-m", "wayland", "-P", "-O", str(round(COOL - (COOL - WARM) * value))],
                              start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def rgb(hexcol):
+    return tuple(int(hexcol[i:i + 2], 16) / 255 for i in (0, 2, 4))
+
+
+class Aura:
+    """Keyboard colour through asusctl. One command at a time; while dragging, only the newest colour is sent next."""
+
+    def __init__(self, on_error):
+        self.colour, self.effect, self.busy, self.queued, self.on_error = "ffffff", "static", False, None, on_error
+        self.available = bool(shutil.which("asusctl"))
+        try:
+            saved = json.loads(KEYS_STATE.read_text())
+            if len(saved["colour"]) == 6 and int(saved["colour"], 16) >= 0 and saved["effect"] in dict((v, k) for k, v in EFFECTS):
+                self.colour, self.effect = saved["colour"], saved["effect"]
+        except (OSError, ValueError, KeyError, TypeError):
+            if self.available:
+                self.apply()                                  # first run: white
+
+    def command(self):
+        base = ["asusctl", "aura", "effect", self.effect]
+        return base + {"static": ["-c", self.colour],
+                       "breathe": ["--colour", self.colour, "--colour2", "000000", "--speed", "low"],
+                       "rainbow-cycle": ["--speed", "low"]}[self.effect]
+
+    def set(self, colour=None, effect=None):
+        self.colour, self.effect = colour or self.colour, effect or self.effect
+        self.apply()
+
+    def apply(self):
+        self.queued = self.command()
+        if not self.busy:
+            self.send()
+
+    def send(self):
+        args, self.queued, self.busy = self.queued, None, True
+        try:
+            proc = Gio.Subprocess.new(args, Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE)
+            proc.wait_async(None, self.sent)
+        except GLib.Error:
+            self.busy = False
+            self.on_error("asusctl could not start")
+
+    def sent(self, proc, result):
+        proc.wait_finish(result)
+        self.busy = False
+        if self.queued:
+            self.send()
+        elif proc.get_if_exited() and proc.get_exit_status() == 0:
+            self.on_error("")
+            KEYS_STATE.parent.mkdir(parents=True, exist_ok=True)
+            KEYS_STATE.write_text(json.dumps({"colour": self.colour, "effect": self.effect}))
+        else:
+            self.on_error("Your keyboard refused this effect")
 
 
 def text(cr, s, x, y, size, rgba, weight=0, align=0.):
@@ -332,9 +395,135 @@ class Pill(Gtk.DrawingArea):
             cr.fill()
 
 
+class Keys(Gtk.DrawingArea):
+    """A small keyboard lit like the real one. Animates only while an effect or a colour change is moving."""
+    ROWS = ((1.,) * 13, (1.4,) + (1.,) * 10 + (1.6,), (1.8,) + (1.,) * 9 + (2.2,), (1.2, 1.2, 1.2, 5.6, 1.2, 1.3, 1.3))
+    H = 82
+
+    def __init__(self, aura, level):
+        super().__init__()
+        self.aura, self.level, self.lit, self.now, self.tick, self.error = aura, level, level, rgb(aura.colour), 0, ""
+        self.set_size_request(WIDTH - 2 * PAD, self.H)
+        self.connect("draw", self.draw_keys)
+        self.animate()
+
+    def animate(self):
+        if not self.tick:
+            self.tick = self.add_tick_callback(self.frame)
+
+    def frame(self, *_):
+        want = rgb(self.aura.colour)
+        self.now = mix(self.now, want, .16)
+        self.lit += (self.level - self.lit) * .16
+        moving = max(abs(a - b) for a, b in zip(self.now, want)) > .004 or abs(self.level - self.lit) > .004
+        self.queue_draw()
+        if not moving and (self.aura.effect == "static" or not self.level):
+            self.now, self.lit, self.tick = want, self.level, 0
+            return False
+        return True
+
+    def draw_keys(self, _w, cr):
+        w, t, gap = self.get_allocated_width(), time.monotonic(), 4
+        cell = (self.H - 3 * gap - 4) / 4
+        breath = .5 - .5 * math.cos(t * 1.6) if self.aura.effect == "breathe" else 1.
+        for r, row in enumerate(self.ROWS):
+            unit, x = (w - gap * (len(row) - 1)) / sum(row), 0.
+            for size in row:
+                kw, y = unit * size, 2 + r * (cell + gap)
+                hue = colorsys.hsv_to_rgb((t * .09) % 1, 1, 1) if self.aura.effect == "rainbow-cycle" else self.now
+                glow = self.lit * breath
+                cr.new_sub_path()
+                for i, (px, py) in enumerate(((x + kw - 4, y + 4), (x + kw - 4, y + cell - 4), (x + 4, y + cell - 4), (x + 4, y + 4))):
+                    cr.arc(px, py, 4, (i - 1) * math.pi / 2, i * math.pi / 2)
+                cr.close_path()
+                cr.set_source_rgba(1, 1, 1, .05)
+                cr.fill_preserve()
+                cr.set_source_rgba(*hue, .16 + .22 * glow if glow > .01 else 0)
+                cr.fill_preserve()
+                cr.set_source_rgba(*(hue if glow > .01 else WHITE), .10 + .85 * glow)
+                cr.set_line_width(1.2)
+                cr.stroke()
+                x += kw + gap
+        if self.error:
+            cr.set_source_rgba(.055, .055, .07, .88)
+            cr.paint()
+            text(cr, self.error, w / 2, self.H / 2 + 4, 13, (1, .62, .62, 1), 0, .5)
+
+
+class Colours(Gtk.DrawingArea):
+    """Swatches above a hue strip. Drag along the strip for any colour."""
+    DOT, STRIP, H = 26, 18, 60
+
+    def __init__(self, aura, on_pick):
+        super().__init__()
+        self.aura, self.on_pick, self.drag = aura, on_pick, False
+        self.set_size_request(WIDTH - 2 * PAD, self.H)
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.POINTER_MOTION_MASK)
+        self.connect("draw", self.draw_colours)
+        self.connect("button-press-event", self.press)
+        self.connect("motion-notify-event", lambda _w, ev: self.hue(ev) if self.drag else True)
+        self.connect("button-release-event", lambda *_: setattr(self, "drag", False) or True)
+
+    def spot(self, i):
+        r = self.DOT / 2
+        return r + 1 + i * (self.get_allocated_width() - self.DOT - 2) / (len(SWATCHES) - 1), r + 1
+
+    def pick(self, colour):
+        if colour != self.aura.colour:
+            self.on_pick(colour)
+        self.queue_draw()
+        return True
+
+    def hue(self, ev):
+        r, g, b = colorsys.hsv_to_rgb(clamp(ev.x / self.get_allocated_width(), 0, .9999), 1, 1)
+        return self.pick(f"{round(r * 255):02x}{round(g * 255):02x}{round(b * 255):02x}")
+
+    def press(self, _w, ev):
+        if ev.y > self.DOT + 7:
+            self.drag = True
+            return self.hue(ev)
+        i = min(range(len(SWATCHES)), key=lambda n: abs(self.spot(n)[0] - ev.x))
+        return self.pick(SWATCHES[i])
+
+    def draw_colours(self, _w, cr):
+        w, top = self.get_allocated_width(), self.H - self.STRIP - 3
+        for i, c in enumerate(SWATCHES):
+            x, y = self.spot(i)
+            on = c == self.aura.colour
+            cr.set_source_rgb(*rgb(c))
+            cr.arc(x, y, self.DOT / 2 - (5 if on else 2), 0, 2 * math.pi)
+            cr.fill()
+            if on:
+                cr.set_line_width(2)
+                cr.set_source_rgba(1, 1, 1, .95)
+                cr.arc(x, y, self.DOT / 2 - 1, 0, 2 * math.pi)
+                cr.stroke()
+        r = self.STRIP / 2
+        cr.new_sub_path()
+        cr.arc(w - r, top + r, r, -math.pi / 2, math.pi / 2)
+        cr.arc(r, top + r, r, math.pi / 2, 3 * math.pi / 2)
+        cr.close_path()
+        cr.save()
+        cr.clip()
+        for x in range(int(w) + 1):
+            cr.set_source_rgb(*colorsys.hsv_to_rgb(x / w, .92, 1))
+            cr.rectangle(x, top, 1.5, self.STRIP)
+            cr.fill()
+        cr.restore()
+        h, sat, _v = colorsys.rgb_to_hsv(*rgb(self.aura.colour))
+        if self.aura.colour not in SWATCHES and sat > .5:
+            x = clamp(h * w, r, w - r)
+            cr.set_source_rgb(1, 1, 1)
+            cr.arc(x, top + r, r + 2.5, 0, 2 * math.pi)
+            cr.fill()
+            cr.set_source_rgb(*rgb(self.aura.colour))
+            cr.arc(x, top + r, r - 1, 0, 2 * math.pi)
+            cr.fill()
+
+
 class Panel:
     def __init__(self, app):
-        self.app, self.screen, self.keys = app, Light.screen(), Light.keyboard()
+        self.app, self.screen, self.keys, self.glow = app, Light.screen(), Light.keyboard(), None
         level = self.screen.raw() / self.screen.max if self.screen else 0.
         warmth = Warmth.load()
 
@@ -361,15 +550,35 @@ class Panel:
         col.pack_start(self.dial, False, False, 0)
 
         ok = Warmth.available
-        self.warm = Pill("Warmth", warmth, (lambda v: f"{round(COOL - (COOL - WARM) * v, -2)} K" if v >= .03 else "Off") if ok
+        self.warm = Pill("Warmth", warmth, (lambda v: f"{round((COOL - (COOL - WARM) * v) / 100) * 100} K" if v >= .03 else "Off") if ok
                          else (lambda v: "Install gammastep"), self.preview_warmth, Warmth.apply,
                          fill=lambda v: mix(WHITE, AMBER, min(1, v * 1.3)), enabled=ok)
         col.pack_start(self.warm, False, False, 0)
         if self.keys and self.keys.max:
             top = self.keys.max
+            self.aura = Aura(self.aura_error)
             self.kbd = Pill("Keyboard", self.keys.raw() / top, lambda v: f"{round(v * top)} of {top}" if v else "Off",
-                            lambda v: self.keys.set_raw(round(v * top)), steps=top if top <= 10 else 0)
+                            self.set_keys, steps=top if top <= 10 else 0, fill=self.key_fill)
             col.pack_start(self.kbd, False, False, 0)
+            if self.aura.available:
+                self.glow = Keys(self.aura, self.kbd.value)
+                self.colours = Colours(self.aura, self.pick_colour)
+                col.pack_start(self.glow, False, False, 2)
+                col.pack_start(self.colours, False, False, 0)
+                row = Gtk.Box(spacing=8, homogeneous=True)
+                self.effects = []
+                for name, effect in EFFECTS:
+                    b = Gtk.Button(label=name)
+                    b.set_can_focus(False)
+                    b.connect("clicked", lambda _b, e=effect: self.pick_effect(e))
+                    row.pack_start(b, True, True, 0)
+                    self.effects.append((b, effect))
+                col.pack_start(row, False, False, 0)
+                line = Gtk.DrawingArea()                      # hairline between keyboard and screen presets
+                line.set_size_request(-1, 7)
+                line.connect("draw", lambda w, cr: (cr.set_source_rgba(1, 1, 1, .08), cr.rectangle(0, 3, w.get_allocated_width(), 1), cr.fill())[2])
+                col.pack_start(line, False, False, 0)
+                self.mark_effect()
 
         row = Gtk.Box(spacing=8, homogeneous=True)
         self.buttons = []
@@ -410,6 +619,48 @@ class Panel:
             self.dial.animate()
             self.mark()
 
+    # ---- keyboard
+    def key_fill(self, _v):
+        r, g, b = rgb(self.aura.colour) if self.aura.available and self.aura.effect != "rainbow-cycle" else WHITE
+        return mix((r, g, b), WHITE, max(0., .45 - (.30 * r + .59 * g + .11 * b)))      # dark label stays readable on deep blue
+
+    def set_keys(self, value):
+        self.keys.set_raw(round(value * self.keys.max))
+        if self.glow:
+            self.glow.level = value
+            self.glow.animate()
+
+    def wake_keys(self):
+        """Choosing a colour while the light is off turns it on, or nothing would seem to happen."""
+        if not self.kbd.value and self.kbd.set_value(max(1, round(self.keys.max * .67)) / self.keys.max):
+            self.set_keys(self.kbd.value)
+
+    def pick_colour(self, colour):
+        self.wake_keys()
+        self.aura.set(colour=colour, effect="static" if self.aura.effect == "rainbow-cycle" else None)
+        self.keys_changed()
+
+    def pick_effect(self, effect):
+        self.wake_keys()
+        self.aura.set(effect=effect)
+        self.keys_changed()
+
+    def keys_changed(self):
+        self.mark_effect()
+        self.glow.animate()
+        self.kbd.queue_draw()
+        self.colours.queue_draw()
+
+    def mark_effect(self):
+        for button, effect in self.effects:
+            style = button.get_style_context()
+            (style.add_class if effect == self.aura.effect else style.remove_class)("on")
+
+    def aura_error(self, message):
+        if self.glow:
+            self.glow.error = message
+            self.glow.queue_draw()
+
     def preview_warmth(self, value):
         self.dial.warmth = value
         self.dial.animate()
@@ -422,13 +673,18 @@ class Panel:
             Warmth.apply(warmth)
 
     def follow(self):
-        """Pick up the Fn keys while the panel is open."""
+        """Pick up the Fn keys (screen and keyboard) while the panel is open."""
         if self.screen and not self.dial.drag:
             level = self.screen.raw() / self.screen.max
             if abs(level - self.dial.level) > .012:
                 self.dial.level = level
                 self.dial.animate()
                 self.mark()
+        if self.keys and self.keys.max and not self.kbd.drag:
+            value = self.keys.raw() / self.keys.max
+            if abs(value - self.kbd.value) > .01 and self.kbd.set_value(value) and self.glow:
+                self.glow.level = value
+                self.glow.animate()
         return True
 
     def key(self, _w, ev):

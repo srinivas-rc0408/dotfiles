@@ -113,6 +113,10 @@ output "eDP-1" {
 // Find more information on the wiki:
 // https://niri-wm.github.io/niri/Configuration:-Layout
 layout {
+    // niri's default is grey, and it is all you see between login and the lock screen. Black joins the
+    // boot logo and the lock screen's fade-in into one motion.
+    background-color "#000000"
+
     // Set gaps around windows in logical pixels.
     gaps 16
 
@@ -272,12 +276,12 @@ layout {
 
 // This line starts waybar, a commonly used bar for Wayland compositors.
 // Lock first; bar, wallpaper, widgets and notifications start behind the lock (no desktop flash on boot).
-spawn-at-startup "~/.local/bin/s10-session-start"
+spawn-sh-at-startup "sh ~/.local/bin/s10-session-start"   // via sh: locks even if the run permission is lost
 spawn-at-startup "swayosd-server"
 // nm-applet replaced by s10-wifi
 spawn-at-startup "/usr/lib/polkit-kde-authentication-agent-1"
 spawn-at-startup "sh" "-c" "wl-paste --watch cliphist -max-items 300 store"  // wiped at every boot by s10-session-start
-spawn-at-startup "swayidle" "-w" "timeout" "600" "~/.local/bin/s10-lock -f" "timeout" "660" "niri msg action power-off-monitors" "before-sleep" "~/.local/bin/s10-lock -f"  // s10-awake pauses this
+spawn-at-startup "swayidle" "-w" "timeout" "600" "sh ~/.local/bin/s10-lock -f" "timeout" "660" "niri msg action power-off-monitors" "before-sleep" "sh ~/.local/bin/s10-lock -f"  // s10-awake pauses this
 // To run a shell command (with variables, pipes, etc.), use spawn-sh-at-startup:
 // spawn-sh-at-startup "qs -c ~/source/qs/MyAwesomeShell"
 
@@ -459,7 +463,7 @@ binds {
 
     // ── system ───────────────────────────────────────────
     Mod+X repeat=false hotkey-overlay-title="Power menu (then U R S L E)" { spawn "~/.local/bin/s10-power"; }
-    Mod+Alt+L hotkey-overlay-title="Lock" { spawn "~/.local/bin/s10-lock"; }
+    Mod+Alt+L hotkey-overlay-title="Lock" { spawn-sh "sh ~/.local/bin/s10-lock"; }
     Mod+Shift+Slash hotkey-overlay-title="Show shortcuts" { show-hotkey-overlay; }
     Mod+Escape allow-inhibiting=false hotkey-overlay-title=null { toggle-keyboard-shortcuts-inhibit; }
 
@@ -486,6 +490,10 @@ binds {
 window-rule {
     geometry-corner-radius 12
     clip-to-geometry true
+}
+
+overview {
+    backdrop-color "#0b0b0e"
 }
 
 cursor {
@@ -564,7 +572,6 @@ spawn-sh-at-startup "sleep 20; ~/.local/bin/shutdown-check"
 spawn-at-startup "systemctl" "--user" "restart" "niri-autosplit" "s10-cpuwatch"
 
 
-spawn-at-startup "easyeffects" "--gapplication-service"
 
 window-rule {
     match app-id=r#"(?i)dolphin"#
@@ -608,8 +615,6 @@ window-rule {
 
 
 
-// resident terminal: makes every new terminal window instant
-spawn-at-startup "ghostty" "--initial-window=false"
 
 // Desktop cards: frosted glass behind the card, rounded to match the CSS radius.
 layer-rule {

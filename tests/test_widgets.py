@@ -195,9 +195,9 @@ class PlacementTests(unittest.TestCase):
 
     def test_cards_are_clamped_on_screen_and_below_the_bar(self):
         place = module["place"]
-        self.assertEqual(place({"x": 0, "y": 0}, (270, 116), 1920, 1080), (12, 48))
+        self.assertEqual(place({"x": 0, "y": 0}, (270, 116), 1920, 1080), (24, 66))
         x, y = place({"x": 1, "y": 1}, (270, 116), 1920, 1080)
-        self.assertEqual((x, y), (1920 - 270 - 12, 1080 - 116 - 16))
+        self.assertEqual((x, y), (1920 - 270 - 24, 1080 - 116 - 24))
         x, y = place({"x": .9, "y": .9}, (270, 116), 800, 600)  # tiny screen: still never off-screen
         self.assertLessEqual(x + 270, 800)
         self.assertLessEqual(y + 116, 600)
@@ -316,6 +316,14 @@ class LightPanelTests(unittest.TestCase):
         screen.set_raw(999999)
         self.assertEqual(screen.raw(), 19200)
 
+    def test_keyboard_commands_and_default_white(self):
+        aura = self.panel["Aura"].__new__(self.panel["Aura"])
+        aura.colour, aura.effect = "ffffff", "static"
+        self.assertEqual(aura.command(), ["asusctl", "aura", "effect", "static", "-c", "ffffff"])
+        aura.effect = "breathe"
+        self.assertEqual(aura.command()[4:], ["--colour", "ffffff", "--colour2", "000000", "--speed", "low"])
+        self.assertEqual(self.panel["SWATCHES"][0], "ffffff")
+
     def test_menu_never_builds_rows_with_printf(self):
         """'100%' + newline inside a printf format dropped every row after the first (29 Dec)."""
         text = (Path(__file__).resolve().parents[1] / ".local/bin/s10-bright").read_text()
@@ -341,6 +349,13 @@ class LockSafetyTests(unittest.TestCase):
         ui = (self.root / ".local/bin/s10-lock-ui").read_text()
         self.assertEqual(ui.count(".unlock()"), 1)
         self.assertIn("if accepted is True:", ui)
+
+    def test_boot_lock_needs_no_run_permission_and_background_is_black(self):
+        niri = (self.root / ".config/niri/config.kdl").read_text()
+        self.assertIn('spawn-sh-at-startup "sh ~/.local/bin/s10-session-start"', niri)
+        self.assertIn('background-color "#000000"', niri)
+        self.assertIn('sh "$HOME/.local/bin/s10-lock" -f', (self.root / ".local/bin/s10-session-start").read_text())
+        self.assertIn('/usr/bin/python3 "$BIN/s10-lock-ui"', (self.root / ".local/bin/s10-lock").read_text())
 
     def test_everything_locks_through_the_safety_net(self):
         for f in (".config/niri/config.kdl", ".local/bin/s10-awake", ".local/bin/s10-power", ".local/bin/quick-actions",

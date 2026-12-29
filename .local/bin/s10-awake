@@ -6,7 +6,7 @@
 #   s10-awake --waybar   JSON for the bar
 # Closing the lid / pressing power / choosing Sleep still work: only AUTOMATIC idle/sleep is blocked.
 PID=/tmp/s10-awake.pid
-IDLE=(swayidle -w timeout 600 "$HOME/.local/bin/s10-lock -f" timeout 660 "niri msg action power-off-monitors" before-sleep "$HOME/.local/bin/s10-lock -f")
+IDLE=(swayidle -w timeout 600 "sh $HOME/.local/bin/s10-lock -f" timeout 660 "niri msg action power-off-monitors" before-sleep "sh $HOME/.local/bin/s10-lock -f")
 on()  { [ -s $PID ] && kill -0 "$(cat $PID)" 2>/dev/null && return
         pkill -x swayidle
         setsid -f systemd-inhibit --what=idle:sleep --who="S10 Awake" --why="Stay awake" --mode=block \

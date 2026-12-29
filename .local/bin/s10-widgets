@@ -33,7 +33,7 @@ if not STYLE.exists():
 PS_ROOT = Path("/sys/class/power_supply")
 PCI_ROOT = Path("/sys/bus/pci/devices")
 
-ACCENTS = {"mint": "#8fdfcc", "sky": "#7cc4ff", "violet": "#b79cff", "amber": "#ffcf70", "rose": "#ff9ab8"}
+ACCENTS = {"mono": "#ffffff", "mint": "#8fdfcc", "sky": "#7cc4ff", "violet": "#b79cff", "amber": "#ffcf70", "rose": "#ff9ab8"}
 DEFAULT_PREFS = {"opacity": .58, "panel": .72, "accent": "mint", "clock24": True}
 DEFAULT_CONFIG = {
     "place": "Bengaluru", "lat": 12.9716, "lon": 77.5946, "fahrenheit": False,
@@ -43,7 +43,10 @@ DEFAULT_CONFIG = {
     "gpu_query": False,
 }
 # Layout v2: x and y are the card's top-left as a fraction of the screen, so a layout scales with resolution.
-EDGE, TOP, BOTTOM = 12, 48, 16  # keep-clear margins: sides, under the bar, bottom
+# Keep-clear margins: sides, under the bar, bottom. Just inside where windows sit (16 px gaps),
+# so a card's corner never peeks out from behind a window.
+EDGE, TOP, BOTTOM = 24, 66, 24
+HOME_LAYOUT = (("flow", "weather", "media"), ("calendar", "system", "battery", "focus"))   # left and right column
 DEFAULT = {"clock": {"x": .027, "y": .074}, "system": {"x": .027, "y": .229}}
 CATEGORIES = ("Time", "System", "Info", "Tools")
 CAT_RGB = {"Time": (.49, .77, 1.), "System": (.56, .87, .80), "Info": (.72, .61, 1.), "Tools": (1., .81, .44)}
@@ -600,7 +603,7 @@ class ClockW:
         c.s["d"].set_text(now.strftime("%A, %d %B"))
 
 
-@widget("flow", "Flow clock", "Digital time with a sweeping second hand", "Time", "◉", 250, 262)
+@widget("flow", "Flow clock", "Digital time with a sweeping second hand", "Time", "◉", 270, 262)
 class FlowW:
     """Same dial as the lock screen. 30 frames a second look continuous here: the hand moves under half a pixel per frame."""
     SIZE = 214
@@ -609,6 +612,7 @@ class FlowW:
         Desktop.watch()
         area = Gtk.DrawingArea()
         area.set_size_request(self.SIZE, self.SIZE)
+        area.set_halign(Gtk.Align.CENTER)
         area.connect("draw", lambda _w, cr: self.draw(c, cr))
         c.body.pack_start(area, False, False, 0)
         c.s["area"], c.s["timer"] = area, 0
@@ -859,7 +863,7 @@ class ProcsW:
         bg(lambda: proc_top(prev, total), done)
 
 
-@widget("battery", "Battery", "Charge level and power status", "System", "⚡", 260, 134, secs=5)
+@widget("battery", "Battery", "Charge level and power status", "System", "⚡", 270, 134, secs=5)
 class BatteryW:
     def build(self, c):
         row = box(False, 8)
@@ -971,7 +975,7 @@ class WeatherW:
                 c.s["ok"] = False
                 print(f"weather: {result}", flush=True)
                 if not c.s["data"]:
-                    c.s["cond"].set_text("Can’t reach the weather service")
+                    c.s["cond"].set_text("Weather is offline")
                     c.s["extra"].set_text("Retrying every two minutes")
             else:
                 c.s["ok"], c.s["data"] = True, result
@@ -981,7 +985,7 @@ class WeatherW:
         bg(lambda: weather_fetch(cfg), done)
 
 
-@widget("calendar", "Calendar", "Month view and today", "Info", "▦", 264, 240, 12)
+@widget("calendar", "Calendar", "Month view and today", "Info", "▦", 270, 240, 12)
 class CalendarW:
     def build(self, c):
         c.s["day"] = None
@@ -1021,7 +1025,7 @@ class QuoteW:
             self.pick(c, random.Random(f"{stamp[0]}-{stamp[1]}").choice(load_quotes()))
 
 
-@widget("media", "Now playing", "Music and playback controls (MPRIS)", "Tools", "♫", 294, 153)
+@widget("media", "Now playing", "Music and playback controls (MPRIS)", "Tools", "♫", 270, 153)
 class MediaW:
     def build(self, c):
         c.s["busy"] = False
@@ -1058,6 +1062,76 @@ class MediaW:
                 c.s["sub"].set_text(mark + (result[1] or result[2] or "Music"))
             return False
         bg(work, done)
+
+
+@widget("focus", "Focus timer", "25 minutes of work, then a 5 minute break", "Tools", "◎", 270, 150, secs=1)
+class FocusW:
+    WORK, REST = 25 * 60, 5 * 60
+
+    def build(self, c):
+        c.s.update(phase="Focus", left=float(self.WORK), end=None, rounds=0)
+        row = box(False, 16)
+        c.body.pack_start(row, False, False, 0)
+        ring = Gtk.DrawingArea()
+        ring.set_size_request(92, 92)
+        ring.connect("draw", lambda _w, cr: self.draw(c, cr))
+        row.pack_start(ring, False, False, 0)
+        side = box(True, 7)
+        side.set_valign(Gtk.Align.CENTER)
+        row.pack_start(side, True, True, 0)
+        c.s["ring"], c.s["title"] = ring, label("Focus", "s10-body")
+        side.pack_start(c.s["title"], False, False, 0)
+        c.s["go"] = button("Start", lambda: self.toggle(c))
+        side.pack_start(c.s["go"], False, False, 0)
+        side.pack_start(button("Reset", lambda: self.reset(c)), False, False, 0)
+
+    def total(self, c):
+        return self.WORK if c.s["phase"] == "Focus" else self.REST
+
+    def remaining(self, c):
+        return max(0., c.s["end"] - time.monotonic()) if c.s["end"] else c.s["left"]
+
+    def toggle(self, c):
+        if c.s["end"]:
+            c.s["left"], c.s["end"] = self.remaining(c), None
+        else:
+            c.s["end"] = time.monotonic() + c.s["left"]
+        self.update(c)
+
+    def reset(self, c):
+        c.s.update(phase="Focus", left=float(self.WORK), end=None)
+        self.update(c)
+
+    def update(self, c):
+        if c.s["end"] and self.remaining(c) <= 0:
+            done = c.s["phase"] == "Focus"
+            c.s["rounds"] += done
+            c.s["phase"] = "Break" if done else "Focus"
+            c.s["left"] = float(self.total(c))
+            c.s["end"] = time.monotonic() + c.s["left"] if done else None   # the break starts itself, work waits for you
+            run("notify-send", "-a", "Focus timer", "Time for a break" if done else "Break over",
+                "25 minutes done. Look away from the screen for 5." if done else "Press Start when you're ready.")
+        c.s["go"].set_label("Pause" if c.s["end"] else "Start" if c.s["left"] == self.total(c) else "Resume")
+        rounds = c.s["rounds"]
+        c.s["title"].set_text(c.s["phase"] + (f"  ·  {rounds} done" if rounds else ""))
+        c.s["ring"].queue_draw()
+
+    def draw(self, c, cr):
+        left, mid, r = self.remaining(c), 46, 41
+        accent = [v / 255 for v in hex_rgb(ACCENTS[c.app.prefs["accent"]])]
+        cr.set_line_width(5)
+        cr.set_line_cap(1)
+        cr.set_source_rgba(1, 1, 1, .12)
+        cr.arc(mid, mid, r, 0, 2 * math.pi)
+        cr.stroke()
+        share = left / self.total(c)
+        if share > .003:
+            cr.set_source_rgba(*accent, 1 if c.s["end"] else .55)
+            cr.arc(mid, mid, r, -math.pi / 2, -math.pi / 2 + 2 * math.pi * share)
+            cr.stroke()
+        whole = math.ceil(left)
+        FlowW.text(cr, f"{whole // 60}:{whole % 60:02d}", 21, 1, mid, mid + 7, (1, 1, 1, 1))
+        return False
 
 
 @widget("search", "Search", "Open the searchable app launcher", "Tools", "⌕", 270, 108, 60)
@@ -1195,6 +1269,7 @@ class Widgets(Gtk.Application):
         parser.add_argument("--catalog", action="store_true")
         parser.add_argument("--toggle", action="store_true")
         parser.add_argument("--arrange", action="store_true")
+        parser.add_argument("--home", action="store_true", help="arrange the ready-made home screen")
         parser.add_argument("--quit", action="store_true")
         try:
             args = parser.parse_args(line.get_arguments()[1:])
@@ -1207,9 +1282,34 @@ class Widgets(Gtk.Application):
             self.changed()
         elif args.arrange:
             self.arrange()
+        elif args.home:
+            self.home_layout()
         elif args.catalog or not args.daemon:
             self.open_manager()
         return 0
+
+    def home_layout(self):
+        """Two aligned columns at the screen edges, wallpaper clear in the middle. The previous layout is kept as a backup."""
+        try:
+            shutil.copy2(STATE, STATE.with_name("layout-before-home.json"))
+        except OSError:
+            pass
+        self.widgets = {key: {"x": 0., "y": 0.} for column in HOME_LAYOUT for key in column}
+        self.prefs["accent"], self.hidden = "mono", False
+        self.apply_css()
+        self.stack_home()
+        self.changed()
+        GLib.timeout_add(350, lambda: (self.stack_home(), self.changed(), False)[2])   # again with the real card heights
+
+    def stack_home(self):
+        geom = monitor_geom()
+        for side, column in enumerate(HOME_LAYOUT):
+            y = TOP
+            for key in column:
+                card = self.cards.get(key)
+                w, h = card.win.get_size() if card else (SPECS[key].w, SPECS[key].h)
+                self.widgets[key] = unplace(geom.width - w - EDGE if side else EDGE, y, geom.width, geom.height)
+                y += h + 12                             # same gap that dragging snaps to
 
     # ----- state and appearance
     def persist(self):
@@ -1235,6 +1335,8 @@ class Widgets(Gtk.Application):
 .s10-card {{ background-color: rgba(17, 19, 24, {self.prefs['opacity']:.2f}); }}
 .s10-card progressbar progress {{ background: {hexcol}; }}
 .s10-card progressbar.warn progress {{ background: #ffcf70; }}
+.s10-card calendar.highlight {{ color: {hexcol}; }}
+.s10-card calendar:selected {{ background-color: rgba({r}, {g}, {b}, .28); }}
 .s10-card progressbar.low progress, .s10-card progressbar.hot progress {{ background: #ff8f8f; }}
 .s10-card button:active {{ background-color: rgba({r}, {g}, {b}, .32); }}
 .s10-accent {{ color: {hexcol}; font-size: 12px; font-weight: 600; }}
@@ -1401,6 +1503,7 @@ class Widgets(Gtk.Application):
         self.visibility = button("Show widgets" if self.hidden else "Hide widgets", self.toggle_visibility)
         head.pack_end(self.visibility, False, False, 0)
         head.pack_end(button("Reset layout", self.reset_layout), False, False, 0)
+        head.pack_end(button("Home screen", self.home_layout), False, False, 0)
         root.pack_start(head, False, False, 0)
 
         content = box(False, 22)

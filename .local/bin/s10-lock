@@ -12,7 +12,7 @@ BIN="$HOME/.local/bin"
 if [ "${1:-}" = -f ]; then
   if flock -n "$RUN/s10-lock.lock" true; then          # not locked yet
     rm -f "$READY"
-    setsid -f "$0" >/dev/null 2>&1
+    setsid -f sh "$0" >/dev/null 2>&1
   fi
   i=0
   while [ ! -e "$READY" ] && [ $i -lt 60 ]; do sleep 0.05; i=$((i + 1)); done
@@ -24,7 +24,7 @@ flock -n 9 || exit 0                                   # already locked
 LOG="${XDG_STATE_HOME:-$HOME/.local/state}/s10/lock.log"
 mkdir -p "${LOG%/*}"
 echo "== $(date '+%F %T') lock" >"$LOG"
-"$BIN/s10-lock-ui" >>"$LOG" 2>&1
+/usr/bin/python3 "$BIN/s10-lock-ui" >>"$LOG" 2>&1      # via python3: works even without the run permission
 code=$?
 if [ $code -ne 0 ]; then
   echo "s10-lock-ui ended with $code: hyprlock takes over" >>"$LOG"

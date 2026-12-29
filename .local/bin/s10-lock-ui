@@ -4,7 +4,8 @@
   dial       digital time inside a ring of 60 marks, with a second hand that sweeps every frame
   rings      battery, CPU, memory
   card       playing track with progress, or a quote
-  password   hidden until you type, then slides in; shakes on a wrong password
+  password   a breathing pill that stretches into the password bar when you type; shakes on a wrong
+             password, closes into a tick on the right one. Every key ripples through the dial.
 
 Security model: the compositor (ext-session-lock) hides the desktop and keeps it hidden even if this
 process dies. unlock() is called in exactly one place, after PAM accepts the password. Exit code 0
@@ -53,7 +54,7 @@ window { background: #000; }
 .rise { animation: rise 650ms cubic-bezier(.22,1,.36,1) both; }
 @keyframes rise { from { opacity: 0; transform: translateY(22px); } to { opacity: 1; transform: none; } }
 .d1 { animation-delay: 60ms; } .d2 { animation-delay: 130ms; } .d3 { animation-delay: 200ms; } .d4 { animation-delay: 270ms; }
-.stage { transition: opacity 170ms ease-out; }
+.stage { transition: opacity 150ms ease-out; }
 .stage.gone { opacity: 0; }
 label { font-family: "Inter", sans-serif; color: #fff; }
 .date { font-size: 19px; font-weight: 500; color: #a9a9b1; }
@@ -82,6 +83,28 @@ def rounded(x, y, w, h, r):
 
 def point(x, y):
     return Graphene.Point().init(x, y)
+
+
+class Spring:
+    """Damped spring stepped with real time, so motion is identical at 60 and 144 Hz."""
+
+    def __init__(self, at=0., stiff=260., damp=26.):
+        self.at, self.goal, self.speed, self.stiff, self.damp = at, at, 0., stiff, damp
+
+    def step(self, dt):
+        for _ in range(4):                             # small sub-steps keep it stable after a slow frame
+            h = min(dt, .05) / 4
+            self.speed += ((self.goal - self.at) * self.stiff - self.speed * self.damp) * h
+            self.at += self.speed * h
+        if abs(self.goal - self.at) < .0008 and abs(self.speed) < .008:
+            self.at, self.speed = self.goal, 0.
+            return False
+        return True
+
+
+def toward(dt, rate):
+    """Share of the remaining distance to cover this frame (frame-rate independent)."""
+    return 1 - math.exp(-rate * min(dt, .1))
 
 
 def ease_out(t):
@@ -170,14 +193,17 @@ class Animated(Gtk.Widget):
     def __init__(self, width, height):
         super().__init__()
         self.set_size_request(width, height)
-        self.w, self.h, self._tick, self._layouts = width, height, 0, {}
+        self.w, self.h, self._tick, self._layouts, self._then = width, height, 0, {}, 0.
 
     def animate(self):
         if not self._tick:
+            self._then = time.monotonic()
             self._tick = self.add_tick_callback(self._frame)
 
     def _frame(self, _w, clock):
-        moving = self.step(time.monotonic())
+        now = time.monotonic()
+        dt, self._then = now - self._then, now
+        moving = self.step(now, dt)
         self.queue_draw()
         if not moving:
             self._tick = 0
@@ -215,7 +241,7 @@ class Dial(Animated):
         super().__init__(self.SIZE, self.SIZE)
         now = time.localtime()
         self.shown, self.old, self.flip = self.hhmm(now), "", 1.
-        self.last = 0.
+        self.last, self.waves, self.mood, self.mood_at = 0., [], "", -9.
         self.gap = 1 / 31 if on_battery() else 1 / 73  # the hand moves under a pixel per frame either way
         self.add_tick_callback(self.sweep)
 
@@ -223,9 +249,17 @@ class Dial(Animated):
     def hhmm(t):
         return time.strftime("%I:%M", t).lstrip("0")
 
+    def ripple(self):
+        """A key press: a wave runs from the hand around both sides of the ring."""
+        self.waves = self.waves[-5:] + [(time.monotonic(), time.time() % 60)]
+
+    def react(self, mood):
+        self.mood, self.mood_at = mood, time.monotonic()
+
     def sweep(self, _w, _clock):
         now = time.monotonic()
-        if now - self.last >= self.gap:
+        self.waves = [w for w in self.waves if now - w[0] < .75]
+        if self.waves or now - self.mood_at < .9 or now - self.last >= self.gap:
             self.last = now
             self.queue_draw()
         return True
@@ -237,14 +271,28 @@ class Dial(Animated):
         c, r = self.SIZE / 2, self.SIZE / 2 - 8
         snap.save()
         snap.translate(point(c, c))
+        mono = time.monotonic()
+        mood_t = mono - self.mood_at
         for i in range(60):                            # marks light up as the hand passes, then fade behind it
             age = (sec - i) % 60
             glow = math.exp(-age / 9)
             long = i % 5 == 0
             length = (15 if long else 9) + 5 * math.exp(-age / 1.6)
+            light, tint = (.34 if long else .17) + .78 * glow, (1, 1, 1)
+            for born, origin in self.waves:
+                t_w = mono - born
+                away = abs((i - origin + 30) % 60 - 30)
+                hit = math.exp(-((away - t_w * 46) / 2.2) ** 2) * (1 - t_w / .75)
+                length += 9 * hit
+                light += .6 * hit
+            if self.mood == "bad" and mood_t < .9:     # whole ring flushes red, then lets go
+                k = (1 - mood_t / .9) ** 2
+                tint, light = (1, 1 - .62 * k, 1 - .62 * k), light + .5 * k
+            elif self.mood == "good" and i <= mood_t * 300:   # one fast lap of light
+                length, light = length + 5, 1
             snap.save()
             snap.rotate(i * 6)
-            snap.append_color(rgba(1, 1, 1, (.34 if long else .17) + .78 * glow), rect(-1.25, -r, 2.5, length))
+            snap.append_color(rgba(*tint, light), rect(-1.25, -r, 2.5, length))
             snap.restore()
         snap.rotate(sec * 6)                           # the hand: a bright bead riding the ring
         for size, a in ((22, .10), (15, .18), (8, 1.)):
@@ -277,8 +325,8 @@ class Ring(Animated):
             self.goal, self.centre, self.alert = frac, centre, alert
             self.animate()
 
-    def step(self, _now):
-        self.at += (self.goal - self.at) * .09
+    def step(self, _now, dt):
+        self.at += (self.goal - self.at) * toward(dt, 6)
         if abs(self.goal - self.at) < .002:
             self.at = self.goal
             return False
@@ -321,23 +369,32 @@ class Track(Animated):
 
 
 class PasswordBar(Animated):
-    H = 58
+    """One shape, three lives: breathing pill -> password bar -> tick."""
+    H, PILL_W, PILL_H = 58, 64, 6
 
     def __init__(self):
         super().__init__(COL, self.H + 14)
-        self.dots, self.show, self.open = [], 0., False
-        self.message, self.mood, self.shake, self.busy = "", "plain", -9., False
-        self.tone = [1., 1., 1., .20]
+        self.dots, self.open, self.message, self.mood, self.busy = [], False, "", "plain", False
+        self.grow, self.shake, self.done = Spring(stiff=230, damp=23), -9., 0.
+        self.tone, self.last = [1., 1., 1., .22], 0.
+        self.gap = 1 / 31 if on_battery() else 1 / 62
+        self.add_tick_callback(self.breathe)
+
+    def breathe(self, _w, _clock):
+        now = time.monotonic()
+        if not self._tick and self.grow.at < .01 and now - self.last >= self.gap:
+            self.last = now
+            self.queue_draw()
+        return True
 
     def sync(self, count):
         now = time.monotonic()
         while len(self.dots) < count:
-            x = self.dots[-1][1] + 18 if self.dots else COL / 2
-            self.dots.append([now, x])
+            self.dots.append([now, self.dots[-1][1] + 18 if self.dots else COL / 2])
         del self.dots[count:]
         self.animate()
 
-    def state(self, *, open=None, message=None, mood=None, busy=None, shake=False):
+    def state(self, *, open=None, message=None, mood=None, busy=None, shake=False, done=False):
         if open is not None:
             self.open = open
         if message is not None:
@@ -348,74 +405,97 @@ class PasswordBar(Animated):
             self.busy = busy
         if shake:
             self.shake = time.monotonic()
+        if done:
+            self.done = time.monotonic()
         self.animate()
 
-    def step(self, now):
-        goal = 1. if self.open else 0.
-        self.show += (goal - self.show) * (.13 if self.open else .10)
-        settled = abs(goal - self.show) < .003
-        if settled:
-            self.show = goal
+    def step(self, now, dt):
+        self.grow.goal = 1. if self.open else 0.
+        moving = self.grow.step(dt)
         n = min(len(self.dots), 18)
         for i, dot in enumerate(self.dots[-18:]):
             target = COL / 2 + (i - (n - 1) / 2) * 18
-            dot[1] += (target - dot[1]) * .22
-            settled &= abs(target - dot[1]) < .1 and now - dot[0] > .4
-        want = {"plain": (1, 1, 1, .20), "caps": (1, .78, .35, .95), "bad": (1, .40, .40, 1.)}[self.mood]
+            dot[1] += (target - dot[1]) * toward(dt, 20)
+            moving |= abs(target - dot[1]) > .1 or now - dot[0] < .4
+        want = {"plain": (1, 1, 1, .22), "caps": (1, .78, .35, .95), "bad": (1, .40, .40, 1.)}[self.mood]
         for i in range(4):
-            self.tone[i] += (want[i] - self.tone[i]) * .2
-            settled &= abs(want[i] - self.tone[i]) < .01
-        return not (settled and not self.busy and now - self.shake > .6)
+            self.tone[i] += (want[i] - self.tone[i]) * toward(dt, 16)
+            moving |= abs(want[i] - self.tone[i]) > .01
+        return moving or self.busy or bool(self.done) or now - self.shake < .7
 
     def do_snapshot(self, snap):
-        now = time.monotonic()
-        snap.push_opacity(1 - self.show)               # faint hint while the bar is away
-        self.text(snap, "Type to unlock", 14, 500, COL / 2, self.H / 2, rgba(.64, .64, .67, .8))
-        snap.pop()
-        if self.show <= 0:
-            return
+        now, mid = time.monotonic(), self.H / 2
+        g, content = self.grow.at, max(0., min(1., (self.grow.at - .55) / .4))
         since = now - self.shake
         dx = 11 * math.sin(since * 42) * math.exp(-since * 7) if 0 <= since < .7 else 0.
-        snap.save()
-        snap.push_opacity(self.show)
-        snap.translate(point(COL / 2 + dx, self.H / 2 + 26 * (1 - self.show)))
-        scale = .94 + .06 * self.show
-        snap.scale(scale, scale)
-        snap.translate(point(-COL / 2, -self.H / 2))
-        shape = rounded(.5, .5, COL - 1, self.H - 1, 22)
+        breath = (.5 - .5 * math.cos(now * TAU / 3.4)) * max(0., 1 - g * 3)
+        w = self.PILL_W + (COL - self.PILL_W) * g + 14 * breath
+        h = max(4., self.PILL_H + (self.H - self.PILL_H) * g)
+        r = min(h / 2, 22)
+        glass = max(0., min(1., g * 3.2))              # turns to dark glass early, so it never looks grey half-way
+        fill = [1 - .90 * glass, 1 - .90 * glass, 1 - .875 * glass, (.34 + .5 * breath) * (1 - glass) + .86 * glass]
+        tick = ease_out((now - self.done) / .26) if self.done else 0.
+        if tick:                                       # the bar closes into a white disc
+            w, h, r = w + (self.H - w) * tick, self.H, 22 + (mid - 22) * tick
+            fill = [c + (1 - c) * tick for c in fill]
+            content *= max(0., 1 - tick * 2)
+        x, y = COL / 2 - w / 2 + dx, mid - h / 2
+        if breath > .01:                               # soft light under the pill
+            for grow, a in ((10, .05), (5, .08)):
+                snap.push_rounded_clip(rounded(x - grow, y - grow, w + 2 * grow, h + 2 * grow, r + grow))
+                snap.append_color(rgba(1, 1, 1, a * breath), rect(x - grow, y - grow, w + 2 * grow, h + 2 * grow))
+                snap.pop()
+        shape = rounded(x, y, w, h, r)
         snap.push_rounded_clip(shape)
-        snap.append_color(rgba(.10, .10, .125, .86), rect(0, 0, COL, self.H))
-        if self.busy:                                  # light sweeps across while checking
-            x = (now * 1.5 % 1.6 - .3) * COL
+        snap.append_color(rgba(*fill), rect(x, y, w, h))
+        if self.busy and not self.done:                # light sweeps across while checking
+            sweep = (now * 1.5 % 1.6 - .3) * COL
             stops = []
             for off, a in ((0, 0), (.5, .16), (1, 0)):
                 stop = Gsk.ColorStop()
                 stop.offset, stop.color = off, rgba(1, 1, 1, a)
                 stops.append(stop)
-            snap.append_linear_gradient(rect(x - 90, 0, 180, self.H), point(x - 90, 0), point(x + 90, 0), stops)
+            snap.append_linear_gradient(rect(sweep - 90, 0, 180, self.H), point(sweep - 90, 0), point(sweep + 90, 0), stops)
+        if content > 0:
+            snap.push_opacity(content)
+            snap.translate(point(dx, 0))
+            if self.dots:
+                for born, at in self.dots[-18:]:
+                    k = min(1., (now - born) / .30)    # pop: overshoot, then settle
+                    size = 10 * (1 + 2.7 * (k - 1) ** 3 + 1.7 * (k - 1) ** 2)
+                    if size > .5:
+                        snap.push_rounded_clip(rounded(at - size / 2, mid - size / 2, size, size, size / 2))
+                        snap.append_color(rgba(1, 1, 1), rect(at - size / 2, mid - size / 2, size, size))
+                        snap.pop()
+            elif self.message:
+                self.text(snap, self.message, 16, 500, COL / 2, mid, rgba(1, .58, .58))
+            snap.pop()
         snap.pop()
-        edge = rgba(*self.tone)
-        snap.append_border(shape, [1.2] * 4, [edge] * 4)
-        mid = self.H / 2
-        if self.dots:
-            for born, x in self.dots[-18:]:
-                k = min(1., (now - born) / .30)        # pop: overshoot, then settle
-                size = 10 * (1 + 2.7 * (k - 1) ** 3 + 1.7 * (k - 1) ** 2)
-                if size > .5:
-                    snap.push_rounded_clip(rounded(x - size / 2, mid - size / 2, size, size, size / 2))
-                    snap.append_color(rgba(1, 1, 1), rect(x - size / 2, mid - size / 2, size, size))
-                    snap.pop()
-        else:
-            tint = rgba(1, .58, .58) if self.mood == "bad" else rgba(.64, .64, .67)
-            self.text(snap, self.message or "Password", 16, 500, COL / 2, mid, tint)
-        snap.pop()
-        snap.restore()
+        if glass > 0:
+            edge = rgba(*self.tone[:3], self.tone[3] * glass * (1 - tick))
+            snap.append_border(shape, [1.2] * 4, [edge] * 4)
+        if tick:                                       # and the tick draws itself
+            p = ease_out((now - self.done - .13) / .24)
+            if p > 0:
+                cr = snap.append_cairo(rect(0, 0, self.w, self.h))
+                cr.set_source_rgba(.05, .05, .07, 1)
+                cr.set_line_width(4.5)
+                cr.set_line_cap(1)
+                cr.set_line_join(1)
+                a, b, c = (COL / 2 - 11, mid + 1), (COL / 2 - 3, mid + 9), (COL / 2 + 12, mid - 8)
+                first, second = min(1., p / .38), max(0., (p - .38) / .62)
+                cr.move_to(*a)
+                cr.line_to(a[0] + (b[0] - a[0]) * first, a[1] + (b[1] - a[1]) * first)
+                if second:
+                    cr.line_to(b[0] + (c[0] - b[0]) * second, b[1] + (c[1] - b[1]) * second)
+                cr.stroke()
 
 
 # ---------------------------------------------------------------- one screen
 class View:
     def __init__(self, texture):
         self.win = Gtk.Window()
+        self.win.set_cursor(Gdk.Cursor.new_from_name("none"))
         root = Gtk.Overlay()
         self.win.set_child(root)
         if texture:
@@ -432,9 +512,9 @@ class View:
         root.add_overlay(self.stage)
 
         self.date = self.add(Gtk.Label(), "date", "rise")
-        dial = Dial()
-        dial.set_halign(Gtk.Align.CENTER)
-        self.add(dial, "rise", "d1")
+        self.dial = Dial()
+        self.dial.set_halign(Gtk.Align.CENTER)
+        self.add(self.dial, "rise", "d1")
 
         row = self.add(Gtk.Box(homogeneous=True), "rise", "d2")
         self.gauges = {}
@@ -613,6 +693,8 @@ class Locker:
                 return True
             if char >= 32 and char != 127 and len(self.typed) < 256:
                 self.typed.append(chr(char))
+                for view in self.views:
+                    view.dial.ripple()
             self.each(open=True, message="")
         for view in self.views:
             view.bar.sync(len(self.typed))
@@ -627,9 +709,9 @@ class Locker:
                 self.typed.clear()
                 for view in self.views:
                     view.bar.sync(0)
-            if bar.open and not self.typed and idle > 3:
+            if bar.open and not self.typed and idle > (2.6 if bar.message else .9):
                 self.each(open=False)
-            if not bar.open and bar.show == 0 and bar.message:
+            if not bar.open and bar.grow.at < .02 and bar.message:
                 self.each(message="", mood="plain")
             elif bar.open and not bar.message:
                 mood = "caps" if self.caps() else "plain"
@@ -654,13 +736,16 @@ class Locker:
     def verdict(self, accepted, text):
         self.typed.clear()
         if accepted is True:
+            self.each(busy=False, done=True)
             for view in self.views:
-                view.stage.add_css_class("gone")
-            GLib.timeout_add(170, self.release)
+                view.dial.react("good")
+            GLib.timeout_add(330, lambda: ([v.stage.add_css_class("gone") for v in self.views], False)[1])
+            GLib.timeout_add(480, self.release)
             return False
         self.checking, self.touched = False, time.monotonic()
         for view in self.views:
             view.bar.sync(0)
+            view.dial.react("bad")
         self.each(open=True, busy=False, message=text, mood="bad", shake=True)
         return False
 
