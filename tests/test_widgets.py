@@ -419,6 +419,90 @@ class PanelTests(unittest.TestCase):
         self.assertIn('match app-id="^s10-widgets$"', (self.ROOT / ".config/niri/config.kdl").read_text())
 
 
+class LauncherTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from importlib.machinery import SourceFileLoader
+        from importlib.util import module_from_spec, spec_from_loader
+        loader = SourceFileLoader("s10_launchpad", str(Path(__file__).resolve().parents[1] / ".local/bin/s10-launchpad"))
+        cls.m = module_from_spec(spec_from_loader(loader.name, loader))
+        loader.exec_module(cls.m)
+
+    def test_sums(self):
+        calc = self.m.calculate
+        self.assertEqual(calc("12*8+4"), "100")
+        self.assertEqual(calc("(2+3)*4/8"), "2.5")
+        self.assertEqual(calc("2^10"), "1024")
+        self.assertEqual(calc("1,200*2"), "2400")
+        self.assertEqual(calc("0.1+0.2"), "0.3")
+        for text in ("firefox", "7", "7-zip", "1/0", "2**99999", "__import__('os')", "(1).real", "9" * 80):
+            self.assertIsNone(calc(text), text)
+
+    def test_best_match_wins(self):
+        names = ["Files", "Firefox", "Profiler", "LibreOffice Writer", "Google Chrome", "Chromium", "Visual Studio Code"]
+        best = lambda q: max(names, key=lambda n: self.m.score(q, n))
+        self.assertEqual(best("fir"), "Firefox")
+        self.assertEqual(best("chr"), "Chromium")
+        self.assertEqual(best("vsc"), "Visual Studio Code")
+        self.assertEqual(best("writer"), "LibreOffice Writer")
+        self.assertEqual(best("ffx"), "Firefox")
+        self.assertEqual(self.m.score("zzz", "Firefox"), 0)
+
+    def test_habit_fades(self):
+        entry = {"n": 8.0, "t": 0}
+        self.assertAlmostEqual(self.m.habit(entry, 864000), 4.0)
+        self.assertEqual(self.m.habit(None, 0), 0)
+
+    def test_every_action_runs_something_that_exists(self):
+        import re
+        root = Path(__file__).resolve().parents[1]
+        for name, _icon, _words, command, _about in self.m.ACTIONS:
+            for script in re.findall(r"~/[.]local/bin/([a-z0-9-]+)", command):
+                self.assertTrue((root / ".local/bin" / script).exists(), f"{name}: {script}")
+
+
+class SplashTests(unittest.TestCase):
+    ROOT = Path(__file__).resolve().parents[1]
+
+    def fake_system(self, tmp, **tools):
+        import os, sys
+        root = Path(tmp)
+        for folder in ("boot", "etc", "bin", "usr/lib/modules/1-arch"):
+            (root / folder).mkdir(parents=True)
+        (root / "usr/lib/modules/1-arch/pkgbase").write_text("linux\n")
+        (root / "etc/mkinitcpio.conf").write_text("HOOKS=(base systemd plymouth)\n")
+        (root / "boot/initramfs-linux.img").write_bytes(b"old" * 1000)
+        (root / "theme").write_text("before\n")
+        good = "printf 'usr/lib/systemd/systemd\\nusr/bin/plymouthd\\nkernel/ext4.ko\\nplymouth/themes/s10/x\\n'"
+        for name, body in {"plymouth-set-default-theme": f'[ -n "$1" ] && echo "$1" > {tmp}/theme || cat {tmp}/theme',
+                           "mkinitcpio": 'while [ $# -gt 1 ]; do [ "$1" = -g ] && head -c 4000 /dev/zero > "$2"; shift; done',
+                           "lsinitcpio": good, "pgrep": "exit 1", **tools}.items():
+            (root / "bin" / name).write_text("#!/bin/sh\n" + body + "\n")
+            (root / "bin" / name).chmod(0o755)
+        return root, dict(os.environ, S10_ROOT=tmp, S10_PY=sys.executable, PATH=f"{tmp}/bin:{os.environ['PATH']}")
+
+    def install(self, **tools):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            root, env = self.fake_system(tmp, **tools)
+            subprocess.run(["bash", str(self.ROOT / ".local/bin/s10-splash")], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return (root / "boot/initramfs-linux.img").read_bytes()[:3], (root / "theme").read_text().strip(), (root / "boot/initramfs-linux.img.s10-old").exists()
+
+    def test_good_image_is_installed_with_a_backup(self):
+        self.assertEqual(self.install(), (b"\0\0\0", "s10", True))
+
+    def test_failed_or_incomplete_image_never_replaces_the_working_one(self):
+        self.assertEqual(self.install(mkinitcpio="exit 1"), (b"old", "before", False))
+        no_disk_driver = """case $1 in *new) printf 'usr/lib/systemd/systemd\\nusr/bin/plymouthd\\nplymouth/themes/s10/x\\n';;
+          *) printf 'usr/lib/systemd/systemd\\nusr/bin/plymouthd\\nkernel/ext4.ko\\n';; esac"""
+        self.assertEqual(self.install(lsinitcpio=no_disk_driver), (b"old", "before", False))
+
+    def test_lts_entry_is_never_written(self):
+        script = (self.ROOT / ".local/bin/s10-splash").read_text()
+        self.assertNotIn("initramfs-linux-lts", script)
+        self.assertNotIn("mkinitcpio -P", script)
+
+
 class SafetyTests(unittest.TestCase):
     def test_no_script_restarts_journald(self):
         """Restarting journald from a live desktop kills every app niri started (grey screen, 29 Dec)."""

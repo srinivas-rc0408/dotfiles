@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+# s10-splash — install the S10 boot animation (two eyes that wake up; they fall asleep at power off).
+#   s10-splash            install or update
+#   s10-splash --undo     go back to the animation you had before
+#   s10-splash --status   show what is set, change nothing
+#
+# How boot stays safe
+#   * The new start-up image is built NEXT TO the current one and checked. If anything is missing, the
+#     current image is left exactly as it is.
+#   * The current image is kept as /boot/initramfs-linux.img.s10-old until the next successful run.
+#   * Only the main "linux" entry changes. The LTS entry keeps its image, so there is always a second way in.
+#   * Kernel options, boot entries and the Windows side are never touched.
+set -euo pipefail
+ROOT=${S10_ROOT:-}                                   # tests run this against a throw-away folder
+THEMES=$ROOT/usr/share/plymouth/themes IMG=$ROOT/boot/initramfs-linux.img CONF=$ROOT/etc/mkinitcpio.conf
+KEEP=$ROOT/var/lib/s10-splash NEW=$IMG.s10-new OLD=$IMG.s10-old
+ok()  { printf '  \e[32m✓\e[0m %s\n' "$*"; }
+die() { printf '  \e[31m✗\e[0m %s\n' "$*"; exit 1; }
+
+SELF=$(readlink -f "$0"); SRC=$(dirname "$SELF")/../../system/usr/share/plymouth/themes/s10
+if [ "${1:-}" = --status ]; then
+  echo "animation:      $(plymouth-set-default-theme)"
+  echo "used at boot:   $(grep -qE '^HOOKS=.*plymouth' "$CONF" && echo 'from the very start (in the start-up image)' || echo 'after the disk is mounted')"
+  echo "kernel option:  $(grep -qw splash /proc/cmdline && echo 'splash is on' || echo 'splash is off: no animation')"
+  exit 0
+fi
+[ "$(id -u)" = 0 ] || [ -n "$ROOT" ] || exec sudo "$SELF" "$@"
+command -v plymouth-set-default-theme >/dev/null || die "plymouth is not installed: sudo pacman -S plymouth"
+trap 'rm -f "$NEW"' EXIT
+
+pgrep -x pacman >/dev/null && die "a package update is running: wait for it to finish, then run this again"
+
+rebuild() {  # rebuild THEME — build, check, then swap in the main kernel's start-up image
+  if ! grep -qE '^HOOKS=.*plymouth' "$CONF"; then
+    ok "the animation is read from disk on this system: no start-up image to rebuild"; return
+  fi
+  local dir kver="" need have list before part
+  for dir in "$ROOT"/usr/lib/modules/*/; do
+    [ "$(cat "$dir/pkgbase" 2>/dev/null)" = linux ] && kver=$(basename "$dir")
+  done
+  [ -n "$kver" ] || die "main kernel not found: nothing changed at boot"
+  [ -s "$IMG" ] || die "$IMG is missing: nothing changed at boot. Run: s10-repair"
+  need=$(( $(stat -c %s "$IMG") * 22 / 10 )) have=$(( $(df --output=avail -B1 "$(dirname "$IMG")" | tail -1) ))
+  [ -f "$OLD" ] && have=$(( have + $(stat -c %s "$OLD") ))
+  [ "$have" -gt "$need" ] || die "not enough free space on /boot (need $((need / 1048576)) MB): nothing changed at boot"
+
+  echo "Building the start-up image for $kver (about a minute)…"
+  rm -f "$OLD"
+  mkinitcpio -c "$CONF" -k "$kver" -g "$NEW" >"$KEEP/build.log" 2>&1 || true      # it can exit 1 on harmless warnings, so the image itself is checked
+  [ -s "$NEW" ] || die "the build failed, so the old image stays. Details: $KEEP/build.log"
+  list=$(lsinitcpio "$NEW") || die "the new image can't be read, so the old one stays"
+  grep -q "plymouth/themes/$1/" <<<"$list" || die "the animation is missing from the new image, so the old one stays"
+  before=$(lsinitcpio "$IMG") || die "the current image can't be read, so nothing was replaced. Run: s10-repair"
+  for part in '^init$' 'systemd/systemd$' 'plymouthd$' '/ext4\.ko' '/nvme\.ko' '/vmd\.ko' '/i915\.ko' '/nvidia\.ko'; do      # whatever boots you today must be in the new one
+    if grep -qE "$part" <<<"$before" && ! grep -qE "$part" <<<"$list"; then
+      die "the new image lacks a part the current one has ($part), so the old one stays"
+    fi
+  done
+  [ "$(stat -c %s "$NEW")" -gt $(( $(stat -c %s "$IMG") * 7 / 10 )) ] || die "the new image is suspiciously small, so the old one stays"
+
+  cp "$IMG" "$OLD"; sync
+  cmp -s "$IMG" "$OLD" || die "could not back up the current image, so nothing was replaced"
+  mv "$NEW" "$IMG"; sync
+  ok "start-up image replaced; the previous one is kept as $(basename "$OLD")"
+}
+
+mkdir -p "$KEEP"
+if [ "${1:-}" = --undo ]; then
+  before=$(cat "$KEEP/previous" 2>/dev/null || echo bgrt)
+  plymouth-set-default-theme "$before"
+  rebuild "$before"
+  ok "back to: $before"; exit 0
+fi
+
+[ -f "$SRC/s10.script" ] || die "theme files not found in $SRC"
+WORK=$(mktemp -d); trap 'rm -rf "$NEW" "$WORK"' EXIT
+"${S10_PY:-/usr/bin/python3}" -I "$SRC/draw-frames.py" "$WORK" && [ "$(ls "$WORK"/eye-*.png | wc -l)" = 16 ] || die "could not draw the pictures (python-cairo missing?)"
+now=$(plymouth-set-default-theme)
+[ "$now" = s10 ] || echo "$now" > "$KEEP/previous"
+rm -rf "$THEMES/s10"; mkdir -p "$THEMES"
+install -Dm644 -t "$THEMES/s10" "$SRC/s10.plymouth" "$SRC/s10.script" "$WORK"/*.png
+ok "animation drawn and copied"
+plymouth-set-default-theme s10
+if ! ( rebuild s10 ); then                           # keep the setting and the image in step
+  [ "$now" = s10 ] || plymouth-set-default-theme "$now"
+  exit 1
+fi
+grep -qw splash /proc/cmdline || echo "  ! your kernel options lack 'splash', so no animation is shown"
+ok "done: you'll see it at the next start"

@@ -91,11 +91,23 @@ moving and resizing share one spring without bounce. If the service stops, windo
 
 ## Bar panels
 
-`s10-panels` is one resident program with five panels: Wi-Fi, Bluetooth, battery, sound and power. Click the item on the bar.
+`s10-panels` is one resident program with five panels: Wi-Fi, Bluetooth, battery, sound and power, plus the app launcher. Click the item on the bar.
 Wi-Fi and Bluetooth talk to NetworkManager and BlueZ over D-Bus, so the radar turns exactly as long as the real scan
 runs and every dot is a device that was found. Passwords go straight to NetworkManager and never appear on a command
 line. Pairing requests are refused unless the Bluetooth panel is open. Nothing polls or draws while the panels are closed.
 Log out, restart and power off must be held, and the power panel warns when an update, copy or phone backup is running.
+
+### Launcher
+
+Tap Win. `s10-launchpad` filters as you type (tiles glide to their new places), puts the apps you use most first, does
+sums (`12*8+4`), offers quick actions under the bolt and searches the web when nothing matches. The glass is painted from
+your wallpaper, so text behind it never shows through. If it is not running, `launcher` opens rofi instead.
+
+## Boot animation
+
+`s10-splash` installs a Plymouth theme: two eyes wake up, blink and look around while a line follows the real boot
+progress; they fall asleep at power off. It builds the new start-up image next to the current one, checks it, and keeps the
+old one. The LTS entry is never touched. `s10-splash --undo` goes back.
 
 `s10-btfix` stops the Bluetooth chip from auto-suspending and restarts it when its firmware fails to load
 (`--status` shows what the chip is doing, `--undo` removes everything).

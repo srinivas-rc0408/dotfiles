@@ -106,6 +106,7 @@ plasma-desktop
 plasma-login-manager
 plasma-nm
 playerctl
+plymouth
 polkit
 power-profiles-daemon
 python-cairo

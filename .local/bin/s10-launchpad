@@ -1,0 +1,670 @@
+#!/usr/bin/python3
+"""s10-launchpad — the app launcher (tap Win). Loaded by s10-panels, so it opens instantly.
+
+  type            filter; tiles glide to their new places
+  arrows, Tab     move the highlight; Enter opens; Esc clears, then closes
+  wheel           scroll      ϟ button   quick actions
+  12*8+4          works it out; Enter copies the answer
+  anything else   Enter searches the web
+
+The glass is painted here from your own wallpaper (blurred, dimmed, lined up with the screen), so it looks
+like frosted glass but text from windows behind can never show through. Apps you use most come first.
+Your picture is ~/.config/rofi/hero.png and your quotes are ~/.config/rofi/quotes.txt.
+"""
+import ast
+import json
+import math
+import operator
+import os
+import random
+import re
+import shlex
+import subprocess
+import time
+from pathlib import Path
+from urllib.parse import quote_plus
+
+import gi
+
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, GtkLayerShell as Layer, Pango, PangoCairo  # noqa: E402
+
+HOME = Path.home()
+ROFI, STATE = HOME / ".config/rofi", Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "s10/launcher.json"
+WALL = HOME / "Pictures/wall.jpg"
+W, H, PAD, COLS, ROWS = 640, 706, 20, 3, 3
+GRID_Y, TILE_H, GAP = 84, 100, 8
+TILE_W = (W - 2 * PAD - GAP * (COLS - 1)) / COLS
+GRID_H = ROWS * TILE_H + (ROWS - 1) * GAP
+HERO_Y = GRID_Y + GRID_H + 30
+CSS = b"""
+.launch entry { background: transparent; background-image: none; border: none; box-shadow: none; color: #ffffff; caret-color: #ffffff;
+  font: 500 15px "Inter", sans-serif; padding: 0; min-height: 44px; }
+.launch entry selection { background-color: rgba(255,255,255,.28); }
+"""
+ACTIONS = (  # name, icon, extra words, command, one line about it
+    ("Lock", "system-lock-screen", "screen", "~/.local/bin/s10-lock -f", "Lock the screen"),
+    ("Power", "system-shutdown", "restart reboot shutdown off sleep log out", "~/.local/bin/s10-panel power", "Sleep, restart or switch off"),
+    ("Wi-Fi", "network-wireless", "wifi internet network", "~/.local/bin/s10-panel wifi", "Networks around you"),
+    ("Bluetooth", "bluetooth", "headphones mouse pair", "~/.local/bin/s10-panel bluetooth", "Pair and connect devices"),
+    ("Sound", "audio-volume-high", "volume speaker microphone", "~/.local/bin/s10-panel sound", "Volume and devices"),
+    ("Battery", "battery", "charge limit profile", "~/.local/bin/s10-panel battery", "Charge, limit and power use"),
+    ("Brightness", "display-brightness", "light warmth keyboard colour color", "~/.local/bin/s10-bright menu", "Screen, warmth and keyboard light"),
+    ("Screenshot", "applets-screenshooter", "capture snip", "grim -g \"$(slurp)\" - | swappy -f -", "Select an area, then mark it up"),
+    ("Clipboard", "edit-paste", "copy history", "cliphist list | rofi -dmenu -p clipboard | cliphist decode | wl-copy", "Pick something you copied earlier"),
+    ("Turbo", "power-profile-performance", "performance fast", "asusctl profile set Performance; pkill -RTMIN+8 waybar", "Full speed, louder fans"),
+    ("Balanced", "power-profile-balanced", "normal", "asusctl profile set Balanced; pkill -RTMIN+8 waybar", "Everyday speed"),
+    ("Quiet", "power-profile-power-saver", "battery saver silent", "asusctl profile set Quiet; pkill -RTMIN+8 waybar", "Coolest and longest battery"),
+    ("Stay awake", "caffeine", "no sleep lock", "~/.local/bin/s10-awake", "Turn auto-lock and sleep off or on"),
+    ("Widgets", "preferences-desktop", "desktop cards", "~/.local/bin/s10-widgets --catalog", "Arrange your desktop widgets"),
+)
+MATHS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
+         ast.Mod: operator.mod, ast.FloorDiv: operator.floordiv, ast.USub: operator.neg, ast.UAdd: operator.pos}
+
+
+# ------------------------------------------------------------------ pure logic
+def calculate(query):
+    """'12*8+4' -> '100'. Plain arithmetic only, evaluated from the parsed tree; None if it is not a sum."""
+    query = query.strip().lstrip("=").replace("×", "*").replace("÷", "/").replace("^", "**").replace(",", "")
+    if not re.fullmatch(r"[-+*/%(). \d]{3,60}", query) or not re.search(r"\d\s*[-+*/%]+\s*[-(\d.]", query):
+        return None
+
+    def value(node):
+        if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+            return node.value
+        if isinstance(node, ast.BinOp):
+            a, b = value(node.left), value(node.right)
+            if isinstance(node.op, ast.Pow) and abs(a) <= 1e6 and abs(b) <= 64:
+                return a ** b
+            return MATHS[type(node.op)](a, b)
+        if isinstance(node, ast.UnaryOp):
+            return MATHS[type(node.op)](value(node.operand))
+        raise ValueError
+    try:
+        result = value(ast.parse(query, mode="eval").body)
+        return f"{result:.10g}" if isinstance(result, float) else str(result)
+    except (ValueError, KeyError, SyntaxError, ZeroDivisionError, OverflowError, TypeError):
+        return None
+
+
+def score(query, name, words=""):
+    """How well a query fits. 0 = not at all. Start of name > start of a word > initials > inside > letters in order."""
+    q, name, words = query.casefold().strip(), name.casefold(), words.casefold()
+    if not q:
+        return 1
+    parts = re.split(r"[\s\-_.]+", name)
+    if name.startswith(q):
+        return 100 - min(20, len(name) - len(q))
+    if any(p.startswith(q) for p in parts):
+        return 75
+    if len(q) > 1 and "".join(p[:1] for p in parts).startswith(q):
+        return 65
+    if q in name:
+        return 55
+    if any(w.startswith(q) for w in words.split()):
+        return 40
+    if len(q) > 1 and q in words:
+        return 25
+    at = -1
+    first = None
+    for letter in q:
+        at = name.find(letter, at + 1)
+        if at < 0:
+            return 0
+        first = at if first is None else first
+    spread = at - first + 1 - len(q)
+    return max(0, 22 - 4 * spread) if len(q) > 1 else 0
+
+
+def habit(entry, now):
+    """Use count that fades with a half-life of ten days, so the order follows what you do lately."""
+    return entry["n"] * .5 ** ((now - entry["t"]) / 864000) if entry else 0
+
+
+# ------------------------------------------------------------------ items
+class Item:
+    def __init__(self, key, name, icon, words, about, start):
+        self.key, self.name, self.icon, self.words, self.about, self.start = key, name, icon, words, about or "", start
+        self.surface, self.x, self.y, self.alpha, self.zoom, self.wait = None, None, 0., 0., 1., 0.
+
+
+def shell(command):
+    subprocess.Popen(["sh", "-c", command.replace("~/", f"{HOME}/")], start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def start_app(info):
+    if info.get_boolean("Terminal"):
+        command = re.sub(r"%[a-zA-Z]", "", info.get_string("Exec") or "")
+        subprocess.Popen(["ghostty", "-e", *shlex.split(command)], start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        info.launch([], Gdk.Display.get_default().get_app_launch_context())
+
+
+def follow(value, goal, dt, speed, near=.4):
+    value += (goal - value) * (1 - math.exp(-dt * speed))
+    return goal if abs(goal - value) < near else value
+
+
+class Launchpad:
+    def __init__(self, app, stage, kit):
+        """kit is the s10-panels module: card, canvas and drawing helpers come from there."""
+        self.app, self.kit = app, kit
+        self.shown, self.goal, self.tick, self.last, self.scroll, self.t = 0., 0., 0, 0., 0., 0.
+        self.items, self.list, self.at, self.actions_only, self.query = {}, [], 0, False, ""
+        self.mark, self.pressed, self.mouse, self.look, self.lines = None, None, None, [0., 0.], [["", 0.], ["", 1.]]
+        self.layouts, self.used, self.glass, self.hero, self.pop = {}, self.read_habits(), None, None, 0.
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        edge = Layer.Edge
+        self.sheet = stage.layer(edge.TOP, edge.BOTTOM, edge.LEFT, edge.RIGHT)
+        Layer.set_layer(self.sheet, Layer.Layer.TOP)
+        self.sheet.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        self.sheet.connect("button-press-event", lambda *_: self.close() or True)
+        self.win = stage.layer(edge.TOP)
+        Layer.set_margin(self.win, edge.TOP, 8)
+        self.win.connect("key-press-event", self.key)
+        self.area = Gtk.DrawingArea()
+        self.area.set_size_request(W, H)
+        self.area.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.POINTER_MOTION_MASK
+                             | Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+        self.area.connect("draw", lambda _w, cr: self.paint(cr))
+        self.area.connect("motion-notify-event", self.motion)
+        self.area.connect("leave-notify-event", lambda *_: setattr(self, "look", [0., 0.]))
+        self.area.connect("button-press-event", self.press)
+        self.area.connect("button-release-event", self.release)
+        self.area.connect("scroll-event", self.wheel)
+        self.entry = Gtk.Entry(has_frame=False, width_chars=1)
+        self.entry.set_size_request(W - 2 * PAD - 54 - 46 - 54, 44)
+        self.entry.connect("changed", lambda *_: self.filter())
+        fixed = Gtk.Fixed()
+        fixed.put(self.area, 0, 0)
+        fixed.put(self.entry, PAD + 54 + 46, PAD)
+        self.card = kit.Card()
+        self.card.add(kit.add_class(fixed, "launch"))
+        self.win.add(self.card)
+        self.apps = Gio.AppInfoMonitor.get()              # newly installed apps appear without a restart
+        self.apps.connect("changed", lambda *_: GLib.timeout_add(800, self.load))
+        self.load()
+
+    # ---- data
+    @staticmethod
+    def read_habits():
+        try:
+            return {k: {"n": float(v["n"]), "t": float(v["t"])} for k, v in json.loads(STATE.read_text()).items()}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+        found = {}                                        # first run: carry over what rofi learned about you
+        try:
+            for line in (HOME / ".cache/rofi3.druncache").read_text().splitlines():
+                count, _, key = line.partition(" ")
+                if count.isdigit() and key.endswith(".desktop"):
+                    found[key] = {"n": float(count), "t": time.time()}
+        except OSError:
+            pass
+        return found
+
+    def load(self):
+        """Installed apps plus quick actions. Icons are read a few at a time while idle."""
+        old, self.items = self.items, {}
+        for info in Gio.AppInfo.get_all():
+            key = info.get_id()
+            if not key or not info.should_show():
+                continue
+            words = " ".join([info.get_generic_name() or "", *(info.get_keywords() or []), info.get_executable() or ""])
+            self.items[key] = Item(key, info.get_display_name(), info.get_icon(), words, info.get_description() or info.get_generic_name(),
+                                   lambda i=info: start_app(i))
+        for name, icon, words, command, about in ACTIONS:
+            self.items["do:" + name] = Item("do:" + name, name, icon, words, about, lambda c=command: shell(c))
+        for key, item in self.items.items():
+            if key in old:
+                item.x, item.y, item.alpha, item.surface = old[key].x, old[key].y, old[key].alpha, old[key].surface
+        waiting = [i for i in self.items.values() if i.surface is None]
+
+        def some():
+            for item in waiting[:4]:
+                item.surface = self.picture(item.icon)
+            del waiting[:4]
+            if self.goal:
+                self.area.queue_draw()
+            return bool(waiting)
+        GLib.idle_add(some, priority=GLib.PRIORITY_LOW)
+        self.filter()
+        return False
+
+    def picture(self, icon, size=46):
+        theme, scale = Gtk.IconTheme.get_default(), self.area.get_scale_factor()
+        flags = Gtk.IconLookupFlags.FORCE_SIZE
+        if isinstance(icon, str):                         # actions use the same one-colour icons as the panels
+            info = None
+            self.kit.icon("dialog-information")
+            for name in (icon + "-symbolic", "applications-utilities-symbolic"):
+                info = info or self.kit.ICONS.lookup_icon_for_scale(name, 28, scale, flags)
+            pix = info.load_symbolic(Gdk.RGBA(.95, .95, .97, 1), None, None, None)[0] if info else None
+        else:
+            info = theme.lookup_by_gicon_for_scale(icon, size, scale, flags) if icon else None
+            info = info or theme.lookup_icon_for_scale("application-x-executable", size, scale, flags)
+            try:
+                pix = info.load_icon() if info else None
+            except GLib.Error:
+                pix = None
+        return Gdk.cairo_surface_create_from_pixbuf(pix, scale, None) if pix else None
+
+    def filter(self):
+        query, now = self.entry.get_text().strip(), time.time()
+        self.query, ranked = query, []
+        for item in self.items.values():
+            action = item.key.startswith("do:")
+            if action != self.actions_only and not (action and query):
+                continue
+            fit = score(query, item.name, item.words)
+            if fit:
+                use = habit(self.used.get(item.key), now)
+                ranked.append(((-fit - 12 * min(1, use / 5) + 6 * action if query else -use), "" if action and not query else item.name.casefold(), item))
+        ranked.sort(key=lambda r: r[:2])
+        self.list = [item for *_rank, item in ranked]
+        answer = calculate(query)
+        if answer is not None:
+            self.list.insert(0, self.extra("=" + answer, answer, "accessories-calculator", "Press Enter to copy", lambda: self.copy(answer)))
+        elif query and not self.list:
+            self.list = [self.extra("?web", "Search the web", "system-search", f"Google “{query}”",
+                                    lambda: Gio.AppInfo.launch_default_for_uri("https://www.google.com/search?q=" + quote_plus(query), None))]
+        self.at, self.scroll_to = 0, 0
+        self.say()
+        self.animate()
+
+    def extra(self, key, name, icon, about, start):
+        item = Item(key, name, icon, "", about, start)
+        item.surface = self.picture(icon)
+        return item
+
+    @staticmethod
+    def copy(value):
+        subprocess.run(["wl-copy", "--", value], check=False)
+
+    def say(self):
+        """The line above the picture: a quote while you browse, facts about the chosen app while you search."""
+        item = self.list[self.at] if self.list and self.at < len(self.list) else None
+        line = item.about if item and (self.query or self.actions_only) else self.quote
+        if line != self.lines[1][0]:
+            self.lines = [[self.lines[1][0], self.lines[1][1]], [line, 0.]]
+
+    quote = ""
+
+    def next_quote(self):
+        try:
+            found = [q.strip() for q in (ROFI / "quotes.txt").read_text().splitlines() if q.strip()]
+        except OSError:
+            found = []
+        self.quote = random.choice([q for q in found if q != self.quote] or found or [""])
+
+    # ---- open and close
+    def toggle(self):
+        self.close() if self.goal else self.open()
+
+    def open(self):
+        self.goal, self.actions_only, self.mouse, self.pressed, self.pop = 1., False, None, None, 0.
+        self.next_quote()
+        self.lines = [["", 0.], [self.quote, 0.]]
+        self.entry.set_text("")
+        self.filter()
+        self.scroll, self.mark = 0., None
+        for i, item in enumerate(self.list):              # tiles rise into place one after another
+            item.x, item.y = self.place(i)
+            item.alpha, item.zoom, item.wait = 0., 1., .05 + .022 * min(i, 12)
+            item.y += 26
+        self.make_glass()
+        Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.EXCLUSIVE)
+        self.sheet.show()
+        self.win.show_all()
+        self.entry.grab_focus()
+        self.animate()
+
+    def close(self):
+        if self.goal:
+            self.goal = 0.
+            Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.NONE)
+            self.animate()
+
+    def launch(self, item):
+        now, entry = time.time(), self.used.get(item.key)
+        if not item.key.startswith(("=", "?")):
+            self.used[item.key] = {"n": habit(entry, now) + 1, "t": now}
+            STATE.parent.mkdir(parents=True, exist_ok=True)
+            fresh = STATE.with_suffix(".new")
+            fresh.write_text(json.dumps(self.used))
+            fresh.replace(STATE)
+        self.pressed, self.pop = item, 1.
+        try:
+            item.start()
+        except (GLib.Error, OSError, ValueError) as error:
+            subprocess.Popen(["notify-send", "-a", "Launcher", f"Couldn't open {item.name}", str(error)[:200]])
+        self.close()
+
+    # ---- input
+    def key(self, _w, ev):
+        name, count = Gdk.keyval_name(ev.keyval), len(self.list)
+        ctrl = ev.state & Gdk.ModifierType.CONTROL_MASK
+        step = {"Right": 1, "Left": -1, "Down": COLS, "Up": -COLS, "Tab": 1, "ISO_Left_Tab": -1,
+                "Page_Down": COLS * ROWS, "Page_Up": -COLS * ROWS}.get(name)
+        if name == "Escape":
+            if self.query or self.actions_only:
+                self.actions_only = False
+                self.entry.set_text("")
+                self.filter()
+            else:
+                self.close()
+        elif name in ("Return", "KP_Enter", "ISO_Enter"):
+            if count:
+                self.launch(self.list[self.at])
+        elif step and count and not ctrl:
+            to = self.at + step
+            if abs(step) == 1:
+                to %= count
+            elif not 0 <= to < count:                     # stay in the column at the edges
+                to = self.at if step < 0 and self.at < COLS else max(0, min(count - 1, to))
+            self.choose(to)
+        else:
+            return False
+        return True
+
+    def choose(self, index):
+        self.at = index
+        row, top = index // COLS, round(self.scroll_to / (TILE_H + GAP))
+        if row < top:
+            self.scroll_to = row * (TILE_H + GAP)
+        elif row >= top + ROWS:
+            self.scroll_to = (row - ROWS + 1) * (TILE_H + GAP)
+        self.say()
+        self.animate()
+
+    def under(self, x, y):
+        if GRID_Y <= y < GRID_Y + GRID_H:
+            col, row = int((x - PAD) // (TILE_W + GAP)), int((y - GRID_Y + self.scroll) // (TILE_H + GAP))
+            index = row * COLS + col
+            if 0 <= col < COLS and 0 <= index < len(self.list):
+                return index
+        return None
+
+    def motion(self, _w, ev):
+        self.look = [ev.x / W * 2 - 1, ev.y / H * 2 - 1]
+        moved = self.mouse and math.hypot(ev.x - self.mouse[0], ev.y - self.mouse[1]) > 2
+        if moved or self.mouse is None:
+            index = self.under(ev.x, ev.y)
+            if moved and index is not None and index != self.at:      # a resting pointer never steals the highlight
+                self.at = index
+                self.say()
+            self.mouse = (ev.x, ev.y)
+        hand = self.under(ev.x, ev.y) is not None or (PAD <= ev.x < PAD + 44 and PAD <= ev.y < PAD + 44) or ev.y > HERO_Y
+        self.area.get_window().set_cursor(Gdk.Cursor.new_from_name(self.area.get_display(), "pointer" if hand else "default"))
+        self.animate()
+        return True
+
+    def press(self, _w, ev):
+        index = self.under(ev.x, ev.y)
+        self.pressed = self.list[index] if index is not None else None
+        self.animate()
+        return True
+
+    def release(self, _w, ev):
+        index, item = self.under(ev.x, ev.y), self.pressed
+        self.pressed = None
+        if index is not None and self.list[index] is item:
+            self.launch(item)
+        elif PAD <= ev.x < PAD + 44 and PAD <= ev.y < PAD + 44:
+            self.actions_only = not self.actions_only
+            self.filter()
+        elif ev.y > HERO_Y and not self.query:
+            self.next_quote()
+            self.say()
+            self.animate()
+        return True
+
+    def wheel(self, _w, ev):
+        smooth, _dx, dy = ev.get_scroll_deltas()
+        if not smooth:
+            dy = {Gdk.ScrollDirection.UP: -1, Gdk.ScrollDirection.DOWN: 1}.get(ev.direction, 0)
+        rows = math.ceil(len(self.list) / COLS)
+        self.rest = getattr(self, "rest", 0.) + dy
+        if abs(self.rest) >= .9:
+            to = round(self.scroll_to / (TILE_H + GAP)) + int(math.copysign(1, self.rest))
+            self.rest = 0.
+            self.scroll_to = max(0, min(max(0, rows - ROWS), to)) * (TILE_H + GAP)
+            self.animate()
+        return True
+
+    # ---- motion
+    def place(self, index):
+        return PAD + index % COLS * (TILE_W + GAP), GRID_Y + index // COLS * (TILE_H + GAP)
+
+    def animate(self):
+        if not self.tick and getattr(self, "win", None) and (self.goal or self.shown):
+            self.last = time.monotonic()
+            self.tick = self.win.add_tick_callback(self.frame)
+
+    def frame(self, *_):
+        now = time.monotonic()
+        calm = getattr(self, "calm", False)
+        if calm and now - self.last < .030:               # only the picture is breathing: 30 frames are plenty
+            return True
+        dt, self.last = min(now - self.last, .034), now
+        self.t += dt
+        self.shown = follow(self.shown, self.goal, dt, 15 if self.goal else 24, .006)
+        self.card.shown = self.shown
+        before = self.scroll
+        self.scroll = follow(self.scroll, self.scroll_to, dt, 16)
+        busy = self.shown != self.goal or before != self.scroll
+        live = {id(item) for item in self.list}
+        for i, item in enumerate(self.list):
+            x, y = self.place(i)
+            if item.x is None or item.alpha <= 0 and not item.wait:
+                item.x, item.y, item.alpha, item.zoom = x, y + 14, 0., .9     # returns to the grid: grow in place
+            if item.wait > 0:
+                item.wait = max(0., item.wait - dt)
+                busy = True
+                continue
+            chosen = i == self.at
+            zoom = .93 if item is self.pressed and not self.pop else 1.09 if chosen else 1.
+            was = (item.x, item.y, item.alpha, item.zoom)
+            item.x, item.y = follow(item.x, x, dt, 17), follow(item.y, y, dt, 17)
+            item.alpha, item.zoom = follow(item.alpha, 1., dt, 13, .01), follow(item.zoom, zoom, dt, 18, .003)
+            busy = busy or was != (item.x, item.y, item.alpha, item.zoom)
+        self.leaving = [i for i in self.items.values() if id(i) not in live and i.alpha > 0 and i.x is not None]
+        for item in self.leaving:
+            item.alpha, item.zoom, item.wait = follow(item.alpha, 0., dt, 22, .02), follow(item.zoom, .85, dt, 16, .01), 0.
+            busy = True
+        if self.list:
+            goal = self.place(self.at)
+            was = self.mark
+            self.mark = [follow(m, g, dt, 20) for m, g in zip(self.mark, goal)] if self.mark else list(goal)
+            busy = busy or self.mark != was
+        self.lines[0][1] = follow(self.lines[0][1], 0., dt, 16, .01)
+        self.lines[1][1] = follow(self.lines[1][1], 1., dt, 9, .01) if self.lines[0][1] < .3 else self.lines[1][1]
+        busy = busy or self.lines[0][1] > 0 or self.lines[1][1] < 1
+        self.lean = [follow(a, b, dt, 5, .002) for a, b in zip(getattr(self, "lean", [0., 0.]), self.look)]
+        self.calm = not busy and self.lean == self.look
+        if self.shown == self.goal == 0:
+            self.tick = 0
+            self.win.hide()
+            self.sheet.hide()
+            return False
+        if busy:
+            self.card.queue_draw()
+        else:
+            self.area.queue_draw_area(PAD, HERO_Y, W - 2 * PAD, H - HERO_Y - PAD)
+        return True
+
+    # ---- drawing
+    def make_glass(self):
+        """Blurred, dimmed copy of the wallpaper under the launcher. Rebuilt only when the wallpaper changes."""
+        try:
+            path = WALL.resolve(strict=True)
+            stamp = (str(path), path.stat().st_mtime)
+        except OSError:
+            stamp = None
+        if self.glass and self.glass[0] == stamp:
+            return
+        surface = None
+        if stamp:
+            try:
+                screen = Gdk.Display.get_default().get_monitor(0).get_geometry()
+                pix = GdkPixbuf.Pixbuf.new_from_file(stamp[0])
+                fit = max(screen.width / pix.get_width(), screen.height / pix.get_height())
+                w, h = W / fit, H / fit
+                x, y = (pix.get_width() - w) / 2, (pix.get_height() - screen.height / fit) / 2 + 50 / fit
+                x, y = max(0, min(x, pix.get_width() - w)), max(0, min(y, pix.get_height() - h))
+                part = pix.new_subpixbuf(int(x), int(y), max(1, int(w)), max(1, int(h)))
+                small = part.scale_simple(W // 9, H // 9, GdkPixbuf.InterpType.BILINEAR)       # shrink, grow in two steps: a soft blur
+                small = small.scale_simple(W // 3, H // 3, GdkPixbuf.InterpType.BILINEAR).scale_simple(W // 12, H // 12, GdkPixbuf.InterpType.BILINEAR)
+                surface = Gdk.cairo_surface_create_from_pixbuf(small.scale_simple(W, H, GdkPixbuf.InterpType.HYPER), 1, None)
+            except GLib.Error:
+                pass
+        self.glass = (stamp, surface)
+
+    def make_hero(self):
+        self.hero = False
+        try:
+            pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(ROFI / "hero.png"), (W - 2 * PAD - 20) * 2, (H - HERO_Y - PAD - 46) * 2, True)
+            self.hero = Gdk.cairo_surface_create_from_pixbuf(pix, 2, None), pix.get_width() / 2, pix.get_height() / 2
+        except GLib.Error:
+            pass
+
+    def write(self, cr, value, size, weight, cx, y, rgba, width, italic=False):
+        key = (value, size, weight, width, italic)
+        layout = self.layouts.get(key)
+        if layout is None:
+            if len(self.layouts) > 300:
+                self.layouts.clear()
+            layout = self.layouts[key] = PangoCairo.create_layout(cr)
+            font = Pango.FontDescription(f"Inter {weight} {'Italic ' if italic else ''}{size}px")
+            layout.set_font_description(font)
+            layout.set_text(value, -1)
+            layout.set_width(int(width * Pango.SCALE))
+            layout.set_alignment(Pango.Alignment.CENTER)
+            layout.set_ellipsize(Pango.EllipsizeMode.END)
+        cr.set_source_rgba(*rgba)
+        cr.move_to(cx - width / 2, y)
+        PangoCairo.show_layout(cr, layout)
+
+    def paint(self, cr):
+        rounded = self.kit.rounded
+        rounded(cr, .5, .5, W - 1, H - 1, 28)
+        cr.set_source_rgb(.045, .045, .058)
+        cr.fill_preserve()
+        cr.save()
+        cr.clip_preserve()
+        if self.glass and self.glass[1]:
+            cr.set_source_surface(self.glass[1], 0, 0)
+            cr.paint_with_alpha(.50)
+        cr.restore()
+        cr.set_line_width(1)
+        cr.set_source_rgba(1, 1, 1, .17)
+        cr.stroke()
+        self.paint_search(cr)
+        self.paint_grid(cr)
+        self.paint_hero(cr)
+
+    def paint_search(self, cr):
+        rounded = self.kit.rounded
+        for x, w, on in ((PAD, 44, self.actions_only), (PAD + 54, W - 2 * PAD - 54, False)):
+            rounded(cr, x + .5, PAD + .5, w - 1, 43, 14)
+            cr.set_source_rgba(1, 1, 1, .95 if on else .085)
+            cr.fill_preserve()
+            cr.set_source_rgba(1, 1, 1, .15)
+            cr.stroke()
+        shade = (.06, .06, .08) if self.actions_only else (1, 1, 1)
+        cr.set_source_rgb(*shade)                         # the bolt
+        for i, (x, y) in enumerate(((24, 11), (15, 24), (21, 24), (19.5, 33), (29, 19.5), (22.5, 19.5))):
+            (cr.line_to if i else cr.move_to)(PAD + x, PAD + y)
+        cr.close_path()
+        cr.fill()
+        cr.set_source_rgba(1, 1, 1, .65)
+        cr.set_line_width(1.9)
+        cr.set_line_cap(1)
+        cr.arc(PAD + 77, PAD + 20.5, 5.6, 0, 2 * math.pi)
+        cr.stroke()
+        cr.move_to(PAD + 81.4, PAD + 25)
+        cr.line_to(PAD + 85, PAD + 28.6)
+        cr.stroke()
+        if not self.entry.get_text():
+            self.kit.text(cr, "Search actions" if self.actions_only else "Search apps, or type a sum", PAD + 101, PAD + 27, 15, (1, 1, 1, .42))
+        self.kit.text(cr, str(len(self.list)), W - PAD - 16, PAD + 26.5, 12, (1, 1, 1, .45), 0, 1.)
+
+    def paint_grid(self, cr):
+        cr.save()
+        cr.rectangle(0, GRID_Y - 6, W, GRID_H + 12)
+        cr.clip()
+        cr.translate(0, -self.scroll)
+        if self.mark and self.list:
+            x, y = self.mark
+            fade = min(1., max(0., self.list[min(self.at, len(self.list) - 1)].alpha))
+            self.kit.rounded(cr, x + .5, y + .5, TILE_W - 1, TILE_H - 1, 20)
+            cr.set_source_rgba(1, 1, 1, .13 * fade)
+            cr.fill_preserve()
+            cr.set_line_width(1)
+            cr.set_source_rgba(1, 1, 1, .26 * fade)
+            cr.stroke()
+        top, bottom = self.scroll + GRID_Y - TILE_H, self.scroll + GRID_Y + GRID_H + TILE_H
+        for item in [*getattr(self, "leaving", []), *self.list]:
+            if item.x is None or item.alpha < .01 or not top <= item.y <= bottom:
+                continue
+            chosen = bool(self.list) and item is self.list[min(self.at, len(self.list) - 1)]
+            cx, cy = item.x + TILE_W / 2, item.y + 38
+            zoom = item.zoom + (.35 * (1 - self.shown) if item is self.pressed and self.pop else 0)      # the opened app lifts off
+            if item.surface:
+                w, h = self.size(item.surface)
+                cr.save()
+                cr.translate(cx, cy)
+                cr.scale(zoom, zoom)
+                cr.set_source_surface(item.surface, -w / 2, -h / 2)
+                cr.paint_with_alpha(item.alpha)
+                cr.restore()
+            big = item.key.startswith("=")
+            self.write(cr, item.name, 19 if big else 13, 700 if big else 600 if chosen else 500, cx, item.y + (68 if big else 71),
+                       (1, 1, 1, item.alpha * (1. if chosen else .78)), TILE_W - 18)
+        cr.restore()
+        rows = math.ceil(len(self.list) / COLS)
+        if rows > ROWS:                                   # thin position bar, centred under the grid
+            track, part = 72, max(14, 72 * ROWS / rows)
+            at = self.scroll / ((rows - ROWS) * (TILE_H + GAP))
+            for x, w, alpha in ((0, track, .10), ((track - part) * at, part, .60)):
+                self.kit.rounded(cr, W / 2 - track / 2 + x, GRID_Y + GRID_H + 13, w, 3, 1.5)
+                cr.set_source_rgba(1, 1, 1, alpha)
+                cr.fill()
+
+    @staticmethod
+    def size(surface):
+        sx, sy = surface.get_device_scale()
+        return surface.get_width() / sx, surface.get_height() / sy
+
+    def paint_hero(self, cr):
+        x, y, w, h = PAD, HERO_Y, W - 2 * PAD, H - HERO_Y - PAD
+        self.kit.rounded(cr, x + .5, y + .5, w - 1, h - 1, 20)
+        cr.set_source_rgba(1, 1, 1, .055)
+        cr.fill_preserve()
+        cr.set_line_width(1)
+        cr.set_source_rgba(1, 1, 1, .12)
+        cr.stroke_preserve()
+        cr.save()
+        cr.clip()
+        if self.hero is None:
+            self.make_hero()
+        if self.hero:                                     # the picture leans gently away from the pointer, and breathes
+            surface, pw, ph = self.hero
+            lean = getattr(self, "lean", [0., 0.])
+            rise = 18 * (1 - self.kit.ease(self.shown))
+            size = 1 + .006 * math.sin(self.t * 1.5)
+            cr.save()
+            cr.translate(x + w / 2 - 7 * lean[0], y + h - 6 + rise - 2.5 * lean[1])
+            cr.scale(size, size)
+            cr.set_source_surface(surface, -pw / 2, -ph)
+            cr.paint()
+            cr.restore()
+        for line, alpha in self.lines:
+            if line and alpha > .01:
+                quote = line == self.quote
+                self.write(cr, line, 13, 400 if quote else 500, x + w / 2, y + 15 + 5 * (1 - alpha), (1, 1, 1, .84 * alpha), w - 36, quote)
+        cr.restore()

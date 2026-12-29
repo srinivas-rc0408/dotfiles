@@ -1,0 +1,157 @@
+# S10 boot animation. plymouth calls refresh() about 50 times a second.
+# Start: the eyes open, blink, look around; the line follows the real boot progress.
+# Restart / power off: they get sleepy and close. Everything ends in black, so the lock screen follows without a flash.
+
+Window.SetBackgroundTopColor(0, 0, 0);
+Window.SetBackgroundBottomColor(0, 0, 0);
+
+FRAMES = 16;
+GAP = 58;                                   # distance between the centres of the eyes
+LINE = 168;
+for (i = 0; i < FRAMES; i++) eye[i] = Image("eye-" + i + ".png");
+bar = Image("bar.png");
+dot = Image("dot.png");
+
+eye_w = eye[0].GetWidth();
+eye_h = eye[0].GetHeight();
+cx = Window.GetX() + Window.GetWidth() / 2;
+cy = Window.GetY() + Window.GetHeight() / 2 - 20;
+
+left = Sprite();
+right = Sprite();
+track = Sprite(bar.Scale(LINE, 2));
+track.SetPosition(Math.Int(cx - LINE / 2), Math.Int(cy + 92), 1);
+track.SetOpacity(0);
+fill = Sprite();
+fill.SetPosition(Math.Int(cx - LINE / 2), Math.Int(cy + 92), 2);
+
+time = 0;
+seen = 0;                                   # progress shown; glides toward the real one
+real = 0;
+fill_w = 0;
+look = 0;
+aim = 0;
+next_look = 2.6;
+next_blink = 1.9;
+blink = -1;
+asking = 0;
+mode = Plymouth.GetMode();
+leaving = 0;
+if (mode == "shutdown" || mode == "reboot") leaving = 1;
+
+fun smooth(t) {
+  if (t < 0) t = 0;
+  if (t > 1) t = 1;
+  return t * t * (3 - 2 * t);
+}
+
+fun show_eyes(open, shift, light) {
+  n = Math.Int(open * (FRAMES - 1) + 0.5);
+  if (n < 0) n = 0;
+  if (n > FRAMES - 1) n = FRAMES - 1;
+  left.SetImage(eye[n]);
+  right.SetImage(eye[n]);
+  y = Math.Int(cy - eye_h / 2);
+  left.SetPosition(Math.Int(cx - GAP / 2 - eye_w / 2 + shift), y, 3);
+  right.SetPosition(Math.Int(cx + GAP / 2 - eye_w / 2 + shift), y, 3);
+  left.SetOpacity(light);
+  right.SetOpacity(light);
+}
+
+fun refresh() {
+  time += 0.02;
+
+  if (leaving) {                            # a slow blink, eyes droop, then rest as two faint lines
+    open = 1;
+    if (time < 0.5) open = 1 - smooth(time / 0.18) + smooth((time - 0.2) / 0.25);
+    else open = 1 - smooth((time - 0.7) / 0.9);
+    if (open > 1) open = 1;
+    light = smooth(time / 0.25);
+    if (time > 1.6) light = 0.45 + 0.35 * (0.5 + 0.5 * Math.Cos((time - 1.6) * 1.8));
+    show_eyes(open, 0, light);
+    return;
+  }
+
+  open = smooth((time - 0.25) / 0.65);      # wake up
+  if (time > next_blink) {
+    blink = 0;
+    next_blink = time + 2.4 + Math.Random() * 2.6;
+  }
+  if (blink >= 0) {
+    blink += 0.02;
+    shut = 1 - smooth(blink / 0.08) + smooth((blink - 0.10) / 0.16);
+    if (shut < open) open = shut;
+    if (blink > 0.28) blink = -1;
+  }
+  if (time > next_look) {                   # glance somewhere, then come back
+    if (aim == 0) {
+      aim = 20;
+      if (Math.Random() < 0.5) aim = -20;
+      next_look = time + 0.7 + Math.Random() * 0.6;
+    } else {
+      aim = 0;
+      next_look = time + 1.1 + Math.Random() * 1.4;
+    }
+  }
+  look += (aim - look) * 0.16;
+  show_eyes(open, look, smooth((time - 0.15) / 0.4));
+
+  seen += (real - seen) * 0.05;
+  if (!asking) {
+    fade = smooth((time - 0.9) / 0.6);
+    track.SetOpacity(0.13 * fade);
+    w = Math.Int(LINE * seen);
+    if (w != fill_w && w > 0) {
+      fill.SetImage(bar.Scale(w, 2));
+      fill_w = w;
+    }
+    fill.SetOpacity(0.9 * fade);
+  }
+}
+Plymouth.SetRefreshFunction(refresh);
+
+fun progress(duration, part) {
+  if (part > real) real = part;
+}
+Plymouth.SetBootProgressFunction(progress);
+
+fun quit() {                                # leave pure black behind for the lock screen
+  left.SetOpacity(0);
+  right.SetOpacity(0);
+  track.SetOpacity(0);
+  fill.SetOpacity(0);
+}
+Plymouth.SetQuitFunction(quit);
+
+# ---- a disk check, or a password if the disk is ever encrypted
+note = Sprite();
+fun say(text) {
+  if (text == "") { note.SetOpacity(0); return; }
+  image = Image.Text(text, 0.72, 0.72, 0.76, 1, "Inter 11");
+  note.SetImage(image);
+  note.SetPosition(Math.Int(cx - image.GetWidth() / 2), Math.Int(cy + 118), 5);
+  note.SetOpacity(1);
+}
+Plymouth.SetMessageFunction(say);
+fun unsay(text) { note.SetOpacity(0); }
+Plymouth.SetHideMessageFunction(unsay);
+
+fun normal() {
+  asking = 0;
+  for (i = 0; bullet[i]; i++) bullet[i].SetOpacity(0);
+  note.SetOpacity(0);
+}
+Plymouth.SetDisplayNormalFunction(normal);
+
+fun password(prompt, count) {
+  asking = 1;
+  track.SetOpacity(0);
+  fill.SetOpacity(0);
+  say(prompt);
+  for (i = 0; i < count || bullet[i]; i++) {
+    if (!bullet[i]) bullet[i] = Sprite(dot);
+    bullet[i].SetPosition(Math.Int(cx - count * 9 + i * 18 + 4), Math.Int(cy + 88), 6);
+    if (i < count) bullet[i].SetOpacity(1); else bullet[i].SetOpacity(0);
+  }
+}
+Plymouth.SetDisplayPasswordFunction(password);

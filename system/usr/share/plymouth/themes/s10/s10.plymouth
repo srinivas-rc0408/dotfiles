@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=S10
+Description=Two eyes wake up while the laptop starts, and fall asleep when it switches off
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/s10
+ScriptFile=/usr/share/plymouth/themes/s10/s10.script

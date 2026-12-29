@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """s10-panels — Wi-Fi, Bluetooth, battery and sound panels that drop from the bar.
 
-  s10-panel wifi|bluetooth|battery|sound|power     open, switch to, or close a panel
+  s10-panel wifi|bluetooth|battery|sound|power|launcher     open, switch to, or close a panel
   s10-panels --warm                          start hidden, so the first click is instant
 
 Wi-Fi talks to NetworkManager and Bluetooth to BlueZ over D-Bus. Scans are real: the radar
@@ -2017,7 +2017,7 @@ class Stage:
 class App(Gtk.Application):
     def __init__(self):
         super().__init__(application_id="dev.s10.panels", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
-        self.stage = None
+        self.stage = self.launchpad = None
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
@@ -2036,17 +2036,35 @@ class App(Gtk.Application):
         args = line.get_arguments()[1:]
         if args and not args[0].startswith("-"):
             self.toggle(args[0])
+        elif args and self.launchpad is None:
+            GLib.timeout_add(600, self.prepare)        # read the app icons now, so the first tap of Win is instant
         return 0
+
+    def prepare(self):
+        if self.stage is None:
+            self.stage = Stage(self)
+        if self.launchpad is None:
+            self.launchpad = load("s10-launchpad").Launchpad(self, self.stage, sys.modules[__name__])
+        return False
 
     def toggle(self, name):
         if self.stage is None:
             self.stage = Stage(self)
         subprocess.Popen(["pkill", "-f", "python3 .*/s10-bright-panel$"])      # one panel at a time
+        if name == "launcher":
+            self.prepare()
+            self.stage.close()
+            self.launchpad.toggle()
+            return
+        if self.launchpad:
+            self.launchpad.close()
         self.stage.toggle(name)
 
     def close(self):
         if self.stage:
             self.stage.close()
+        if self.launchpad:
+            self.launchpad.close()
 
 
 if __name__ == "__main__":
