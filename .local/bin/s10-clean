@@ -4,7 +4,7 @@
 #   s10-clean --look    only show
 #
 # Deleted: caches that programs rebuild by themselves, old package versions (the newest stays, for a way back), old logs,
-#   the trash, and copies in Downloads that are byte for byte in this repo's history, so none of them is ever the last one.
+#   trash older than a week, and copies in Downloads that are byte for byte in this repo's history, so none of them is ever the last one.
 # Only listed, never deleted: your own big folders. You decide about those.
 set -u
 REPO=${S10_REPO:-$HOME/Linux-Customizations} DOWN=${S10_DOWNLOADS:-$HOME/Downloads}
@@ -25,7 +25,11 @@ for c in "$HOME"/.cache/{thumbnails,cliphist-thumbs,yay,paru,pip,uv,go-build,nod
          "$HOME"/.bun/install/cache "$HOME"/.cargo/registry/cache "$HOME"/.cargo/registry/src; do
   [ -d "$c" ] && [ ! -L "$c" ] && caches+=("$c")
 done
-trash=("$HOME"/.local/share/Trash/files "$HOME"/.local/share/Trash/info)
+trash=()                                             # only what has been in the trash for a week: until then you can change your mind
+while IFS= read -r -d '' info; do
+  name=$(basename "$info" .trashinfo)
+  trash+=("$info"); [ -e "$HOME/.local/share/Trash/files/$name" ] && trash+=("$HOME/.local/share/Trash/files/$name")
+done < <(find "$HOME/.local/share/Trash/info" -name '*.trashinfo' -mtime +6 -print0 2>/dev/null)
 packages=$(paccache -dvk1 2>/dev/null | grep -oE 'disk space saved: .*' | sed 's/.*: //; s/ //; s/iB//' | numfmt --from=iec 2>/dev/null || echo 0)
 dumps=$(sudo -n du -sb /var/lib/systemd/coredump 2>/dev/null | cut -f1)
 logs=$(journalctl --disk-usage 2>/dev/null | grep -oE '[0-9.]+[KMGT]' | head -1 | numfmt --from=iec 2>/dev/null || echo 0)
@@ -34,7 +38,7 @@ logs=$(( logs > 209715200 ? logs - 209715200 : 0 ))
 echo "${B}Can go${N} ${D}(rebuilt when needed, or already safe elsewhere)${N}"
 [ ${#copies[@]} -gt 0 ] && row "${#copies[@]} old S10 copies in Downloads ${D}(identical ones are in your repo)${N}" "$(size "${copies[@]}")"
 for c in "${caches[@]}"; do row "cache  ${c/#$HOME/\~}" "$(size "$c")"; done
-row "trash" "$(size "${trash[@]}")"
+[ ${#trash[@]} -gt 0 ] && row "trash older than a week" "$(size "${trash[@]}")"
 row "old package versions ${D}(one is kept)${N}" "${packages:-0}"
 row "crash dumps" "${dumps:-0}"
 row "logs beyond 200 MB" "$logs"
@@ -61,7 +65,7 @@ read -r answer; case "$answer" in y|Y|yes) ;; *) echo "Nothing deleted."; exit 0
 before=$(df --output=avail -B1 "$HOME" | tail -1)
 [ ${#copies[@]} -gt 0 ] && rm -f -- "${copies[@]}"
 [ ${#caches[@]} -gt 0 ] && { chmod -R u+w -- "${caches[@]}" 2>/dev/null; rm -rf -- "${caches[@]}"; }
-find "${trash[@]}" -mindepth 1 -delete 2>/dev/null
+[ ${#trash[@]} -gt 0 ] && rm -rf -- "${trash[@]}"
 if [ -z "${S10_DOWNLOADS:-}" ]; then
   sudo paccache -rk1 >/dev/null; sudo paccache -ruk0 >/dev/null
   sudo journalctl -q --vacuum-size=200M

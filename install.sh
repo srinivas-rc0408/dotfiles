@@ -48,7 +48,7 @@ if $upgrade; then
     .config/s10-widgets/style.css .config/fish/config.fish
     .config/systemd/user/s10-widgets.service
     .config/systemd/user/s10-dash.service .config/systemd/user/s10-dash-input.service
-    .local/bin/s10-widgets .local/bin/s10-doctor .local/bin/s10-repair
+    .local/bin/s10-widgets .local/bin/s10-repair
     .local/share/applications/s10-widgets.desktop .local/share/applications/antigravity-ide.desktop
   )
   for rel in "${files[@]}"; do link_file "$rel"; done

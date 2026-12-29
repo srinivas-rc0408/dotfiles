@@ -686,6 +686,12 @@ class CleanTests(unittest.TestCase):
             (down / "resume.pdf").write_text("resume\n")
             (down / "folder/config.kdl").write_text("old\n")
             (home / ".cache/yay/x").write_text("x" * 5000)
+            for part in ("files", "info"):
+                (home / ".local/share/Trash" / part).mkdir(parents=True)
+            for name in ("old.pdf", "resume today.pdf"):
+                (home / ".local/share/Trash/files" / name).write_text("x")
+                (home / ".local/share/Trash/info" / f"{name}.trashinfo").write_text("x")
+            os.utime(home / ".local/share/Trash/info/old.pdf.trashinfo", (1, 1))
             env = dict(os.environ, HOME=str(home), S10_REPO=str(repo), S10_DOWNLOADS=str(down))
             script = str(Path(__file__).resolve().parents[1] / ".local/bin/s10-clean")
             subprocess.run(["bash", script], env=env, input="n\n", text=True, capture_output=True)
@@ -694,6 +700,7 @@ class CleanTests(unittest.TestCase):
             left = sorted(str(p.relative_to(down)) for p in down.rglob("*") if p.is_file())
             self.assertEqual(left, ["config_2.kdl", "folder/config.kdl", "resume.pdf"])
             self.assertFalse((home / ".cache/yay").exists())
+            self.assertEqual([p.name for p in (home / ".local/share/Trash/files").iterdir()], ["resume today.pdf"])
 
 
 class SafetyTests(unittest.TestCase):
@@ -788,7 +795,7 @@ class LockSafetyTests(unittest.TestCase):
 
     def test_everything_locks_through_the_safety_net(self):
         for f in (".config/niri/config.kdl", ".local/bin/s10-awake", ".local/bin/s10-powerscreen", ".local/bin/quick-actions",
-                  ".config/wlogout/layout", ".local/bin/s10-session-start"):
+                  ".local/bin/s10-session-start"):
             text = (self.root / f).read_text()
             self.assertIn("s10-lock", text, f)
             self.assertNotIn('"hyprlock"', text, f)

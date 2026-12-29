@@ -55,7 +55,7 @@ A minimal black and white glass desktop on Arch Linux, tuned for an ASUS TUF F15
 
 ## Repo layout
 
-    .config/        app configs (niri, rofi, waybar, swaync, wlogout, ghostty, fish, ...)
+    .config/        app configs (niri, rofi, waybar, swaync, ghostty, fish, ...)
     .local/bin/     launcher, quick-actions, screenrec
     cursor/         S10-Pointer cursor theme and its source SVG
     system/         /etc, /usr and /boot tweaks (review before copying)
@@ -132,7 +132,7 @@ in steps of 5 and stop at 100 %; Shift + volume up goes on to 150 %. The number 
 
 `s10-media` decides what counts as music for the bar, the widget, the dashboard and the lock screen: a browser tab without an
 artist or channel is left out. `s10-clean` (or `tidy`) shows what can go, asks once, and deletes only caches, old package
-versions, the trash and Downloads copies that are identical to files in this repo's history. Your own big folders are only listed.
+versions, trash older than a week and Downloads copies that are identical to files in this repo's history. Your own big folders are only listed.
 
 `s10-btfix` stops the Bluetooth chip from auto-suspending and restarts it when its firmware fails to load
 (`--status` shows what the chip is doing, `--undo` removes everything).

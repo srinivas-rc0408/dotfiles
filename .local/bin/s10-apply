@@ -39,9 +39,12 @@ if out=$(python3 -m unittest tests/test_widgets.py 2>&1); then ok "$(printf '%s\
 else printf '%s\n' "$out" | grep -E '^(FAIL|ERROR|[A-Za-z]*Error)' | head; die "tests failed — nothing reloaded"; fi
 
 python3 "$REPO/.local/bin/s10-sound" --make 2>/dev/null
-for old in s10-strike s10-eclipse; do rm -f "$HOME/.local/bin/$old" "$REPO/.local/bin/$old"; done      # retired: replaced by s10-drop
+for old in s10-strike s10-eclipse s10-batt s10-powerprobe s10-report s10-doctor; do rm -f "$HOME/.local/bin/$old" "$REPO/.local/bin/$old"; done      # retired: nothing uses them any more
 rm -f "$REPO/system/usr/share/plymouth/themes/s10/draw-frames.py"
-rm -rf "$REPO/.config/swayosd"; find "$HOME/.config/swayosd" -type l -delete 2>/dev/null; rmdir "$HOME/.config/swayosd" 2>/dev/null
+for old in swayosd wlogout rofi/power.rasi rofi/wifi.rasi rofi/brand.png; do      # old menus and popups; only links to this repo are removed
+  rm -rf "$REPO/.config/$old"
+  find "$HOME/.config/$old" -type l -lname "$REPO/*" -delete 2>/dev/null; find "$HOME/.config/$old" -depth -type d -empty -delete 2>/dev/null
+done
 pkill -x swayosd-server                                               # retired: replaced by s10-osd
 systemctl --user daemon-reload
 systemctl --user restart s10-widgets s10-dash niri-autosplit

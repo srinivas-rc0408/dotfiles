@@ -16,7 +16,6 @@ rtw89-dkms-git
 sddm-sugar-candy-git
 supergfxctl
 visual-studio-code-bin
-wlogout
 xperia-flashtool-bin
 yay
 zoom
