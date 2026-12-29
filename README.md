@@ -12,7 +12,8 @@ A minimal black and white glass desktop on Arch Linux, tuned for an ASUS TUF F15
 | Terminal | Ghostty + fish + starship + fastfetch |
 | Notifications | swaync |
 | Volume and brightness OSD | swayosd |
-| Lock / power menu | hyprlock, wlogout |
+| Lock screen | s10-lock (GTK4, animated) with hyprlock as automatic fallback |
+| Power menu | rofi (s10-power) |
 | Cursor | S10-Pointer (custom, drawn from scratch) |
 | Fallback desktop | KDE Plasma 6 |
 | Bootloader | systemd-boot (linux + linux-lts) |
@@ -46,7 +47,7 @@ A minimal black and white glass desktop on Arch Linux, tuned for an ASUS TUF F15
 
 ## Problems I debugged
 
-1. **System freezing with idle CPU.** Load average was 6.45 while the CPU sat 87 percent idle, with 12.7 percent I/O wait. Processes were stuck in uninterruptible sleep. dmesg showed the MT7921 WiFi driver in a loop of "driver own failed" and "chip reset failed": the chip was failing to wake from runtime power management and blocking kernel threads. Fix: disabled all four sleep layers (PCIe runtime PM through udev, chip runtime-pm and deep-sleep through a boot service, udev hook and resume hook, PCIe ASPM, WiFi power save), and disabled Windows Fast Startup, which leaves the chip in a state Linux cannot take over.
+1. **System freezing with idle CPU.** Load average was 6.45 while the CPU sat 87 percent idle, with 12.7 percent I/O wait. Processes were stuck in uninterruptible sleep. dmesg showed the MT7921 WiFi driver in a loop of "driver own failed" and "chip reset failed": the chip was failing to wake from runtime power management and blocking kernel threads. Fix: disabled all four sleep layers (PCIe runtime PM through udev, chip runtime-pm and deep-sleep through a boot service, udev hook and resume hook, PCIe ASPM, WiFi power save), and disabled Windows Fast Startup, which leaves the chip in a state Linux cannot take over. Later the built-in chip was blacklisted in favour of the USB adapter, so PCIe power saving could be switched back on: idle draw on battery fell from 36.6 W to 20.8 W.
 2. **Unreliable WiFi.** Built a primary and backup setup: two NetworkManager profiles bound by MAC address, with route metrics 100 and 600 so the kernel always prefers the USB adapter and fails over to the built-in card with no reconnect.
 3. **Brown tint on transparent windows.** The niri focus ring is drawn as a filled shape behind the window, so a gold ring bled through a translucent terminal. Fix: draw-border-with-background false plus a thin white ring.
 4. **Blur that looked like a separate desktop.** Niri blur defaults to xray mode, which shows only the wallpaper. Fix: xray off for overlays that must show live windows.
@@ -73,6 +74,23 @@ Install AUR packages from packages/aur.txt with your AUR helper. Files in system
 
 Wallpapers and character images are not included. Add your own at ~/Pictures/wall.jpg, ~/Pictures/lock.jpg and ~/.config/rofi/hero.png.
 
+## Lock screen
+
+`s10-lock` starts `s10-lock-ui`, a GTK4 client of the `ext-session-lock` protocol. The compositor, not the
+app, keeps the desktop hidden: if the interface crashes or freezes, the session stays locked and hyprlock
+takes over. The screen unlocks in one place only, after PAM accepts the password. `s10-lockauth` removes the
+wait after a wrong password for the lock screen alone, and tests the new rules with the real password before
+installing them. Failed attempts still count towards the lockout (`faillock`).
+
+## Everyday commands
+
+| Command | What it does |
+|---|---|
+| `s10-apply "message"` | Link, validate, test and reload everything, then commit and push |
+| `s10-repair` | Check and fix boot, lock screen, services, security |
+| `s10-privacy` | Audit privacy and list what can be cleaned (`--apply` to do it) |
+| `s10-checkup` | Full read-only system report |
+
 ## Desktop widgets (S10 Widgets)
 
 A native Wayland desktop widget service using GTK3 and gtk-layer-shell. It uses one
@@ -88,7 +106,8 @@ System, Calendar, Battery, Now playing, Search, Storage, and Note.
   to the primary display and reserves space for the top bar.
 - Search opens the existing app launcher. Music controls require an MPRIS player.
   The sticky note is local, not synced; do not store passwords in it.
-- Clock and CPU/memory refresh every 5 seconds, battery and storage every 15 seconds.
+- CPU and memory refresh every 2 seconds (the same window as the bar), battery every 5, storage every minute.
+  The Flow clock draws only while no window covers the desktop. Warnings appear at 20, 10 and 5 % battery.
   Media queries use a bounded background task, and hidden cards stop polling.
   Positions and notes persist in `$XDG_STATE_HOME/s10-widgets/layout.json`
   (default `~/.local/state/s10-widgets/layout.json`).

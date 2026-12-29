@@ -794,7 +794,10 @@ class Locker:
         if self.checking:
             return True
         name, ctrl = Gdk.keyval_name(keyval) or "", bool(mods & Gdk.ModifierType.CONTROL_MASK)
+        rested = time.monotonic() - self.touched
         self.touched = time.monotonic()
+        if name == "space" and not self.typed and rested > 20:
+            return True                                # Space pressed only to wake the screen: not part of the password
         if name in ("Return", "KP_Enter", "ISO_Enter"):
             if self.typed:
                 self.submit()
@@ -879,6 +882,11 @@ class Locker:
 
 
 if __name__ == "__main__":
+    if "--check" in sys.argv:                          # everything needed is present; locks nothing
+        ready = Gtk.init_check() and SessionLock.is_supported() and INFO["memory_data"]()[0] > 0
+        if not ready:
+            print("  no Wayland session, or the compositor lacks ext-session-lock")
+        sys.exit(0 if ready else 3)
     if not Gtk.init_check() or not SessionLock.is_supported():
         sys.exit(3)
     locker = Locker()

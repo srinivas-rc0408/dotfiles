@@ -342,6 +342,22 @@ class DesktopWatchTests(unittest.TestCase):
         self.assertFalse(d.covered)
 
 
+class BatteryAlertTests(unittest.TestCase):
+    def test_each_level_warns_once_and_charger_rearms(self):
+        alert = module["BatteryAlert"]
+        alert.warned = 101
+        at = lambda pct, ac=False: alert.check({"charge": pct, "ac": ac, "raw": "Charging" if ac else "Discharging", "eta": "20m left"})
+        self.assertIsNone(at(21))
+        self.assertEqual(at(20)[0], "normal")
+        self.assertIsNone(at(19))
+        self.assertEqual(at(10)[0], "critical")
+        self.assertIsNone(at(11))
+        self.assertIn("Plug in now", at(4)[1])
+        self.assertIsNone(at(3))
+        self.assertIsNone(at(3, ac=True))
+        self.assertIsNotNone(at(15))
+
+
 class LockSafetyTests(unittest.TestCase):
     root = Path(__file__).resolve().parents[1]
 

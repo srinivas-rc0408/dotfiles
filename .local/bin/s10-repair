@@ -22,6 +22,14 @@ echo "Python"
 for f in s10-dash s10-eyes s10-clockd s10-dash-input s10-widgets niri-autosplit; do sed --follow-symlinks -i '1s|^#!.*python.*$|#!/usr/bin/python3|' ~/.local/bin/$f; done
 case "$(command -v python3)" in /usr/bin/python3) ok "python3 is system python";; *) bad "python3 is $(command -v python3) — a venv is in PATH (check config.fish / fish_user_paths)";; esac
 
+echo "Lock screen"
+python3 ~/.local/bin/s10-lock-ui --check >/dev/null 2>&1 || sudo pacman -S --needed --noconfirm gtk4-layer-shell python-gobject python-cairo inter-font >/dev/null
+python3 ~/.local/bin/s10-lock-ui --check && ok "animated lock screen ready" || bad "animated lock screen can't start (hyprlock still locks) — run: s10-lock-ui --check"
+command -v hyprlock >/dev/null && ok "hyprlock standing by as fallback" || { sudo pacman -S --needed --noconfirm hyprlock >/dev/null && ok "hyprlock reinstalled" || bad "no fallback lock screen"; }
+grep -q '^auth.*pam_unix.so.*nodelay' /etc/pam.d/hyprlock 2>/dev/null && ok "no wait after a wrong password" || bad "2 s wait after a wrong password — run: s10-lockauth"
+grep -q 's10-session-start' ~/.config/niri/config.kdl && ok "locks at boot" || bad "nothing locks the screen at boot (niri config)"
+command -v gammastep >/dev/null && ok "warmth slider works" || bad "warmth slider off — run: sudo pacman -S gammastep"
+
 echo "Desktop services"
 systemctl --user daemon-reload; systemctl --user reset-failed 2>/dev/null
 for s in s10-dash s10-dash-input s10-eyes s10-widgets niri-autosplit s10-cpuwatch; do

@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# s10-apply — make the repo live, safely. One command after any change.
+#   s10-apply                  link, check, reload
+#   s10-apply "what changed"   the same, then commit and push
+#
+# Never overwrites your work: a live file that differs from the repo is left alone and listed.
+# Stops before reloading or committing if the niri config or the lock screen is broken.
+REPO="$HOME/Linux-Customizations"
+ok()   { printf '  \e[32m✓\e[0m %s\n' "$*"; }
+warn() { printf '  \e[33m!\e[0m %s\n' "$*"; }
+die()  { printf '  \e[31m✗\e[0m %s\n' "$*"; exit 1; }
+cd "$REPO" || die "repo not found: $REPO"
+
+if grep -rIlE '^(<<<<<<<|>>>>>>>) ' .config .local/bin tests 2>/dev/null | grep -q .; then
+  die "unresolved git conflict markers — nothing applied"
+fi
+find .local/bin -maxdepth 1 -type f ! -name '*.ps1' ! -name '*.bak*' -exec chmod +x {} +
+chmod +x install.sh
+
+linked=0; differs=()
+while IFS= read -r f; do
+  case "$f" in
+    .config/easyeffects/*|*jobhunter*|*__pycache__*) continue ;;      # owned by the apps themselves
+  esac
+  live="$HOME/$f"; src="$REPO/$f"
+  [ -f "$src" ] || continue
+  [ "$(readlink -f "$live")" = "$(readlink -f "$src")" ] && continue
+  if [ -e "$live" ] && ! cmp -s "$live" "$src"; then differs+=("$f"); continue; fi
+  mkdir -p "${live%/*}" && ln -sfn "$src" "$live" && linked=$((linked + 1))
+done < <(git ls-files --cached --others --exclude-standard .config .local)
+ok "scripts runnable, $linked file(s) newly linked"
+for f in "${differs[@]}"; do warn "left alone, yours differs from the repo: ~/$f"; done
+
+niri validate >/dev/null 2>&1 || { niri validate 2>&1 | tail -15; die "niri config is broken — nothing reloaded"; }
+ok "niri config valid"
+python3 "$REPO/.local/bin/s10-lock-ui" --check || die "the lock screen can't start (reason above) — run: s10-repair"
+ok "lock screen ready"
+if out=$(python3 -m unittest tests/test_widgets.py 2>&1); then ok "$(printf '%s\n' "$out" | sed -n 's/^Ran \([0-9]* tests\).*/\1 passed/p')"
+else printf '%s\n' "$out" | grep -E '^(FAIL|ERROR|[A-Za-z]*Error)' | head; die "tests failed — nothing reloaded"; fi
+
+systemctl --user daemon-reload
+systemctl --user restart s10-widgets s10-dash niri-autosplit
+pkill -x waybar; sleep 0.3; setsid -f waybar >/dev/null 2>&1; sleep 1
+pgrep -x waybar >/dev/null && ok "bar, widgets and dashboard reloaded" || warn "waybar did not start: run waybar to see why"
+
+if [ -n "${1:-}" ]; then
+  git add -A
+  if git diff --cached --quiet; then ok "nothing new to commit"
+  else git commit -qm "$*" && ok "committed: $*"; fi
+  git push -q && ok "pushed to GitHub" || warn "push failed — check your connection, then run: git -C $REPO push"
+fi

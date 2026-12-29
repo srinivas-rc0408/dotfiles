@@ -527,6 +527,29 @@ def glide(bar, goal):
     bar.add_tick_callback(step)
 
 
+class BatteryAlert:
+    """One warning at 20 %, 10 % and 5 %, re-armed by the charger. Runs even with every card hidden."""
+    LEVELS = ((5, "critical", "Plug in now", "The laptop will switch off soon."),
+              (10, "critical", "Battery very low", "Save your work and plug in."),
+              (20, "normal", "Battery low", "Good time to find the charger."))
+    warned = 101
+
+    @classmethod
+    def check(cls, info):
+        """Returns the (urgency, title, body) to show, or None."""
+        if not info or info["ac"] or info["raw"] != "Discharging":
+            cls.warned = 101
+            return None
+        for level, urgency, title, body in cls.LEVELS:
+            if info["charge"] <= level:
+                if level >= cls.warned:
+                    return None
+                cls.warned = level
+                eta = f"{info['eta']}. " if info["eta"] else ""
+                return urgency, f"{title}  ·  {info['charge']}%", eta + body
+        return None
+
+
 class Desktop:
     """Knows whether a window covers the desktop, from niri's event stream, so animation costs nothing unseen."""
     covered, _spaces, _on = False, {}, False
@@ -1386,6 +1409,10 @@ class Widgets(Gtk.Application):
 
     def tick(self):
         self.tick_count += 1
+        if self.tick_count % 20 == 0:
+            alert = BatteryAlert.check(power_info())
+            if alert:
+                run("notify-send", "-a", "Battery", "-i", "battery-caution", "-u", *alert)
         for key, card in list(self.cards.items()):
             if self.tick_count % card.spec.every == 0:
                 card.update()
