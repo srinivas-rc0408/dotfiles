@@ -507,26 +507,47 @@ class SplashTests(unittest.TestCase):
         import cairo, re
         from importlib.machinery import SourceFileLoader
         from importlib.util import module_from_spec, spec_from_loader
-        loader = SourceFileLoader("s10_eclipse", str(self.ROOT / ".local/bin/s10-eclipse"))
+        loader = SourceFileLoader("s10_drop", str(self.ROOT / ".local/bin/s10-drop"))
         art = module_from_spec(spec_from_loader(loader.name, loader))
         loader.exec_module(art)
         lock = (self.ROOT / ".local/bin/s10-lock-ui").read_text()
         size = int(re.search(r"class Dial.*?SIZE = (\d+)", lock, re.S).group(1))
-        self.assertEqual(art.R, size / 2 - 8)                       # same radius as the clock's marks
+        render = (self.ROOT / "system/usr/share/plymouth/themes/s10/render.py").read_text()
+        self.assertIn(f"RING, BALL, DROP, ORBIT = {size // 2 - 8},", render)                       # same radius as the clock's marks
         sound = (self.ROOT / ".local/bin/s10-sound").read_text()
-        self.assertIn(f"PEAK = {art.PEAK}".replace("0.", "."), sound)
-        with tempfile.TemporaryDirectory() as tmp:
-            art.STORE = Path(tmp, "corona.png")
-            art.make()
-            scene, levels = art.Scene(960, 540, (780, 220)), []
-            for step in range(int(art.LENGTH * 25) + 2):
-                surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 960, 540)
-                scene.paint(cairo.Context(surface), step / 25)
-                surface.flush()
-                part = surface.get_data()[::404]
-                levels.append(sum(part) / len(part) / 255)
-        self.assertLess(max(abs(b - a) for a, b in zip(levels[1:40], levels[2:40])), .08)     # brightens, never flashes
+        self.assertIn(f", {art.LAND}   ", sound)
+        scene, levels = art.Scene(960, 540, (780, 220)), []
+        for step in range(int(art.LENGTH * 25) + 2):
+            surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 960, 540)
+            scene.paint(cairo.Context(surface), step / 25)
+            surface.flush()
+            part = surface.get_data()[::404]
+            levels.append(sum(part) / len(part) / 255)
+        self.assertLess(max(abs(b - a) for a, b in zip(levels, levels[1:])), .08)     # brightens, never flashes
+        scene.aim(700, 200, art.MOVE - .1)                          # the clock moved before the ring left: exact
+        self.assertEqual(scene.home, (700, 200))
+        for _ in range(60):                                         # ... and on its way: it catches up before landing
+            scene.aim(700, 180, art.MOVE + .1)
+        self.assertAlmostEqual(scene.home[1], 180, delta=.5)
         self.assertLess(levels[-1], .001)                           # nothing is left over the lock screen
+
+    def test_every_boot_picture_exists_and_scenes_join_without_a_jump(self):
+        import cairo, io, re, zipfile
+        theme = self.ROOT / "system/usr/share/plymouth/themes/s10"
+        scenes = {name: int(n) for name, n in re.findall(r'scene\("(\w+)", (\d+)\);', (theme / "s10.script").read_text())}
+        pack = zipfile.ZipFile(theme / "frames.zip")
+        there = set(pack.namelist())
+        self.assertEqual({f"boot/{s}-{n}.png" for s, count in scenes.items() for n in range(count)} | {"boot/dot.png"},
+                         {name for name in there if name.startswith("boot/")})
+
+        def middle(name):                               # the centre 160 x 160, one byte per pixel
+            picture = cairo.ImageSurface.create_from_png(io.BytesIO(pack.read(name)))
+            data, stride, edge = bytes(picture.get_data()), picture.get_stride(), (picture.get_width() - 160) // 2
+            return b"".join(data[(edge + y) * stride + edge * 4:(edge + y) * stride + (edge + 160) * 4:4] for y in range(160))
+        for before, after in (("wake", "split"), ("split", "turn"), ("turn", "turn"), ("turn", "melt"), ("melt", "back"), ("back", "wink"),
+                              ("wink", "glance"), ("glance", "wink"), ("doze", "sleep"), ("sleep", "sleep")):
+            a, b = middle(f"boot/{before}-{scenes[before] - 1}.png"), middle(f"boot/{after}-0.png")
+            self.assertLess(sum(abs(p - q) for p, q in zip(a, b)) / len(a), 6, f"{before} -> {after}")
 
     def test_lts_entry_is_never_written(self):
         script = (self.ROOT / ".local/bin/s10-splash").read_text()
@@ -542,7 +563,7 @@ class SoundTests(unittest.TestCase):
         script = Path(__file__).resolve().parents[1] / ".local/bin/s10-sound"
         with tempfile.TemporaryDirectory() as tmp:
             subprocess.run([sys.executable, str(script), "--make", tmp], check=True)
-            for name, limit in (("rise", .56), ("sleep", .51), ("hold", .23)):
+            for name, limit in (("rise", .46), ("sleep", .51), ("hold", .23)):
                 with wave.open(f"{tmp}/{name}.wav") as f:
                     data = array("h", f.readframes(f.getnframes()))
                 self.assertLess(max(map(abs, data)) / 32768, limit)

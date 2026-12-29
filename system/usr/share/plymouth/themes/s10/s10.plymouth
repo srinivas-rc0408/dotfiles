@@ -1,6 +1,6 @@
 [Plymouth Theme]
 Name=S10
-Description=A total eclipse: the sun travels around the rim while the laptop starts, and sets when it switches off
+Description=A drop of black chrome wakes up, splits and melts while the laptop starts; it falls asleep when it switches off
 ModuleName=script
 
 [script]

@@ -112,10 +112,13 @@ your wallpaper, so text behind it never shows through. If it is not running, `la
 
 ## Boot animation
 
-`s10-splash` installs a Plymouth theme, a total eclipse: a point of sun ignites on the rim of a black disc and travels
-around it with the real boot progress, daylight fills the corona behind it, and two eyes in the dark follow the light. On
-the first lock screen after start-up the ring glides over and becomes the clock (`s10-eclipse` draws both). At power off
-the sun runs back and sets. The pictures are drawn during installation (`draw-frames.py`). It builds the new start-up image next to the current one, checks it, and keeps the
+`s10-splash` installs a Plymouth theme: a drop of black chrome lands, opens the two eyes from the bar, splits into three
+that circle while the laptop starts, and melts back together near the end. On the first lock screen after start-up the
+drop opens to a ring and becomes the clock (`s10-drop`). At power off its eyes close and it shrinks to a breathing bead.
+Every picture is rendered beforehand with reflections and motion blur (`render.py` makes `frames.zip`; you only need it
+after changing the design), so Plymouth just plays them.
+
+It builds the new start-up image next to the current one, checks it, and keeps the
 old one. The LTS entry is never touched. `s10-splash --undo` goes back.
 
 `s10-btfix` stops the Bluetooth chip from auto-suspending and restarts it when its firmware fails to load
@@ -123,8 +126,8 @@ old one. The LTS entry is never touched. `s10-splash --undo` goes back.
 
 ## Sounds
 
-`s10-sound` makes three soft sounds from sine waves: a breath that opens into a chord with the eclipse on the first lock
-screen after start-up, a hum while you
+`s10-sound` makes three soft sounds from sine waves: a water drop and three quiet notes on the first lock screen
+after start-up, a hum while you
 hold a power button, and falling notes when the laptop goes to sleep or off. They follow your volume and mute.
 `s10-sound off` silences them, `s10-sound on` brings them back.
 

@@ -1,0 +1,74 @@
+#!/usr/bin/python3
+"""s10-drop — the first lock screen after start-up: the drop from the boot animation opens and becomes the clock.
+
+  0.0  the drop is there, looking at you, exactly as the boot animation left it
+  0.4  it opens to a ring; the eyes stay in the middle, look where the clock will be, and close
+  1.7  the ring glides there and the clock appears as it arrives
+
+The pictures come from frames.zip (made by render.py beside it). They hold brightness only and are painted as light,
+so the ring can cross the wallpaper without a black box around it.
+"""
+import zipfile
+from pathlib import Path
+
+import cairo
+
+PACK = Path(__file__).resolve().parents[2] / "system/usr/share/plymouth/themes/s10/frames.zip"
+FPS, SIDE, WHITE = 72, 500, (.965, .985, 1)
+START, MOVE, LAND, LENGTH = .22, 1.70, 2.56, 3.10      # the drop opens; the ring leaves; it touches down (s10-sound knows these)
+
+
+def smooth(t):
+    t = max(0., min(1., t))
+    return t * t * (3 - 2 * t)
+
+
+def glide(t):
+    """Slow start, slow landing; softer than smooth()."""
+    t = max(0., min(1., t))
+    return t * t * t * (t * (6 * t - 15) + 10)
+
+
+class Scene:
+    """paint(cr, t) draws the moment t over whatever is behind. `home` is where the clock is: (x, y), or None."""
+
+    def __init__(self, w, h, home=None):
+        self.cx, self.cy, self.home = w / 2, h / 2, home
+        self.pack = zipfile.ZipFile(PACK)
+        self.count = sum(name.startswith("lock/") for name in self.pack.namelist())
+        if not self.count:
+            raise ValueError("no pictures in frames.zip")
+        self.shown = self.picture = None
+
+    def aim(self, x, y, t):
+        """The clock's place right now. Once the ring is on its way it follows a change gently instead of jumping."""
+        if self.home and t > MOVE:
+            x, y = (old + (new - old) * .12 for old, new in zip(self.home, (x, y)))
+        self.home = x, y
+
+    def frame(self, n):
+        n = max(0, min(self.count - 1, n))
+        if n != self.shown:                             # one at a time, a fraction of a millisecond each: locking never waits
+            data = bytearray(self.pack.read(f"lock/open-{n}.raw"))
+            self.picture = cairo.ImageSurface.create_for_data(data, cairo.FORMAT_A8, SIDE, SIDE, SIDE)
+            self.shown = n
+        return self.picture
+
+    def paint(self, cr, t):
+        move = glide((t - MOVE) / 1.0)
+        bare = smooth((t - MOVE - .52) / .50)            # the clock appears only as the ring arrives
+        gone = smooth((t - LAND) / .50)
+        cr.set_source_rgba(0, 0, 0, 1 - bare)
+        cr.paint()
+        hx, hy = self.home or (self.cx, self.cy)
+        x, y = self.cx + (hx - self.cx) * move, self.cy + (hy - self.cy) * move
+        picture = self.frame(int((t - START) * FPS + .5))
+        cr.push_group()
+        cr.set_source_rgb(*WHITE)
+        cr.mask_surface(picture, x - SIDE / 2, y - SIDE / 2)
+        cr.pop_group_to_source()
+        cr.paint_with_alpha(smooth(t / .20) * (1 - gone))
+
+
+if __name__ == "__main__":
+    print(__doc__.strip())

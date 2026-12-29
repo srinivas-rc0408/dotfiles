@@ -572,13 +572,13 @@ class PasswordBar(Animated):
 
 # ---------------------------------------------------------------- one screen
 class Arrival(Gtk.Widget):
-    """The eclipse over the first lock after start-up; its ring flies over and becomes the clock. Decoration only:
+    """The drop over the first lock after start-up: it opens to a ring, glides over and becomes the clock. Decoration only:
     it takes no input, and any problem, or the first key you press, removes it. The lock underneath is complete."""
     __gtype_name__ = "S10Arrival"
 
     def __init__(self, root, dial):
         super().__init__(hexpand=True, vexpand=True)
-        loader = importlib.machinery.SourceFileLoader("s10_eclipse", str(Path(__file__).resolve().with_name("s10-eclipse")))
+        loader = importlib.machinery.SourceFileLoader("s10_drop", str(Path(__file__).resolve().with_name("s10-drop")))
         self.art = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
         loader.exec_module(self.art)
         self.root, self.dial, self.scene, self.began, self.t, self.landed = root, dial, None, None, 0., False
@@ -594,18 +594,18 @@ class Arrival(Gtk.Widget):
             root.remove_overlay(self)
         return False
 
-    def step(self, _w, _clock):
+    def step(self, _w, clock):
         if self.root is None:
             return False
         if self.get_width() < 10:
             return True
-        now = time.monotonic()
+        now = clock.get_frame_time() / 1e6             # the screen's own beat, so every picture stays equally long
         if self.began is None:                         # picture and sound start together
             self.began = now + .12                     # the player needs about this long to be heard
             subprocess.Popen(["/usr/bin/python3", str(Path(__file__).resolve().with_name("s10-sound")), "rise"], start_new_session=True,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.t = now - self.began
-        if self.t > 2.50 and not self.landed:          # the ring touches down: a wave runs through the clock's marks
+        if self.t > self.art.LAND and not self.landed:          # the ring touches down: a wave runs through the clock's marks
             self.landed = True
             self.dial.ripple()
         if self.t >= self.art.LENGTH:
@@ -617,9 +617,10 @@ class Arrival(Gtk.Widget):
         try:
             w, h = self.get_width(), self.get_height()
             if self.scene is None:
-                found, box = self.dial.compute_bounds(self)
-                home = (box.get_x() + box.get_width() / 2, box.get_y() + box.get_height() / 2) if found else None
-                self.scene = self.art.Scene(w, h, home)
+                self.scene = self.art.Scene(w, h)
+            found, box = self.dial.compute_bounds(self)     # every time: music or notifications can still move the clock
+            if found:
+                self.scene.aim(box.get_x() + box.get_width() / 2, box.get_y() + box.get_height() / 2, self.t)
             self.scene.paint(snap.append_cairo(rect(0, 0, w, h)), max(0., self.t))
         except Exception as error:                     # never let the decoration disturb the lock
             print("arrival:", repr(error), flush=True)

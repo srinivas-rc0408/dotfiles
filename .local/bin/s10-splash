@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# s10-splash — install the S10 boot animation (a total eclipse; the sun sets again at power off).
+# s10-splash — install the S10 boot animation (a drop of black chrome with two eyes).
 #   s10-splash            install or update
 #   s10-splash --undo     go back to the animation you had before
 #   s10-splash --status   show what is set, change nothing
@@ -74,12 +74,24 @@ fi
 
 [ -f "$SRC/s10.script" ] || die "theme files not found in $SRC"
 WORK=$(mktemp -d); trap 'rm -rf "$NEW" "$WORK"' EXIT
-"${S10_PY:-/usr/bin/python3}" -I "$SRC/draw-frames.py" "$WORK" && [ "$(ls "$WORK"/*.png | wc -l)" = 145 ] || die "could not draw the pictures (python-cairo missing?)"
+"${S10_PY:-/usr/bin/python3}" -I - "$SRC" "$WORK" <<'EOF' || die "the pictures in frames.zip are missing or damaged: nothing changed. Run: git -C ~/Linux-Customizations status"
+import re, sys, zipfile
+from pathlib import Path
+src, work = map(Path, sys.argv[1:])
+with zipfile.ZipFile(src / "frames.zip") as pack:            # reading a file also checks it
+    for name in pack.namelist():
+        if name.startswith("boot/"):
+            (work / Path(name).name).write_bytes(pack.read(name))
+for scene, count in re.findall(r'scene\("(\w+)", (\d+)\);', (src / "s10.script").read_text()):      # every picture the script will ask for
+    for n in range(int(count)):
+        assert (work / f"{scene}-{n}.png").exists(), f"{scene}-{n}"
+assert (work / "dot.png").exists()
+EOF
 now=$(plymouth-set-default-theme)
 [ "$now" = s10 ] || echo "$now" > "$KEEP/previous"
 rm -rf "$THEMES/s10"; mkdir -p "$THEMES"
 install -Dm644 -t "$THEMES/s10" "$SRC/s10.plymouth" "$SRC/s10.script" "$WORK"/*.png
-ok "animation drawn and copied"
+ok "animation copied"
 plymouth-set-default-theme s10
 if ! ( rebuild s10 ); then                           # keep the setting and the image in step
   [ "$now" = s10 ] || plymouth-set-default-theme "$now"
