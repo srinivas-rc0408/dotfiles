@@ -1,12 +1,10 @@
 #!/bin/sh
-P=/tmp/s10-clock-last
-PID=$(cat /tmp/s10-clockd.pid 2>/dev/null)
-now=$(date +%s%N)
-last=$(cat "$P" 2>/dev/null || echo 0)
+# s10-clock — a click on the clock pill: one shows the date for 10 seconds, two open the dashboard.
+RUN="${XDG_RUNTIME_DIR:-/tmp}"
+now=$(date +%s%N) last=$(cat "$RUN/s10-clock-last" 2>/dev/null || echo 0)
 if [ $(( (now - last) / 1000000 )) -lt 450 ]; then
-  rm -f "$P"
-  kill -USR2 "$PID" 2>/dev/null
+  rm -f "$RUN/s10-clock-last"
   exec "$HOME/.local/bin/s10-dash-toggle"
 fi
-echo "$now" > "$P"
-kill -USR1 "$PID" 2>/dev/null
+echo "$now" > "$RUN/s10-clock-last"
+pid=$(cat "$RUN/s10-eyes.pid" 2>/dev/null) && grep -q s10-eyes "/proc/$pid/cmdline" 2>/dev/null && kill -USR1 "$pid"

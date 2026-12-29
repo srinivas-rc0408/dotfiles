@@ -622,9 +622,42 @@ class MediaAndVolumeTests(unittest.TestCase):
 
     def test_every_clock_shows_12_hours(self):
         import re
-        for name in ("s10-clockd", "s10-dash", "s10-lock-ui", "s10-powerscreen", "s10-panels", "s10-launchpad"):
+        for name in ("s10-clockd", "s10-eyes", "s10-dash", "s10-lock-ui", "s10-powerscreen", "s10-panels", "s10-launchpad"):
             self.assertIsNone(re.search(r"strftime\([^)]*%H", (self.BIN / name).read_text()), name)
         self.assertIn('"hours24": False', (self.BIN / "s10-widgets").read_text())
+
+
+class ClockPillTests(unittest.TestCase):
+    BIN = Path(__file__).resolve().parents[1] / ".local/bin"
+
+    def turns(self):
+        text = (self.BIN / "s10-eyes").read_text()
+        space = {"IDLE": 2.0}
+        exec(text[text.index("OUT, IN ="):text.index('turns = Turns(')], space)
+        return space["Turns"]
+
+    def test_eyes_and_time_never_overlap(self):
+        """Whatever comes in, however uneven the frames: what is shown changes only while nothing is visible."""
+        import random
+        chance, turns = random.Random(7), self.turns()("eye")
+        want, seen = "eye", set()
+        for _ in range(20000):
+            if chance.random() < .06:
+                want = chance.choice(("eye", "time", "date"))
+            before, part = turns.shown, turns.part
+            dt = chance.choice((.002, .007, .016, .05))
+            turns.step(want, dt)
+            if turns.shown != before:
+                self.assertEqual(turns.part, 0)
+                self.assertLessEqual(part, .05 / .13 + .001)
+            seen.add(turns.shown)
+        self.assertEqual(seen, {"eye", "time", "date"})
+
+    def test_who_is_wanted(self):
+        t = self.turns()("eye")
+        self.assertEqual([t.wanted(10, 9, 0), t.wanted(10, 7, 0), t.wanted(10, 7, 8)], ["eye", "time", "date"])
+        t.click(10)
+        self.assertEqual([t.wanted(10.1, 10.05, 0), t.wanted(19, 18.9, 0), t.wanted(21, 9.9, 0), t.wanted(21, 20.9, 0)], ["date", "date", "time", "eye"])
 
 
 class QuietBootTests(unittest.TestCase):

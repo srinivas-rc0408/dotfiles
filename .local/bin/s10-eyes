@@ -1,13 +1,16 @@
 #!/usr/bin/python3
 """
-s10-eyes — drawn eyes that sit on the waybar clock pill and watch the pointer.
+s10-eyes — everything you see on the clock pill: the eyes, the time and the date.
 
-* Fade/scale in when the pointer moves, fade out after 2 s of stillness.
-* Each eye aims at the pointer independently (natural convergence).
-* Iris + pupil + glint + lid shadow, eased motion, random blinks.
-* Click-through: the pill underneath still receives every click.
+  pointer moving         the eyes, watching it
+  still for 2 seconds    the time; the date for 3 of every 10 seconds
+  one click              the date for 10 seconds       (s10-clock sends the clicks)
+  two clicks             the dashboard
 
-Tuning:  s10-eyes [--y 8] [--h 34] [--w 150]
+One program draws all three, one at a time: the old one leaves completely before the next one comes, so they can never
+overlap. waybar only provides the empty pill below, always the same width (s10-clockd). Clicks go through to it.
+
+Tuning:  s10-eyes [--y 8] [--h 34] [--w 142]
 """
 import os, sys
 LIB = "/usr/lib/libgtk4-layer-shell.so"
@@ -16,18 +19,19 @@ if "S10_EYES_PRELOADED" not in os.environ and os.path.exists(LIB):
     os.environ["S10_EYES_PRELOADED"] = "1"
     os.execv(sys.executable, [sys.executable] + sys.argv)
 
-import json, math, random, select, subprocess, threading, time
+import json, math, random, select, signal, subprocess, threading, time
 import cairo, gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gtk4LayerShell", "1.0")
-from gi.repository import Gtk, Gdk, GLib, Gtk4LayerShell as LS
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import Gtk, Gdk, GLib, Gtk4LayerShell as LS, Pango, PangoCairo
 
 def arg(name, default):
     if name in sys.argv:
         return int(sys.argv[sys.argv.index(name) + 1])
     return default
 
-TOP, HEIGHT, WIDTH = arg("--y", 8), arg("--h", 34), arg("--w", 80)
+TOP, HEIGHT, WIDTH = arg("--y", 8), arg("--h", 34), arg("--w", 142)
 IDLE = 2.0
 
 # ---- screen (logical) --------------------------------------------------------
@@ -94,7 +98,37 @@ threading.Thread(target=track, daemon=True).start()
 # ---- drawing: minimal "robot" eyes -------------------------------------------
 EW, EH, ER, GAP = 10.0, 15.0, 4.6, 9.5      # eye width/height/corner radius, half-gap
 BOOT = time.monotonic()
-MODE = {"v": "clock"}
+PID = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "s10-eyes.pid")
+FONT = "JetBrainsMono Nerd Font, JetBrains Mono, monospace"
+OUT, IN = 0.13, 0.22                        # seconds to leave and to arrive
+
+
+class Turns:
+    """Who is on the pill. `shown` is the only thing drawn; it changes only while nothing is visible."""
+    def __init__(self, first):
+        self.shown, self.part, self.idle_from, self.date_until = first, 0.0, 0.0, 0.0
+
+    def wanted(self, now, moved, wall):
+        if now < self.date_until: return "date"
+        if moved > self.idle_from and now - moved < IDLE: return "eye"
+        return "date" if int(wall) % 10 >= 7 else "time"
+
+    def click(self, now):
+        self.date_until, self.idle_from = now + 10, now
+
+    def step(self, want, dt):
+        """Moves on by dt seconds. True while something is still changing."""
+        if want != self.shown:
+            self.part = max(0.0, self.part - dt / OUT)
+            if self.part == 0: self.shown = want
+            return True
+        if self.part < 1:
+            self.part = min(1.0, self.part + dt / IN)
+            return True
+        return False
+
+
+turns = Turns("eye")
 
 def rrect(cr, x, y, w, h, r):
     r = min(r, w / 2, h / 2)
@@ -107,7 +141,6 @@ def rrect(cr, x, y, w, h, r):
 
 class Eyes:
     def __init__(self):
-        self.vis = 0.0
         self.g = [0.0, 0.0]          # eased gaze, -1..1
         self.gv = [0.0, 0.0]         # gaze velocity (spring)
         self.blink_at = time.monotonic() + random.uniform(3, 6)
@@ -128,11 +161,6 @@ class Eyes:
             self.blink_t = now
         with lk:
             px, py = ptr["x"], ptr["y"]
-        clock_mode = MODE["v"]
-        # the clock daemon owns the decision, so eyes and text never overlap
-        target = 1.0 if (in_intro or clock_mode == "eye") else 0.0
-        self.vis += (target - self.vis) * (0.16 if target else 0.22)
-        if abs(self.vis - target) < 0.004: self.vis = target
         if intro:
             tx, ty = intro
         else:
@@ -144,9 +172,8 @@ class Eyes:
             a = (tv - self.g[i]) * 0.22 - self.gv[i] * 0.55
             self.gv[i] += a
             self.g[i] += self.gv[i]
-        if self.blink_t < 0 and now >= self.blink_at and self.vis > 0.95:
+        if self.blink_t < 0 and now >= self.blink_at and turns.part >= 1:
             self.blink_t = now
-        return self.vis > 0 or target > 0
 
     def lid(self, now):
         if self.blink_t < 0: return 1.0
@@ -158,8 +185,7 @@ class Eyes:
         return 1.0 - 0.88 * math.sin(math.pi * p)
 
     def draw(self, cr, w, h, now):
-        if self.vis <= 0: return
-        e = 1 - (1 - self.vis) ** 3
+        e = 1 - (1 - turns.part) ** 3
         lid = self.lid(now)
         gx, gy = self.g
         cr.translate(w / 2 + gx * 5.5, h / 2 + gy * 2.6)
@@ -185,6 +211,50 @@ class Eyes:
 
 eyes = Eyes()
 
+
+def draw_text(cr, w, h, kind):
+    """A small clock that shows the real time (or a calendar page), and the words next to it."""
+    t, a = time.localtime(), turns.part * turns.part * (3 - 2 * turns.part)
+    date = kind == "date"
+    words = time.strftime("%a %-d %b", t) if date else time.strftime("%-I:%M %p", t)
+    layout = PangoCairo.create_layout(cr)
+    font = Pango.FontDescription(FONT)
+    font.set_absolute_size(13 * Pango.SCALE)
+    font.set_weight(Pango.Weight.MEDIUM if date else Pango.Weight.BOLD)
+    layout.set_font_description(font)
+    layout.set_text(words, -1)
+    tw, th = layout.get_pixel_size()
+    x, y, rise = (w - tw - 21) / 2, h / 2, 2.5 * (1 - a)
+    shade = 0.82 if date else 1.0
+    cr.translate(0, rise)
+    cr.set_source_rgba(1, 1, 1, shade * a)
+    cr.set_line_width(1.5)
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    if date:
+        rrect(cr, x + 0.75, y - 5.25, 11.5, 11, 2.6)
+        cr.stroke()
+        cr.move_to(x + 1.5, y - 1.9); cr.line_to(x + 11.5, y - 1.9)
+        cr.move_to(x + 4, y - 6.6); cr.line_to(x + 4, y - 4.6)
+        cr.move_to(x + 9, y - 6.6); cr.line_to(x + 9, y - 4.6)
+        cr.stroke()
+    else:
+        cx = x + 6.5
+        cr.arc(cx, y, 5.9, 0, 2 * math.pi)
+        cr.stroke()
+        for turn, reach in (((t.tm_hour % 12 + t.tm_min / 60) / 12, 2.5), (t.tm_min / 60, 3.8)):
+            cr.move_to(cx, y)
+            cr.line_to(cx + reach * math.sin(turn * 2 * math.pi), y - reach * math.cos(turn * 2 * math.pi))
+        cr.stroke()
+    cr.move_to(x + 21, y - th / 2)
+    PangoCairo.show_layout(cr, layout)
+
+
+def draw(cr, w, h, now):
+    if turns.part <= 0: return
+    if turns.shown == "eye": eyes.draw(cr, w, h, now)
+    else: draw_text(cr, w, h, turns.shown)
+
+
 def on_activate(app):
     win = Gtk.Window(application=app)
     win.set_decorated(False)
@@ -203,7 +273,7 @@ def on_activate(app):
                                               Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
     area = Gtk.DrawingArea()
     area.set_content_width(WIDTH); area.set_content_height(HEIGHT)
-    area.set_draw_func(lambda a, cr, w, h: eyes.draw(cr, w, h, time.monotonic()))
+    area.set_draw_func(lambda a, cr, w, h: draw(cr, w, h, time.monotonic()))
     win.set_child(area)
 
     def passthrough(*_):
@@ -211,26 +281,41 @@ def on_activate(app):
         if surf: surf.set_input_region(cairo.Region())
     win.connect("realize", passthrough)
 
-    running = {"id": 0}
+    running = {"id": 0, "last": 0.0, "minute": -1}
+    def want(now):
+        if now - BOOT < 2.6: return "eye"             # waking up: a look left and right
+        with lk: moved = ptr["t"]
+        return turns.wanted(now, moved, time.time())
     def tick(widget, clock):
-        alive = eyes.step(time.monotonic())
-        if alive:
-            area.queue_draw()
-            return GLib.SOURCE_CONTINUE
+        now = time.monotonic()
+        dt, running["last"] = min(now - running["last"], 0.05), now
+        eyes.step(now)
+        moving = turns.step(want(now), dt)
         area.queue_draw()
-        running["id"] = 0                  # fully hidden: stop the frame clock (0% CPU)
+        if moving or turns.shown == "eye":
+            return GLib.SOURCE_CONTINUE
+        running["id"] = 0                  # the time stands still: stop the frame clock (0% CPU)
         return GLib.SOURCE_REMOVE
-    def watch():                           # 10 Hz, cheap: wake the frame clock when needed
-        try:
-            MODE["v"] = open("/tmp/s10-clock-mode").read().strip()
-        except OSError:
-            MODE["v"] = "clock"
-        need = MODE["v"] == "eye" or eyes.vis > 0 or time.monotonic() - BOOT < 2.8
-        if need and not running["id"]:
+    def watch():                           # 10 Hz, cheap: wake the frame clock when something should change
+        now, minute = time.monotonic(), time.localtime().tm_min
+        if not running["id"] and (want(now) != turns.shown or turns.part < 1):
+            running["last"] = now
             running["id"] = area.add_tick_callback(tick)
+        if minute != running["minute"]:
+            running["minute"] = minute
+            area.queue_draw()
         return GLib.SOURCE_CONTINUE
-    GLib.timeout_add(100, watch)
-    watch()
+    def clicked():
+        turns.click(time.monotonic())
+        watch()
+        return GLib.SOURCE_CONTINUE
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, clicked)
+    with open(PID, "w") as f: f.write(str(os.getpid()))          # s10-clockd: the pill is taken care of
+    def begin():
+        GLib.timeout_add(100, watch)
+        watch()
+        return GLib.SOURCE_REMOVE
+    GLib.timeout_add(350, begin)           # by now waybar shows the empty pill
     win.present()
     passthrough()
 
