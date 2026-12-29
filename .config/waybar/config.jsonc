@@ -84,9 +84,14 @@
     }
   },
   "backlight": {
-    "format": "󰃠 {percent}%",
-    "on-scroll-up": "brightnessctl set 5%+",
-    "on-scroll-down": "brightnessctl set 5%-"
+    "device": "intel_backlight",
+    "format": "{icon} {percent}%",
+    "format-icons": ["󰃝", "󰃞", "󰃟", "󰃠"],
+    "tooltip-format": "Brightness {percent}%\nscroll: adjust · click: presets",
+    "on-click": "~/.local/bin/s10-bright menu",
+    "on-scroll-up": "~/.local/bin/s10-bright up 2",
+    "on-scroll-down": "~/.local/bin/s10-bright down 2",
+    "smooth-scrolling-threshold": 1
   },
   "pulseaudio": {
     "on-scroll-up": "~/.local/bin/s10-vol --output-volume +2 --max-volume 150",

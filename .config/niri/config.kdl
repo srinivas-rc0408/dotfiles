@@ -474,8 +474,8 @@ binds {
     XF86AudioLowerVolume  allow-when-locked=true { spawn "~/.local/bin/s10-vol" "--output-volume" "-3"; }
     XF86AudioMute         allow-when-locked=true { spawn "swayosd-client" "--output-volume" "mute-toggle"; }
     XF86AudioMicMute      allow-when-locked=true { spawn "swayosd-client" "--input-volume" "mute-toggle"; }
-    XF86MonBrightnessUp   allow-when-locked=true { spawn "swayosd-client" "--brightness" "+5"; }
-    XF86MonBrightnessDown allow-when-locked=true { spawn "swayosd-client" "--brightness" "-5"; }
+    XF86MonBrightnessUp   allow-when-locked=true { spawn "~/.local/bin/s10-bright" "up"; }
+    XF86MonBrightnessDown allow-when-locked=true { spawn "~/.local/bin/s10-bright" "down"; }
     XF86AudioPlay allow-when-locked=true { spawn-sh "playerctl play-pause"; }
     XF86AudioStop allow-when-locked=true { spawn-sh "playerctl stop"; }
     XF86AudioPrev allow-when-locked=true { spawn-sh "playerctl previous"; }

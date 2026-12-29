@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# s10-bright — screen brightness for the panel that is actually lit.
+#   s10-bright up|down [step]   Fn keys / bar scroll (default 5%), with the on-screen bar
+#   s10-bright set <percent>
+#   s10-bright menu             glass picker (click the brightness item on the bar)
+# Dual-GPU laptops expose several backlight devices; the first one is not always the panel.
+# intel_backlight drives this panel, so it is preferred; otherwise the device with the
+# largest range wins. Never goes below 1% (a black screen looks like a crash).
+set -u
+pick() {
+  [ -d /sys/class/backlight/intel_backlight ] && { echo intel_backlight; return; }
+  for d in /sys/class/backlight/*; do echo "$(cat "$d/max_brightness") $(basename "$d")"; done | sort -rn | awk 'NR==1{print $2}'
+}
+DEV=$(pick)
+[ -n "$DEV" ] || { notify-send -a Brightness "No backlight device found"; exit 1; }
+pct() { brightnessctl -d "$DEV" -m info | awk -F, '{gsub("%","",$4); print $4}'; }
+osd() {
+  local p; p=$(pct)
+  swayosd-client --custom-progress "$(awk -v p="$p" 'BEGIN{printf "%.2f", p/100}')" \
+    --custom-icon display-brightness-symbolic >/dev/null 2>&1 \
+    || notify-send -a Brightness -h int:value:"$p" -h string:x-canonical-private-synchronous:bright "Brightness $p%"
+}
+apply() { local v=$1; [ "$v" -lt 1 ] && v=1; [ "$v" -gt 100 ] && v=100; brightnessctl -q -d "$DEV" set "$v%"; osd; }
+case "${1:-}" in
+  up)   v=$(( $(pct) + ${2:-5} )); [ $v -gt 100 ] && v=100; apply "$v" ;;
+  down) v=$(( $(pct) - ${2:-5} )); apply "$v" ;;
+  set)  apply "${2:?percent}" ;;
+  menu)
+    cur=$(pct); rows=""
+    for v in 100 85 70 55 40 25 10 1; do
+      if   [ "$v" -ge 70 ]; then ic="󰃠"; elif [ "$v" -ge 40 ]; then ic="󰃟"; elif [ "$v" -ge 10 ]; then ic="󰃞"; else ic="󰃝"; fi
+      label="$ic   $v%"; [ "$v" = 1 ] && label="$ic   Minimum"
+      rows+="$label\n"
+    done
+    choice=$(printf "$rows" | rofi -dmenu -i -p "󰃠  $cur%" -theme ~/.config/rofi/menu.rasi \
+             -me-select-entry '' -me-accept-entry MousePrimary -click-to-exit -hover-select)
+    [ -z "$choice" ] && exit 0
+    v=$(printf '%s' "$choice" | grep -oE '[0-9]+'); [ -z "$v" ] && v=1
+    apply "$v" ;;
+  *) echo "usage: s10-bright up|down [step] | set <percent> | menu"; exit 2 ;;
+esac
