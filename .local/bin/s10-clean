@@ -9,7 +9,7 @@
 set -u
 REPO=${S10_REPO:-$HOME/Linux-Customizations} DOWN=${S10_DOWNLOADS:-$HOME/Downloads}
 B=$'\e[1m' D=$'\e[2m' N=$'\e[0m'
-size() { du -scb -- "$@" 2>/dev/null | awk 'END { print $1 + 0 }'; }
+size() { du -sc -B1 -- "$@" 2>/dev/null | awk 'END { print $1 + 0 }'; }
 human() { numfmt --to=iec --suffix=B --format=%.1f "$1"; }
 row()  { [ "$2" -gt 0 ] && printf '  %9s  %s\n' "$(human "$2")" "$1"; total=$((total + $2)); }
 total=0
@@ -31,7 +31,7 @@ while IFS= read -r -d '' info; do
   trash+=("$info"); [ -e "$HOME/.local/share/Trash/files/$name" ] && trash+=("$HOME/.local/share/Trash/files/$name")
 done < <(find "$HOME/.local/share/Trash/info" -name '*.trashinfo' -mtime +6 -print0 2>/dev/null)
 packages=$(paccache -dvk1 2>/dev/null | grep -oE 'disk space saved: .*' | sed 's/.*: //; s/ //; s/iB//' | numfmt --from=iec 2>/dev/null || echo 0)
-dumps=$(sudo -n du -sb /var/lib/systemd/coredump 2>/dev/null | cut -f1)
+dumps=$(sudo -n du -s -B1 /var/lib/systemd/coredump 2>/dev/null | cut -f1)
 logs=$(journalctl --disk-usage 2>/dev/null | grep -oE '[0-9.]+[KMGT]' | head -1 | numfmt --from=iec 2>/dev/null || echo 0)
 logs=$(( logs > 209715200 ? logs - 209715200 : 0 ))
 
@@ -49,7 +49,7 @@ echo "${B}Your own big ones${N} ${D}(never touched: delete what you no longer ne
 { find "$HOME" -mindepth 1 -maxdepth 1 -type d ! -name .cache ! -name Downloads -print0
   find "$DOWN" -mindepth 1 -maxdepth 1 -print0
   find "$HOME"/.cache -mindepth 1 -maxdepth 1 -print0
-} 2>/dev/null | xargs -0r du -sb -- 2>/dev/null | sort -rn | awk '$1 > 300000000' | head -20 |
+} 2>/dev/null | xargs -0r du -s -B1 -- 2>/dev/null | sort -rn | awk '$1 > 300000000' | head -20 |
   while IFS=$'\t' read -r bytes path; do printf '  %9s  %s\n' "$(human "$bytes")" "${path/#$HOME/\~}"; done
 orphans=$(pacman -Qdtq 2>/dev/null | tr '\n' ' ')
 [ -n "$orphans" ] && printf '\n%s\n  %s\n' "${B}Packages nothing needs any more${N} ${D}(remove: sudo pacman -Rns NAME)${N}" "$orphans"
