@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# s10-btfix — make Bluetooth start every time, and let the panel's "Restart Bluetooth" button work.
+#   s10-btfix            install (asks for your password once)
+#   s10-btfix --status   show what the chip is doing, changes nothing
+#   s10-btfix --undo     remove everything this installs
+#
+# Installs
+#   /etc/modprobe.d/s10-bluetooth.conf           the USB Bluetooth chip never auto-suspends (a common
+#                                                reason for missing devices and dropped connections)
+#   /usr/local/bin/s10-bt-recover                restarts the chip, but only if no controller is working
+#   /etc/systemd/system/s10-bt-recover.service   runs that after boot, after sleep, and from the panel
+#   /etc/polkit-1/rules.d/49-s10-bluetooth.rules you, at this laptop, may start that one service
+set -euo pipefail
+CONF=/etc/modprobe.d/s10-bluetooth.conf BIN=/usr/local/bin/s10-bt-recover
+UNIT=/etc/systemd/system/s10-bt-recover.service RULE=/etc/polkit-1/rules.d/49-s10-bluetooth.rules
+
+if [ "${1:-}" = --status ]; then
+  echo "controllers:"; timeout 5 bluetoothctl list || echo "  none working"
+  echo "service:     $(systemctl is-active bluetooth)  (at boot: $(systemctl is-enabled bluetooth 2>/dev/null))"
+  echo "blocked:     $(rfkill -rno TYPE,SOFT,HARD | awk '$1=="bluetooth"{print "soft="$2" hard="$3}' | paste -sd' ')"
+  echo "autosuspend: $(cat /sys/module/btusb/parameters/enable_autosuspend 2>/dev/null || echo 'btusb not loaded')"
+  echo "kernel, this boot:"; journalctl -k -b --no-pager -o cat | grep -iE 'bluetooth|btusb|hci[0-9]' | tail -12 || true
+  exit 0
+fi
+[ "$(id -u)" = 0 ] || exec sudo "$(readlink -f "$0")" "$@"
+if [ "${1:-}" = --undo ]; then
+  systemctl disable --now s10-bt-recover.service 2>/dev/null || true
+  rm -f "$CONF" "$BIN" "$UNIT" "$RULE"; systemctl daemon-reload
+  echo "Removed. Restart to go back to the default behaviour."; exit 0
+fi
+ME=${SUDO_USER:?run this as your normal user, it asks for sudo itself}
+
+printf '%s\n' '# s10-btfix: keep the Bluetooth chip awake' 'options btusb enable_autosuspend=0' > "$CONF"
+
+cat > "$BIN" <<'EOF'
+#!/bin/sh
+# Installed by s10-btfix. Does nothing when a Bluetooth controller already works.
+working() { timeout 4 bluetoothctl list 2>/dev/null | grep -q Controller; }
+i=0; while [ $i -lt 6 ]; do working && exit 0; sleep 1; i=$((i + 1)); done
+echo "no working controller: restarting the chip"
+rfkill unblock bluetooth
+systemctl stop bluetooth
+modprobe -r btusb; sleep 1
+for dev in /sys/bus/usb/devices/*; do                 # Bluetooth = class e0, subclass 01, protocol 01
+  [ -f "$dev/authorized" ] || continue
+  grep -qs e0 "$dev"/*:*/bInterfaceClass || continue
+  ls -d "$dev"/*:*/net >/dev/null 2>&1 && continue    # a combined Wi-Fi adapter: do not cut Wi-Fi off
+  echo 0 > "$dev/authorized"; sleep 1; echo 1 > "$dev/authorized"
+done
+modprobe btusb; sleep 3
+systemctl start bluetooth; sleep 1
+working && echo "chip is back" || { echo "still no controller: shut down fully (not restart), wait 10 s, start again"; exit 1; }
+EOF
+chmod 755 "$BIN"
+
+cat > "$UNIT" <<'EOF'
+[Unit]
+Description=Restart the Bluetooth chip if it did not start
+After=bluetooth.service suspend.target hibernate.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/s10-bt-recover
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target suspend.target hibernate.target
+EOF
+
+cat > "$RULE" <<EOF
+// s10-btfix: $ME, sitting at this laptop, may start this one service without a password.
+polkit.addRule(function(action, subject) {
+  if (action.id == "org.freedesktop.systemd1.manage-units" && action.lookup("unit") == "s10-bt-recover.service" &&
+      action.lookup("verb") == "start" && subject.user == "$ME" && subject.local && subject.active) {
+    return polkit.Result.YES;
+  }
+});
+EOF
+systemctl daemon-reload
+systemctl enable bluetooth.service >/dev/null 2>&1
+systemctl enable s10-bt-recover.service >/dev/null 2>&1
+echo "  ✓ installed: chip stays awake, and is restarted if it ever fails to start"
+echo "Checking it now (up to a minute)…"
+if systemctl start s10-bt-recover.service; then echo "  ✓ a controller is working"
+else echo "  ✗ the chip still does not answer. Details: s10-btfix --status"; fi
+echo "The no-suspend setting starts at the next boot."

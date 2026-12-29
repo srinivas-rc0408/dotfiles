@@ -1,46 +1,106 @@
-* { font-family: "JetBrainsMono Nerd Font"; font-size: 13px; }
-.notification-row { outline: none; }
-.notification {
-  background: rgba(20,18,45,0.92);
-  border: 1px solid rgba(245,230,168,0.35);
-  border-radius: 16px;
-  margin: 6px;
-  padding: 10px;
-  transition: all 0.25s ease;
+/* S10 notifications — solid cards that match the bar panels (s10-panels).
+ * swaync slides each card in from the right and closes the gap; this file adds the look, a soft
+ * settle, and the thin line that runs out with the time left. Times match config.json:
+ * normal 6 s, low 4 s, critical stays until dismissed. */
+:root {
+  --cc-bg: rgb(15, 15, 19);
+  --noti-border-color: rgba(255, 255, 255, 0.11);
+  --noti-bg: 15, 15, 19;
+  --noti-bg-alpha: 1;
+  --noti-bg-darker: rgb(24, 24, 29);
+  --noti-bg-hover: rgb(27, 27, 33);
+  --noti-bg-focus: transparent;
+  --noti-close-bg: rgb(52, 52, 60);
+  --noti-close-bg-hover: rgb(84, 84, 94);
+  --text-color: #f1f1f4;
+  --text-color-disabled: #82828c;
+  --bg-selected: #ffffff;
+  --notification-icon-size: 40px;
+  --notification-app-icon-size: 18px;
+  --notification-group-icon-size: 20px;
+  --border-radius: 18px;
+  --notification-shadow: none;
+  --font-size-body: 13px;
+  --font-size-summary: 14px;
+  --hover-tranistion: background 180ms ease;
+  --hover-transition: background 180ms ease;
 }
-.notification:hover { border-color: #f5e6a8; }
-.summary { color: #f5e6a8; font-weight: bold; }
-.body { color: #e8e4ff; }
-.control-center {
-  background: rgba(14,12,32,0.92);
-  border: 1px solid rgba(245,230,168,0.3);
-  border-radius: 20px;
-  margin: 10px;
-}
-.widget-title { color: #f5e6a8; font-size: 16px; }
-.widget-title > button { background: #2a2650; color: #f5e6a8; border-radius: 10px; }
-.widget-dnd > switch { background: #2a2650; border-radius: 12px; }
-.widget-dnd > switch:checked { background: #f5e6a8; }
+* { font-family: "Inter", sans-serif; }
 
+@keyframes settle { from { opacity: 0; transform: translateX(26px) scale(0.96); } to { opacity: 1; transform: none; } }
+@keyframes life { from { background-size: 100% 2px; } to { background-size: 0% 2px; } }
+
+.notification-row { background: none; outline: none; }
+.notification-row:focus { background: none; }
+.notification-row .notification-background { padding: 5px 12px; }
 .notification-row .notification-background .notification {
-  background: rgba(12,12,14,0.85);
-  border: 1px solid rgba(255,255,255,0.10);
-  border-radius: 14px;
-
-  padding: 10px;
+  background-color: rgb(15, 15, 19);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  border-radius: 18px;
+  padding: 0;
+  color: #f1f1f4;
+  transition: background-color 180ms ease, border-color 180ms ease;
 }
-.notification .summary { color: #ffffff; font-weight: 700; }
-.notification .body { color: rgba(255,255,255,0.72); }
-.notification-action { background: rgba(255,255,255,0.08); border-radius: 10px; color: #e8e8e8; border: none; }
-.notification-action:hover { background: rgba(255,255,255,0.16); }
+.notification-row .notification-background .notification:hover { background-color: rgb(24, 24, 29); border-color: rgba(255, 255, 255, 0.2); }
+.notification-row .notification-background .notification.critical { border-color: rgba(255, 115, 115, 0.55); }
 
-.control-center { background: rgba(12,12,14,0.88); border: 1px solid rgba(255,255,255,0.10); border-radius: 18px; }
-.widget-title > label { color: #ffffff; font-weight: 700; }
-.widget-title > button { background: rgba(255,255,255,0.08); color: #e8e8e8; border: none; border-radius: 10px; }
-.widget-title > button:hover { background: rgba(255,255,255,0.16); }
-.widget-dnd > label { color: #e8e8e8; }
-.widget-dnd > switch { background: rgba(255,255,255,0.12); border: none; border-radius: 999px; }
-.widget-dnd > switch:checked { background: #ffffff; }
-.widget-dnd > switch slider { background: #e8e8e8; border-radius: 999px; }
-.widget-dnd > switch:checked slider { background: #0c0c0e; }
-.control-center-list-placeholder { color: rgba(255,255,255,0.45); }
+.floating-notifications .notification-row .notification-background .notification {
+  background-image: linear-gradient(rgba(255, 255, 255, 0.55), rgba(255, 255, 255, 0.55));
+  background-repeat: no-repeat;
+  background-position: left bottom;
+  background-size: 0% 2px;
+  animation: settle 420ms cubic-bezier(0.22, 1, 0.36, 1), life 6s linear;
+}
+.floating-notifications .notification-row .notification-background .notification.low { animation: settle 420ms cubic-bezier(0.22, 1, 0.36, 1), life 4s linear; }
+.floating-notifications .notification-row .notification-background .notification.critical,
+.floating-notifications .notification-row .notification-background .notification:hover { animation: none; }
+
+.notification .notification-default-action { padding: 13px 15px; background: none; border: none; box-shadow: none; border-radius: 18px; }
+.notification .notification-default-action:hover { background: none; }
+.notification .notification-content .image { border-radius: 11px; margin: 0 12px 0 0; }
+.notification .notification-content .app-icon { margin: 0 8px 0 0; }
+.notification .notification-content .text-box .summary { font-size: 14px; font-weight: 650; color: #f6f6f8; }
+.notification .notification-content .text-box .time { font-size: 11px; font-weight: 500; color: #82828c; margin-right: 26px; }
+.notification .notification-content .text-box .body { font-size: 13px; color: #b4b4bd; margin-top: 2px; }
+.notification .notification-content .body-image { border-radius: 12px; margin-top: 10px; background: none; }
+.notification progressbar { margin-top: 10px; }
+progressbar trough { min-height: 4px; border-radius: 4px; background: rgba(255, 255, 255, 0.12); border: none; }
+progressbar progress { min-height: 4px; border-radius: 4px; background: #ffffff; border: none; }
+
+.notification .notification-alt-actions { padding: 0 11px 11px 11px; background: none; }
+.notification .notification-action { margin: 4px; padding: 0; background: none; }
+.notification .notification-action > button { background: rgba(255, 255, 255, 0.08); color: #f1f1f4; border: none; box-shadow: none; border-radius: 11px;
+  padding: 7px 10px; font-size: 12px; font-weight: 600; transition: background-color 160ms ease; }
+.notification .notification-action > button:hover { background: rgba(255, 255, 255, 0.17); }
+
+.close-button { background: rgb(52, 52, 60); color: #f1f1f4; border: none; box-shadow: none; border-radius: 99px; min-width: 22px; min-height: 22px;
+  margin: 10px 18px 0 0; padding: 0; transition: background-color 160ms ease; }
+.close-button:hover { background: rgb(84, 84, 94); }
+
+/* ---- notification centre */
+@keyframes drop { from { opacity: 0; transform: translateY(-12px) scale(0.97); } to { opacity: 1; transform: none; } }
+.control-center { background: rgb(15, 15, 19); border: 1px solid rgba(255, 255, 255, 0.11); border-radius: 24px; padding: 8px 4px; color: #f1f1f4;
+  animation: drop 260ms cubic-bezier(0.22, 1, 0.36, 1); }
+.control-center .control-center-list { background: transparent; }
+.control-center .notification-row .notification-background .notification { background-color: rgb(24, 24, 29); border-color: rgba(255, 255, 255, 0.07); }
+.control-center .notification-row .notification-background .notification:hover { background-color: rgb(33, 33, 39); }
+.control-center-list-placeholder { color: #82828c; opacity: 1; font-size: 13px; }
+.notification-group .notification-group-headers { color: #b4b4bd; font-size: 12px; margin: 0 16px; }
+.notification-group .notification-group-buttons { margin: 0 16px; }
+.notification-group-buttons button { background: rgba(255, 255, 255, 0.08); color: #f1f1f4; border: none; box-shadow: none; border-radius: 99px; }
+.notification-group-buttons button:hover { background: rgba(255, 255, 255, 0.17); }
+
+.widget { margin: 4px 12px; padding: 6px 4px; background: none; }
+.widget-title > label { font-size: 17px; font-weight: 700; color: #f6f6f8; }
+.widget-title > button { background: rgba(255, 255, 255, 0.08); color: #f1f1f4; border: none; box-shadow: none; border-radius: 11px; padding: 6px 12px;
+  font-size: 12px; font-weight: 600; transition: background-color 160ms ease; }
+.widget-title > button:hover { background: rgba(255, 255, 255, 0.17); }
+.widget-dnd > label { font-size: 13px; font-weight: 500; color: #d6d6dc; }
+.widget-dnd > switch { background: rgba(255, 255, 255, 0.14); border: none; box-shadow: none; border-radius: 99px; padding: 3px; min-width: 40px; transition: background-color 200ms ease; }
+.widget-dnd > switch:checked { background: #f5f5f7; }
+.widget-dnd > switch slider { background: #ebebef; border: none; box-shadow: none; border-radius: 99px; min-width: 18px; min-height: 18px; }
+.widget-dnd > switch:checked slider { background: #101014; }
+.widget-mpris .widget-mpris-player { background: rgb(24, 24, 29); border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 18px; box-shadow: none; padding: 10px; }
+.widget-mpris .widget-mpris-title { font-size: 14px; font-weight: 650; }
+.widget-mpris .widget-mpris-subtitle { font-size: 12px; color: #b4b4bd; }
+.widget-mpris button { border-radius: 99px; }

@@ -1,0 +1,5 @@
+#!/bin/sh
+# s10-panel wifi|bluetooth|battery|sound — open, switch or close a bar panel.
+# The panels live in one resident process (s10-panels), so opening takes no start-up time.
+gapplication action dev.s10.panels toggle "'${1:-wifi}'" 2>/dev/null ||
+  exec setsid -f /usr/bin/python3 "$HOME/.local/bin/s10-panels" "${1:-wifi}" >/dev/null 2>&1

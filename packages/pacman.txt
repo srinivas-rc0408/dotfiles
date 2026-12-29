@@ -1,4 +1,5 @@
 acpid
+adwaita-icon-theme
 alsa-tools
 alsa-utils
 ark
@@ -105,6 +106,7 @@ plasma-desktop
 plasma-login-manager
 plasma-nm
 playerctl
+polkit
 power-profiles-daemon
 python-cairo
 python-evdev

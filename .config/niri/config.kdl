@@ -278,7 +278,7 @@ layout {
 // Lock first; bar, wallpaper, widgets and notifications start behind the lock (no desktop flash on boot).
 spawn-sh-at-startup "sh ~/.local/bin/s10-session-start"   // via sh: locks even if the run permission is lost
 spawn-at-startup "swayosd-server"
-// nm-applet replaced by s10-wifi
+// nm-applet replaced by the Wi-Fi panel (s10-panels)
 spawn-at-startup "/usr/lib/polkit-kde-authentication-agent-1"
 spawn-at-startup "sh" "-c" "wl-paste --watch cliphist -max-items 300 store"  // wiped at every boot by s10-session-start
 spawn-at-startup "swayidle" "-w" "timeout" "600" "sh ~/.local/bin/s10-lock -f" "timeout" "660" "niri msg action power-off-monitors" "before-sleep" "sh ~/.local/bin/s10-lock -f"  // s10-awake pauses this
@@ -660,12 +660,16 @@ layer-rule {
 
 // Desktop cards stay behind normal windows; widget catalog floats above them.
 window-rule {
+    match app-id="^s10-widgets$"               // GTK 3 names the window after the program, not the application id
     match app-id="^dev[.]s10[.]widgets$"
     open-floating true
-    geometry-corner-radius 18
+    geometry-corner-radius 24
     clip-to-geometry true
-    default-floating-position x=0 y=50 relative-to="top"
-    default-column-width { fixed 860; }
+    default-floating-position x=0 y=60 relative-to="top"
+    default-column-width { fixed 1160; }
+    default-window-height { fixed 800; }
+    opacity 1.0
+    focus-ring { off; }
 }
 
 

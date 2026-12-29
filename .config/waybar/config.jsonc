@@ -99,13 +99,15 @@
     "smooth-scrolling-threshold": 1,
     "format": "󰕾 {volume}%",
     "format-muted": "󰝟",
-    "on-click": "~/.local/bin/s10-audio",
+    "on-click": "~/.local/bin/s10-panel sound",
     "on-click-right": "pavucontrol"
   },
   "network": {
     "format-wifi": "󰤨 {essid}",
+    "format-ethernet": "󰈀 wired",
+    "max-length": 16,
     "format-disconnected": "offline",
-    "on-click": "~/.local/bin/s10-wifi",
+    "on-click": "~/.local/bin/s10-panel wifi",
     "on-click-right": "nm-connection-editor",
     "interval": 3,
     "tooltip-format-wifi": "{essid}  ·  signal {signalStrength}%\n{ifname}  {ipaddr}\n⇣ {bandwidthDownBytes}   ⇡ {bandwidthUpBytes}"
@@ -126,7 +128,8 @@
     },
     "interval": 10,
     "format-plugged": "⚡ {capacity}%",
-    "tooltip-format": "{timeTo}\n{power:0.1f} W"
+    "tooltip-format": "{timeTo}\n{power:0.1f} W\nclick: battery panel",
+    "on-click": "~/.local/bin/s10-panel battery"
   },
   "bluetooth": {
     "format": "󰂯",
@@ -138,7 +141,7 @@
     "tooltip-format-connected": "{device_enumerate}",
     "tooltip-format-enumerate-connected": "{device_alias}",
     "max-length": 22,
-    "on-click": "~/.local/bin/s10-bt",
+    "on-click": "~/.local/bin/s10-panel bluetooth",
     "on-click-right": "blueman-manager"
   },
   "custom/widgets": {

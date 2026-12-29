@@ -89,6 +89,16 @@ opens full width beside them. It talks to niri's socket directly. When a pair fo
 while the old window shrinks, so the new one slides in attached to its edge as a single movement. Scrolling,
 moving and resizing share one spring without bounce. If the service stops, windows open full width.
 
+## Bar panels
+
+`s10-panels` is one resident program with four panels: Wi-Fi, Bluetooth, battery and sound. Click the item on the bar.
+Wi-Fi and Bluetooth talk to NetworkManager and BlueZ over D-Bus, so the radar turns exactly as long as the real scan
+runs and every dot is a device that was found. Passwords go straight to NetworkManager and never appear on a command
+line. Pairing requests are refused unless the Bluetooth panel is open. Nothing polls or draws while the panels are closed.
+
+`s10-btfix` stops the Bluetooth chip from auto-suspending and restarts it when its firmware fails to load
+(`--status` shows what the chip is doing, `--undo` removes everything).
+
 ## Everyday commands
 
 | Command | What it does |

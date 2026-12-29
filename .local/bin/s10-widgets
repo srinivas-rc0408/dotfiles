@@ -34,7 +34,7 @@ PS_ROOT = Path("/sys/class/power_supply")
 PCI_ROOT = Path("/sys/bus/pci/devices")
 
 ACCENTS = {"mono": "#ffffff", "mint": "#8fdfcc", "sky": "#7cc4ff", "violet": "#b79cff", "amber": "#ffcf70", "rose": "#ff9ab8"}
-DEFAULT_PREFS = {"opacity": .58, "panel": .72, "accent": "mint", "clock24": True}
+DEFAULT_PREFS = {"opacity": .58, "accent": "mint", "clock24": True}
 DEFAULT_CONFIG = {
     "place": "Bengaluru", "lat": 12.9716, "lon": 77.5946, "fahrenheit": False,
     "zones": [["UTC", "UTC"], ["London", "Europe/London"], ["New York", "America/New_York"],
@@ -157,10 +157,6 @@ def load_prefs():
     if isinstance(raw, dict):
         try:
             prefs["opacity"] = clamp(raw.get("opacity", prefs["opacity"]), .2, .95)
-        except (TypeError, ValueError):
-            pass
-        try:
-            prefs["panel"] = clamp(raw.get("panel", prefs["panel"]), .35, 1.)
         except (TypeError, ValueError):
             pass
         if raw.get("accent") in ACCENTS:
@@ -1363,7 +1359,7 @@ class Widgets(Gtk.Application):
 .s10-card progressbar.low progress, .s10-card progressbar.hot progress {{ background: #ff8f8f; }}
 .s10-card button:active {{ background-color: rgba({r}, {g}, {b}, .32); }}
 .s10-accent {{ color: {hexcol}; font-size: 12px; font-weight: 600; }}
-.s10-manager {{ background-color: rgba(16, 18, 22, {self.prefs['panel']:.2f}); }}
+.s10-manager {{ background-color: rgb(16, 18, 22); }}
 .s10-manager button.s10-primary, .s10-arrange-bar button.s10-primary {{ background-color: {hexcol}; color: #0d1512; }}
 .s10-manager switch:checked, .s10-arrange-bar switch:checked {{ background-color: {hexcol}; }}
 .s10-manager scale highlight {{ background-color: {hexcol}; }}
@@ -1513,8 +1509,7 @@ class Widgets(Gtk.Application):
         win.get_style_context().add_class("s10-manager")
         visual = win.get_screen().get_rgba_visual()
         if visual:
-            win.set_visual(visual)
-        win.set_app_paintable(True)
+            win.set_visual(visual)          # not app-paintable: GTK must draw the background, or text sits on the cards behind
         win.connect("destroy", lambda *_: setattr(self, "manager", None))
         win.connect("key-press-event", lambda w, e: (w.destroy(), True)[1] if e.keyval == Gdk.KEY_Escape else False)
         root = box(spacing=18)
@@ -1619,7 +1614,6 @@ class Widgets(Gtk.Application):
             return line
         sliders = box(False, 26)
         sliders.pack_start(slider("Card opacity", "opacity", 25, 95), True, True, 0)
-        sliders.pack_start(slider("Window opacity", "panel", 35, 100), True, True, 0)
         right.pack_start(sliders, False, False, 0)
 
         look = box(False, 12)
@@ -1686,6 +1680,8 @@ class Widgets(Gtk.Application):
         for key, pos in self.widgets.items():
             w, h = self.size_of(key)
             x, y = place(pos, (w, h), g.width, g.height)
+            if key in self.cards:                      # cards are as tall as their content, not their spec
+                h = self.cards[key].win.get_size()[1]
             spec, on = SPECS[key], key == self.selected
             r, gg, b = CAT_RGB[spec.cat]
             rounded(cr, x * scale, y * scale, w * scale, h * scale, 8)
@@ -1698,9 +1694,10 @@ class Widgets(Gtk.Application):
             cr.rectangle(x * scale, y * scale, w * scale, h * scale)
             cr.clip()
             cr.set_source_rgba(.96, .97, .98, .95)
+            cr.select_font_face("Inter", 0, 1)
             cr.set_font_size(11)
-            cr.move_to(x * scale + 7, y * scale + 16)
-            cr.show_text(f"{spec.icon}  {spec.name}")
+            cr.move_to(x * scale + 9, y * scale + 17)
+            cr.show_text(spec.name)
             cr.restore()
         return False
 

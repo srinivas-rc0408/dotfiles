@@ -1,0 +1,1914 @@
+#!/usr/bin/python3
+"""s10-panels — Wi-Fi, Bluetooth, battery and sound panels that drop from the bar.
+
+  s10-panel wifi|bluetooth|battery|sound     open, switch to, or close a panel
+  s10-panels --warm                          start hidden, so the first click is instant
+
+Wi-Fi talks to NetworkManager and Bluetooth to BlueZ over D-Bus. Scans are real: the radar
+turns until the system reports the scan finished, and every dot is a device it actually found
+(closer to the centre = stronger signal). Nothing polls or draws while every panel is closed.
+Esc or a click outside closes. Slider, text and clamp come from s10-bright-panel.
+"""
+import json
+import math
+import os
+import signal
+import subprocess
+import sys
+import time
+import zlib
+from collections import deque
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell as Layer, Pango  # noqa: E402
+
+
+def load(name):
+    loader = SourceFileLoader(name.replace("-", "_"), str(Path(__file__).resolve().with_name(name)))
+    sys.dont_write_bytecode = True
+    module = module_from_spec(spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+_light = load("s10-bright-panel")
+Pill, text, clamp, mix, WIDTH, PAD = _light.Pill, _light.text, _light.clamp, _light.mix, _light.WIDTH, _light.PAD
+SYS = Path(os.environ.get("S10_SYS", "/sys/class"))
+INNER = WIDTH - 2 * PAD
+GREEN, AMBER, RED, BLUE, WHITE = (.45, .90, .62), (1., .76, .36), (1., .45, .45), (.48, .74, 1.), (1., 1., 1.)
+# distance of each bar item's centre from the right screen edge
+SPOT = {"sound": 413, "wifi": 340, "bluetooth": 279, "battery": 230}
+
+CSS = b"""
+window.s10-stage { background: transparent; }
+.card { background-color: rgb(15,15,19); border: 1px solid rgba(255,255,255,.11); border-radius: 24px; }
+.page { padding: 18px 20px 20px 20px; }
+.page label { color: #ececf0; font: 500 13px "Inter", sans-serif; }
+.page label.title { font-size: 17px; font-weight: 700; }
+.page label.dim { color: #9a9aa4; font-size: 12px; }
+.page label.cap { color: #7d7d88; font-size: 11px; font-weight: 600; letter-spacing: .4px; }
+.page label.bad { color: #ff8f8f; font-size: 12px; }
+.page label.big { font-size: 20px; font-weight: 700; }
+.page label.code { font-size: 26px; font-weight: 700; letter-spacing: 6px; }
+.page button { background-image: none; background-color: rgba(255,255,255,.075); color: #ececf0; border: none; outline: none;
+  border-radius: 12px; box-shadow: none; text-shadow: none; -gtk-icon-shadow: none; padding: 9px 14px;
+  transition: background-color 160ms ease, color 160ms ease; }
+.page button label { font: 600 12px "Inter", sans-serif; transition: color 160ms ease; }
+.page button:hover { background-color: rgba(255,255,255,.15); }
+.page button:active { background-color: rgba(255,255,255,.24); }
+.page button:disabled { opacity: .45; }
+.page button.on, .page button.go { background-color: #ffffff; }
+.page button.on label, .page button.go label { color: #101014; }
+.page button.go:hover { background-color: #dcdce2; }
+.page button.quiet { background-color: transparent; padding: 7px; border-radius: 10px; }
+.page button.quiet:hover { background-color: rgba(255,255,255,.10); }
+.row { border-radius: 14px; background-color: transparent; transition: background-color 180ms ease; }
+.row.hot { background-color: rgba(255,255,255,.065); }
+.row.on { background-color: rgba(255,255,255,.10); }
+.row label.name { font-size: 13.5px; font-weight: 600; }
+.page entry { background-image: none; background-color: rgba(255,255,255,.07); color: #ffffff; caret-color: #ffffff; border: 1px solid rgba(255,255,255,.12);
+  border-radius: 12px; box-shadow: none; padding: 7px 12px; min-height: 22px; font: 500 13px "Inter", sans-serif; transition: border-color 160ms ease; }
+.page entry:focus { border-color: rgba(255,255,255,.55); }
+.page entry image { color: #b4b4bc; }
+scrolledwindow, viewport, eventbox { background: transparent; border: none; }
+scrollbar { background: transparent; border: none; }
+scrollbar slider { min-width: 4px; min-height: 28px; background: rgba(255,255,255,.22); border: 2px solid transparent; border-radius: 99px; }
+undershoot, overshoot { background: none; }
+"""
+
+
+# ------------------------------------------------------------------ helpers
+def read(path, default=""):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return default
+
+
+def num(path):
+    try:
+        return int(read(path))
+    except ValueError:
+        return None
+
+
+def ease(t):
+    return 1 - (1 - clamp(t)) ** 3
+
+
+def rate(bps):
+    for unit in ("B/s", "KB/s", "MB/s"):
+        if bps < 1000 or unit == "MB/s":
+            return f"{bps:.0f} {unit}" if unit != "MB/s" else f"{bps:.1f} {unit}"
+        bps /= 1000
+
+
+def hours(h):
+    m = round(h * 60)
+    return f"{m // 60} h {m % 60:02d} min" if m >= 60 else f"{m} min"
+
+
+def run(args, done=None):
+    """Start a program without blocking the interface. done(ok, stdout)."""
+    try:
+        proc = Gio.Subprocess.new(args, Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE)
+    except GLib.Error:
+        if done:
+            done(False, "")
+        return
+
+    def finished(p, result):
+        try:
+            _ok, out, _err = p.communicate_utf8_finish(result)
+        except GLib.Error:
+            out = ""
+        if done:
+            done(p.get_if_exited() and p.get_exit_status() == 0, out or "")
+    proc.communicate_utf8_async(None, None, finished)
+
+
+def add_class(widget, name, on=True):
+    style = widget.get_style_context()
+    (style.add_class if on else style.remove_class)(name)
+    return widget
+
+
+def label(value="", css="", wrap=False):
+    item = Gtk.Label(label=value, xalign=0)
+    if wrap:
+        item.set_line_wrap(True)
+        item.set_max_width_chars(38)
+    else:
+        item.set_ellipsize(Pango.EllipsizeMode.END)
+    return add_class(item, css) if css else item
+
+
+def box(vertical=True, spacing=0, *items):
+    item = Gtk.Box(orientation=Gtk.Orientation.VERTICAL if vertical else Gtk.Orientation.HORIZONTAL, spacing=spacing)
+    for child in items:
+        item.pack_start(child, False, False, 0)
+    return item
+
+
+def button(title, action, css=""):
+    item = Gtk.Button(label=title)
+    item.connect("clicked", lambda *_: action())
+    return add_class(item, css) if css else item
+
+
+def on_enter(entry, action):
+    def pressed(_w, ev):
+        if Gdk.keyval_name(ev.keyval) in ("Return", "KP_Enter", "ISO_Enter"):
+            action()
+            return True
+        return False
+    entry.connect("key-press-event", pressed)
+
+
+ICONS = None
+
+
+def icon(*names, size=18):
+    """Symbolic icon from Adwaita whatever the desktop theme is, so all panels match."""
+    global ICONS
+    if ICONS is None:
+        ICONS = Gtk.IconTheme()
+        ICONS.set_custom_theme("Adwaita")
+    image = Gtk.Image()
+    set_icon(image, *names, size=size)
+    return image
+
+
+def set_icon(image, *names, size=18):
+    if getattr(image, "s10", None) == names:
+        return
+    image.s10 = names
+    scale = image.get_scale_factor()
+    for name in names:
+        info = ICONS.lookup_icon_for_scale(name + "-symbolic", size, scale, Gtk.IconLookupFlags.FORCE_SIZE)
+        if info:
+            pix, _sym = info.load_symbolic(Gdk.RGBA(.93, .93, .95, 1), None, None, None)
+            image.set_from_surface(Gdk.cairo_surface_create_from_pixbuf(pix, scale, None))
+            return
+    image.clear()
+
+
+class Slide(Gtk.Revealer):
+    """Revealer that takes no room at all (not even the gap next to it) once it is closed."""
+
+    def __init__(self, child, shown=False, ms=240):
+        super().__init__(transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN, transition_duration=ms)
+        child.show_all()
+        self.add(child)
+        self.set_no_show_all(True)
+        self.set_visible(shown)
+        self.set_reveal_child(shown)
+        self.connect("notify::child-revealed", lambda *_: self.set_visible(self.get_reveal_child()))
+
+    def reveal(self, on):
+        if on != self.get_reveal_child():
+            if on:
+                self.show()
+            self.set_reveal_child(on)
+            if not self.get_mapped():
+                self.set_visible(on)
+
+
+def rounded(cr, x, y, w, h, r):
+    cr.new_sub_path()
+    for i, (px, py) in enumerate(((x + w - r, y + r), (x + w - r, y + h - r), (x + r, y + h - r), (x + r, y + r))):
+        cr.arc(px, py, r, (i - 1) * math.pi / 2, i * math.pi / 2)
+    cr.close_path()
+
+
+class Canvas(Gtk.DrawingArea):
+    """Drawing area that only animates while `step(dt)` returns True, at most `fps` times a second (0 = every frame)."""
+    fps = 0
+
+    def __init__(self, w, h):
+        super().__init__()
+        self.tick, self.last = 0, 0
+        self.set_size_request(w, h)
+        self.connect("draw", lambda _w, cr: self.paint(cr))
+        self.connect("map", lambda *_: self.wake())
+        self.connect("unmap", lambda *_: self.sleep())
+
+    def wake(self):
+        if not self.tick and self.get_mapped():
+            self.last = time.monotonic()
+            self.tick = self.add_tick_callback(self.frame)
+
+    def sleep(self):
+        if self.tick:
+            self.remove_tick_callback(self.tick)
+            self.tick = 0
+
+    def frame(self, *_):
+        now = time.monotonic()
+        if self.fps and now - self.last < .92 / self.fps:
+            return True
+        dt, self.last = min(now - self.last, .08), now
+        more = self.step(dt)
+        self.queue_draw()
+        if not more:
+            self.tick = 0
+        return more
+
+    def step(self, _dt):
+        return False
+
+
+class Switch(Canvas):
+    def __init__(self, on_change):
+        super().__init__(46, 26)
+        self.on, self.pos, self.on_change = False, 0., on_change
+        self.set_valign(Gtk.Align.CENTER)
+        self.set_can_focus(True)
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        self.connect("button-press-event", lambda *_: self.flip())
+        self.connect("key-press-event", lambda _w, e: self.flip() if Gdk.keyval_name(e.keyval) in ("space", "Return") else False)
+
+    def flip(self):
+        self.show_state(not self.on)
+        self.on_change(self.on)
+        return True
+
+    def show_state(self, on):
+        if on != self.on:
+            self.on = on
+            self.wake()
+
+    def step(self, dt):
+        goal = float(self.on)
+        self.pos += (goal - self.pos) * min(1, dt * 16)
+        if abs(goal - self.pos) < .01:
+            self.pos = goal
+        return self.pos != goal
+
+    def paint(self, cr):
+        p, stretch = self.pos, 4 * math.sin(math.pi * self.pos)
+        rounded(cr, 0, 0, 46, 26, 13)
+        cr.set_source_rgba(1, 1, 1, .14 + .82 * p)
+        cr.fill()
+        rounded(cr, 3 + 20 * p - stretch * p, 3, 20 + stretch, 20, 10)
+        cr.set_source_rgb(*mix((.92, .92, .94), (.06, .06, .08), p))
+        cr.fill()
+
+
+class Spinner(Canvas):
+    def __init__(self, size=18):
+        super().__init__(size, size)
+        self.size, self.phase, self.busy = size, 0., False
+        self.set_valign(Gtk.Align.CENTER)
+        self.set_no_show_all(True)
+
+    def spin(self, busy):
+        self.busy = busy
+        self.set_visible(busy)
+
+    def step(self, dt):
+        self.phase += dt
+        return self.busy
+
+    def paint(self, cr):
+        r, a = self.size / 2, self.phase * 6
+        cr.set_line_width(2)
+        cr.set_line_cap(1)
+        cr.set_source_rgba(1, 1, 1, .9)
+        cr.arc(r, r, r - 2, a, a + 1.2 + 2.6 * (.5 + .5 * math.sin(self.phase * 3.2)))
+        cr.stroke()
+
+
+class Bars(Canvas):
+    """Signal strength as fan arcs; `level` eases, so a changing signal glides."""
+
+    def __init__(self, size=20):
+        super().__init__(size, size)
+        self.size, self.level, self.shown = size, 0., 0.
+        self.set_valign(Gtk.Align.CENTER)
+
+    def set(self, percent):
+        self.level = percent / 100
+        self.wake()
+
+    def step(self, dt):
+        self.shown += (self.level - self.shown) * min(1, dt * 8)
+        return abs(self.level - self.shown) > .01
+
+    def paint(self, cr):
+        s = self.size
+        cr.set_line_width(s * .11)
+        cr.set_line_cap(1)
+        cx, cy = s / 2, s * .80
+        lit = lambda i: .22 + .75 * clamp((self.shown - i * .25) / .2)  # noqa: E731
+        cr.set_source_rgba(1, 1, 1, lit(0))
+        cr.arc(cx, cy, s * .075, 0, 2 * math.pi)
+        cr.fill()
+        for i in (1, 2, 3):
+            cr.set_source_rgba(1, 1, 1, lit(i))
+            cr.arc(cx, cy, s * .20 * i, -math.pi * .75, -math.pi * .25)
+            cr.stroke()
+
+
+class Radar(Canvas):
+    """Sweeps while a real scan runs. Dots are found devices: angle from the name, distance from the signal."""
+    H, SPIN, fps = 150, 2.6, 60
+
+    def __init__(self, glyph):
+        super().__init__(INNER, self.H)
+        self.glyph, self.scanning, self.power, self.angle, self.on = glyph, False, 0., -math.pi / 2, True
+        self.dots, self.hot = {}, None        # key -> [angle, distance, alpha, glow, wanted, linked]
+
+    def scan(self, on):
+        self.scanning = on
+        self.wake()
+
+    def show_state(self, on, linked=False):
+        self.on, self.linked = on, linked
+        self.wake()
+
+    def show_dots(self, found):
+        """found: {key: (strength 0-1, linked)}"""
+        for key, (strength, linked) in found.items():
+            if key not in self.dots:
+                seed = zlib.crc32(key.encode())
+                self.dots[key] = [seed % 3600 / 3600 * 2 * math.pi, 0, 0., 0., True, linked]
+                self.dots[key][1] = 1 - strength
+            dot = self.dots[key]
+            dot[4], dot[5] = True, linked
+            dot[1] += (1 - strength - dot[1]) * .5
+        for key in set(self.dots) - set(found):
+            self.dots[key][4] = False
+        self.wake()
+
+    def highlight(self, key):
+        self.hot = key
+        self.wake()
+
+    def step(self, dt):
+        goal = 1. if self.scanning else 0.
+        self.power += (goal - self.power) * min(1, dt * 4)
+        before, self.angle = self.angle, self.angle + dt * self.SPIN * max(.25, self.power)
+        moving = self.power > .01 or self.scanning
+        for key, dot in list(self.dots.items()):
+            if moving and dot[4] and (dot[0] - before) % (2 * math.pi) < (self.angle - before):
+                dot[2] = max(dot[2], .75)     # the beam just passed: this is where a new dot appears
+                dot[3] = 1.
+            goal_a = (.75 if dot[2] > 0 or not self.scanning else 0) if dot[4] else 0
+            dot[2] += (goal_a - dot[2]) * min(1, dt * 6)
+            dot[3] += ((1. if key == self.hot else 0.) - dot[3]) * min(1, dt * (9 if key == self.hot else 2.2))
+            if not dot[4] and dot[2] < .02:
+                del self.dots[key]
+            elif abs(goal_a - dot[2]) > .01 or abs(dot[3] - (key == self.hot)) > .02:
+                moving = True
+        if not self.scanning and self.power < .01:
+            self.power = 0.
+        return moving
+
+    def paint(self, cr):
+        cx, cy, rx, ry = INNER / 2, self.H / 2, INNER / 2 - 6, self.H / 2 - 5
+        dim = 1. if self.on else .35
+        for i in (1, 2, 3):                   # flattened rings: a plane seen from above
+            self.oval(cr, cx, cy, rx * i / 3, ry * i / 3)
+            cr.set_source_rgba(1, 1, 1, (.20 - .04 * i) * dim)
+            cr.set_line_width(1)
+            cr.stroke()
+        if self.power > .01:
+            cr.save()
+            cr.translate(cx, cy)
+            cr.scale(rx, ry)
+            for i in range(36):               # comet tail behind the beam
+                a = self.angle - i * .035
+                cr.move_to(0, 0)
+                cr.arc_negative(0, 0, 1, a, a - .037)
+                cr.close_path()
+                cr.set_source_rgba(1, 1, 1, .26 * self.power * (1 - i / 36) ** 2)
+                cr.fill()
+            cr.restore()
+        for dot in self.dots.values():
+            angle, away, alpha, glow, _want, linked = dot
+            d = .30 + .66 * clamp(away)
+            x, y, c = cx + rx * d * math.cos(angle), cy + ry * d * math.sin(angle), GREEN if linked else WHITE
+            if glow > .02:
+                cr.set_source_rgba(*c, .22 * glow * alpha)
+                cr.arc(x, y, 5 + 6 * glow, 0, 2 * math.pi)
+                cr.fill()
+            cr.set_source_rgba(*c, alpha * (.75 + .25 * glow))
+            cr.arc(x, y, 2.6 + 1.2 * glow, 0, 2 * math.pi)
+            cr.fill()
+        cr.set_source_rgb(.10, .10, .125)
+        cr.arc(cx, cy, 23, 0, 2 * math.pi)
+        cr.fill_preserve()
+        cr.set_source_rgba(1, 1, 1, .16)
+        cr.stroke()
+        cr.set_source_rgba(1, 1, 1, .95 * dim)
+        self.glyph(cr, cx, cy)
+
+    @staticmethod
+    def oval(cr, cx, cy, rx, ry):
+        cr.save()
+        cr.translate(cx, cy)
+        cr.scale(rx, ry)
+        cr.arc(0, 0, 1, 0, 2 * math.pi)
+        cr.restore()
+
+
+def wifi_glyph(cr, cx, cy):
+    cr.set_line_width(2.4)
+    cr.set_line_cap(1)
+    cr.arc(cx, cy + 7, 2, 0, 2 * math.pi)
+    cr.fill()
+    for r in (7, 12.5):
+        cr.arc(cx, cy + 7, r, -math.pi * .75, -math.pi * .25)
+        cr.stroke()
+
+
+def bt_glyph(cr, cx, cy):
+    cr.set_line_width(2.2)
+    cr.set_line_cap(1)
+    cr.set_line_join(1)
+    for i, (x, y) in enumerate(((-6, -5), (6, 5), (0, 11), (0, -11), (6, -5), (-6, 5))):
+        (cr.line_to if i else cr.move_to)(cx + x, cy + y)
+    cr.stroke()
+
+
+class Graph(Canvas):
+    """One minute of history that scrolls smoothly between samples."""
+    fps = 20                                           # it moves 6 pixels a second
+
+    def __init__(self, h, colours, every=1.):
+        super().__init__(INNER, h)
+        self.h, self.colours, self.every, self.fed = h, colours, every, False
+        self.lines, self.top, self.at = [deque([0.] * 60, 60) for _ in colours], 1., 0.
+
+    def add(self, *values):
+        for line, value in zip(self.lines, values):
+            if not self.fed:                           # start from the present, not from an invented zero
+                line.extend([value] * 60)
+            line.append(value)
+        self.fed = True
+        self.at = time.monotonic()
+        self.wake()
+
+    def step(self, dt):
+        want = max(1e-6, max(max(line) for line in self.lines)) * 1.15
+        self.top += (want - self.top) * min(1, dt * 5)
+        return time.monotonic() - self.at < self.every
+
+    def paint(self, cr):
+        slip, dx = clamp((time.monotonic() - self.at) / self.every), INNER / 57
+        rounded(cr, 0, 0, INNER, self.h, 12)
+        cr.clip()
+        cr.set_source_rgba(1, 1, 1, .045)
+        cr.paint()
+        for line, colour in zip(self.lines, self.colours):
+            pts = [((i - 1 - slip) * dx, self.h - 5 - (self.h - 12) * clamp(v / self.top)) for i, v in enumerate(line)]
+            cr.move_to(*pts[0])
+            for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+                cr.curve_to(x0 + dx / 2, y0, x1 - dx / 2, y1, x1, y1)
+            path = cr.copy_path()
+            cr.set_line_width(1.8)
+            cr.set_source_rgba(*colour, .95)
+            cr.stroke()
+            cr.append_path(path)
+            cr.line_to(INNER + dx * 2, self.h)
+            cr.line_to(-dx * 2, self.h)
+            cr.close_path()
+            cr.set_source_rgba(*colour, .10)
+            cr.fill()
+
+
+class Ring(Canvas):
+    """Tiny battery ring for a Bluetooth device."""
+
+    def __init__(self):
+        super().__init__(30, 30)
+        self.value, self.shown = None, 0.
+        self.set_valign(Gtk.Align.CENTER)
+        self.set_no_show_all(True)
+
+    def set(self, value):
+        self.set_visible(value is not None)
+        if value is not None:
+            self.value = value
+            self.wake()
+
+    def step(self, dt):
+        self.shown += (self.value - self.shown) * min(1, dt * 6)
+        return abs(self.value - self.shown) > .3
+
+    def paint(self, cr):
+        cr.set_line_width(2.6)
+        cr.set_source_rgba(1, 1, 1, .13)
+        cr.arc(15, 15, 12.5, 0, 2 * math.pi)
+        cr.stroke()
+        cr.set_line_cap(1)
+        cr.set_source_rgb(*(RED if self.shown <= 15 else GREEN))
+        cr.arc(15, 15, 12.5, -math.pi / 2, -math.pi / 2 + 2 * math.pi * clamp(self.shown / 100, .01))
+        cr.stroke()
+        text(cr, f"{self.value:.0f}", 15, 18.6, 10, (1, 1, 1, .95), 1, .5)
+
+
+class Row(Gtk.Revealer):
+    """List row: slides in, highlights under the pointer, can open a drawer below itself."""
+
+    def __init__(self, page, key, on_click):
+        super().__init__(transition_type=Gtk.RevealerTransitionType.SLIDE_DOWN, transition_duration=260)
+        self.page, self.key, self.on_click, self.pinned = page, key, on_click, False
+        self.lead, self.name, self.sub = box(False), label("", "name"), label("", "dim")
+        self.tail, self.spinner = box(False, 8), Spinner()
+        words = box(True, 1, self.name, self.sub)
+        words.set_valign(Gtk.Align.CENTER)
+        self.lead.set_size_request(24, -1)
+        line = box(False, 12, self.lead)
+        line.pack_start(words, True, True, 0)
+        line.pack_end(self.tail, False, False, 0)
+        line.pack_end(self.spinner, False, False, 0)
+        for side, gap in (("start", 12), ("end", 12), ("top", 9), ("bottom", 9)):
+            getattr(line, f"set_margin_{side}")(gap)
+        click = Gtk.EventBox()
+        click.add(line)
+        click.connect("button-release-event", lambda *_: (on_click(self), True)[1])
+        self.drawer_box = box(True, 8)
+        for side, gap in (("start", 12), ("end", 12), ("top", 2), ("bottom", 12)):
+            getattr(self.drawer_box, f"set_margin_{side}")(gap)
+        self.drawer = Slide(self.drawer_box)
+        self.body = add_class(box(True, 0, click, self.drawer), "row")
+        hover = Gtk.EventBox()
+        hover.add(self.body)
+        hover.add_events(Gdk.EventMask.ENTER_NOTIFY_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+        hover.connect("enter-notify-event", lambda _w, _e: self.hot(True))
+        hover.connect("leave-notify-event", lambda _w, e: self.hot(False) if e.detail != Gdk.NotifyType.INFERIOR else None)
+        self.add(hover)
+
+    def hot(self, on):
+        add_class(self.body, "hot", on)
+        self.page.hover(self.key if on else None)
+
+    def say(self, message, bad=False):
+        self.sub.set_text(message)
+        self.sub.set_visible(bool(message))
+        add_class(self.sub, "bad", bad)
+
+    def fill(self, *widgets):
+        for child in self.drawer_box.get_children():
+            child.destroy()
+        for child in widgets:
+            self.drawer_box.pack_start(child, False, False, 0)
+        self.drawer_box.show_all()
+
+    def open(self, on=True):
+        if on:
+            for other in self.page.rows.values():
+                if other is not self and not other.pinned:
+                    other.open(False)
+        self.pinned = self.pinned and on
+        self.drawer.reveal(on)
+
+
+class Bus:
+    """Every object a system service exports, refreshed shortly after anything changes."""
+
+    def __init__(self, name, root, on_change):
+        self.name, self.root, self.on_change = name, root, on_change
+        self.objects, self.sub, self.wait, self.alive = {}, 0, 0, True
+        self.bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+
+    def start(self):
+        if not self.sub:
+            self.sub = self.bus.signal_subscribe(self.name, None, None, None, None, Gio.DBusSignalFlags.NONE, self.signal)
+        self.refresh()
+
+    def stop(self):
+        if self.sub:
+            self.bus.signal_unsubscribe(self.sub)
+            self.sub = 0
+
+    def signal(self, _bus, _sender, path, iface, member, args):
+        if member == "PropertiesChanged" and path in self.objects:
+            name, changed, _gone = args.unpack()
+            self.objects[path].setdefault(name, {}).update(changed)
+        self.on_signal(path, iface, member, args)
+        if not self.wait:
+            self.wait = GLib.timeout_add(120, self.refresh)
+
+    def on_signal(self, *_):
+        pass
+
+    def refresh(self):
+        self.wait = 0
+
+        def done(result, error):
+            self.alive = error is None
+            self.objects = result[0] if result else {}
+            self.on_change()
+        self.call(self.root, "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", None, done, timeout=6000)
+        return False
+
+    def call(self, path, iface, method, args=None, done=None, timeout=30000):
+        def finished(bus, result):
+            try:
+                value, error = bus.call_finish(result), None
+            except GLib.Error as e:
+                value, error = None, e
+            if done:
+                done(value.unpack() if value else None, error)
+        self.bus.call(self.name, path, iface, method, args, None, Gio.DBusCallFlags.NONE, timeout, None, finished)
+
+    def set(self, path, iface, prop, value, done=None):
+        self.call(path, "org.freedesktop.DBus.Properties", "Set", GLib.Variant("(ssv)", (iface, prop, value)), done)
+
+    def having(self, iface):
+        return {path: ifaces[iface] for path, ifaces in self.objects.items() if iface in ifaces}
+
+
+class Page(Gtk.Box):
+    """One panel. `start` runs when it opens, `stop` when it closes."""
+
+    def __init__(self, app, title, switch=None):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.app, self.rows, self.live = app, {}, False
+        add_class(self, "page")
+        self.title, self.status = label(title, "title"), label("", "dim")
+        head = box(False, 10)
+        head.pack_start(box(True, 2, self.title, self.status), True, True, 0)
+        self.switch = Switch(switch) if switch else None
+        if switch:
+            head.pack_end(self.switch, False, False, 0)
+        self.head = head
+        self.pack_start(head, False, False, 0)
+
+    def add(self, *items):
+        for item in items:
+            self.pack_start(item, False, False, 0)
+
+    def make_list(self):
+        self.list = box(True, 2)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True, max_content_height=330)
+        scroll.add(self.list)
+        return scroll
+
+    def hover(self, _key):
+        pass
+
+    def sync(self, wanted, make):
+        """Match rows to `wanted` [(key, data)]: reuse, slide new ones in one after another, slide old ones out."""
+        keys = [key for key, _ in wanted]
+        for key in [k for k in self.rows if k not in keys]:
+            row = self.rows.pop(key)
+            row.set_reveal_child(False)
+            GLib.timeout_add(300, row.destroy)
+        late = 0
+        for i, (key, data) in enumerate(wanted):
+            row = self.rows.get(key)
+            if row is None:
+                row = self.rows[key] = make(key)
+                self.list.pack_start(row, False, False, 0)
+                row.show_all()
+                GLib.timeout_add(20 + 38 * late, lambda r=row: r.set_reveal_child(True))
+                late += 1
+            self.list.reorder_child(row, i)
+            row.data = data
+            self.paint_row(row, data)
+
+    def start(self):
+        self.live = True
+
+    def stop(self):
+        self.live = False
+
+
+# ------------------------------------------------------------------ Wi-Fi
+NM, WDEV, AP = "org.freedesktop.NetworkManager", "org.freedesktop.NetworkManager.Device.Wireless", "org.freedesktop.NetworkManager.AccessPoint"
+SETTINGS = "org.freedesktop.NetworkManager.Settings.Connection"
+
+
+class Wifi(Page):
+    def __init__(self, app):
+        super().__init__(app, "Wi-Fi", self.power)
+        self.nm = Bus(NM, "/org/freedesktop", self.changed)
+        self.nm.on_signal = self.signal
+        self.saved, self.try_, self.scan_from, self.scan_id, self.bytes, self.timer = {}, None, None, 0, None, 0
+        self.radar = Radar(wifi_glyph)
+        self.graph = Graph(46, (BLUE, WHITE))
+        self.speed = label("", "dim")
+        self.speed_box = Slide(box(True, 6, self.graph, self.speed))
+        self.scan_button = button("Scan again", self.scan)
+        self.off_box = Slide(label("Turn it on to see the networks around you.", "dim"))
+        self.on_box = Slide(box(True, 10, self.radar, self.speed_box, self.make_list(), self.scan_button), True, 280)
+        self.add(self.on_box, self.off_box)
+
+    # ---- state
+    def device(self):
+        """The Wi-Fi card in use: the connected one if there are several."""
+        found = [(p, w, self.nm.objects[p].get(NM + ".Device", {})) for p, w in self.nm.having(WDEV).items()]
+        found.sort(key=lambda d: -d[2].get("State", 0))
+        return found[0] if found else (None, {}, {})
+
+    def start(self):
+        super().start()
+        self.nm.start()
+        self.load_saved()
+        self.bytes = None
+        self.timer = GLib.timeout_add(1000, self.traffic)
+        GLib.timeout_add(260, self.scan)              # after the opening animation
+
+    def stop(self):
+        super().stop()
+        self.nm.stop()
+        self.end_scan()
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = 0
+        for row in self.rows.values():
+            row.open(False)
+
+    def load_saved(self):
+        """Names of networks NetworkManager already knows. GetSettings never returns passwords."""
+        def one(path):
+            def done(result, _error):
+                wifi = (result or ({},))[0].get("802-11-wireless", {})
+                if "ssid" in wifi:
+                    self.saved[bytes(wifi["ssid"])] = path
+                    self.changed()
+            self.nm.call(path, SETTINGS, "GetSettings", None, done)
+
+        def listed(result, _error):
+            self.saved = {}
+            for path in (result or ([],))[0]:
+                one(path)
+        self.nm.call("/org/freedesktop/NetworkManager/Settings", NM + ".Settings", "ListConnections", None, listed)
+
+    def networks(self):
+        """ssid bytes -> strongest access point. Hidden networks are left out."""
+        _path, wifi, _dev = self.device()
+        best = {}
+        for path in wifi.get("AccessPoints", []):
+            ap = self.nm.objects.get(path, {}).get(AP)
+            ssid = bytes(ap["Ssid"]) if ap and ap.get("Ssid") else b""
+            if not ssid.strip(b"\0"):
+                continue
+            ap = dict(ap, path=path, active=path == wifi.get("ActiveAccessPoint"))
+            if ssid not in best or (ap["active"], ap["Strength"]) > (best[ssid]["active"], best[ssid]["Strength"]):
+                best[ssid] = ap
+        return best
+
+    def changed(self):
+        if not self.live:
+            return
+        root = self.nm.objects.get("/org/freedesktop/NetworkManager", {}).get(NM, {})
+        path, wifi, dev = self.device()
+        on = bool(root.get("WirelessEnabled")) and path is not None
+        self.switch.show_state(on)
+        self.on_box.reveal(on)
+        self.off_box.reveal(not on and path is not None)
+        nets = self.networks() if on else {}
+        state = dev.get("State", 0)
+        live = next((s for s, ap in nets.items() if ap["active"]), None) if state >= 40 else None
+        online = live is not None and state == 100
+        name = live.decode(errors="replace") if live else ""
+        self.status.set_text("NetworkManager is not running" if not self.nm.alive else "No Wi-Fi card found" if path is None
+                             else "Off" if not on else f"Connected to {name}" if online
+                             else f"Connecting to {name}…" if live else "Not connected")
+        self.speed_box.reveal(online)
+        self.radar.show_state(on)
+        self.radar.show_dots({s.hex(): (ap["Strength"] / 100, ap["active"] and online) for s, ap in nets.items()})
+        for ap in nets.values():
+            ap["online"] = ap["active"] and online
+        order = sorted(nets.items(), key=lambda n: (not n[1]["online"], n[0] not in self.saved, -(n[1]["Strength"] // 20), n[0].lower()))
+        self.sync([(s.hex(), ap) for s, ap in order[:24]], self.make_row)
+        if self.scan_from is not None and wifi.get("LastScan", -1) != self.scan_from:
+            self.end_scan()
+
+    # ---- scanning
+    def scan(self):
+        path, wifi, _dev = self.device()
+        if not self.live or self.scan_from is not None:
+            return False
+        if path is None:                               # first refresh has not arrived yet
+            self.scan_id = self.scan_id or GLib.timeout_add(400, self.scan_retry)
+            return False
+        self.scan_from = wifi.get("LastScan", -1)
+        self.radar.scan(True)
+        self.scan_button.set_label("Scanning…")
+        self.scan_button.set_sensitive(False)
+        self.scan_id = GLib.timeout_add_seconds(12, self.scan_over)
+
+        def asked(_result, error):
+            if error:                                  # NetworkManager allows one scan every few seconds
+                GLib.timeout_add(1500, self.end_scan)
+        self.nm.call(path, WDEV, "RequestScan", GLib.Variant("(a{sv})", ({},)), asked)
+        return False
+
+    def scan_retry(self):
+        self.scan_id = 0
+        if self.nm.objects:
+            self.scan()
+        return False
+
+    def scan_over(self):
+        self.scan_id = 0
+        self.end_scan()
+        return False
+
+    def end_scan(self):
+        if self.scan_id:
+            GLib.source_remove(self.scan_id)
+            self.scan_id = 0
+        self.scan_from = None
+        self.radar.scan(False)
+        self.scan_button.set_label("Scan again")
+        self.scan_button.set_sensitive(True)
+        return False
+
+    def hover(self, key):
+        self.radar.highlight(key)
+
+    # ---- rows
+    def make_row(self, key):
+        row = Row(self, key, self.clicked)
+        row.ssid, row.bars = bytes.fromhex(key), Bars()
+        row.lead.pack_start(row.bars, False, False, 0)
+        row.name.set_text(row.ssid.decode(errors="replace"))
+        row.lock = icon("channel-secure", "system-lock-screen", "changes-prevent", size=14)
+        row.lock.set_opacity(.5)
+        row.tail.pack_start(row.lock, False, False, 0)
+        return row
+
+    @staticmethod
+    def security(ap):
+        flags = ap.get("RsnFlags", 0) | ap.get("WpaFlags", 0)
+        if flags & 0x100:
+            return "wpa-psk"
+        if flags & 0x400:
+            return "sae"
+        if flags & (0x200 | 0x2000):
+            return "enterprise"
+        return "wep" if ap.get("Flags", 0) & 1 and not flags else ""
+
+    def paint_row(self, row, ap):
+        row.bars.set(ap["Strength"])
+        row.lock.set_opacity(.5 if self.security(ap) else 0)
+        add_class(row.body, "on", ap["online"])
+        busy = bool(self.try_ and self.try_["key"] == row.key)
+        row.spinner.spin(busy)
+        if busy:
+            row.say("Connecting…")
+        elif getattr(row, "failed", ""):
+            row.say(row.failed, True)
+        else:
+            row.say("Connected" if ap["online"] else "Saved" if row.ssid in self.saved else "")
+
+    def clicked(self, row):
+        if self.try_:
+            return
+        if row.drawer.get_reveal_child():
+            row.open(False)
+        elif row.data["online"]:
+            line = box(False, 8)
+            line.pack_start(button("Disconnect", self.disconnect_), True, True, 0)
+            line.pack_start(button("Forget", lambda: self.forget(row)), True, True, 0)
+            row.fill(line)
+            row.open()
+        elif row.ssid in self.saved and not getattr(row, "failed", ""):
+            row.open()                                 # closes any other drawer
+            row.open(False)
+            self.connect_(row)
+        elif self.security(row.data) == "enterprise":
+            row.fill(label("This network needs a user name.", "dim"), button("Open network settings", self.editor))
+            row.open()
+        elif self.security(row.data):
+            self.ask(row)
+        else:
+            self.connect_(row, "")
+
+    def ask(self, row):
+        entry = Gtk.Entry(visibility=False, placeholder_text="Password", input_purpose=Gtk.InputPurpose.PASSWORD)
+        entry.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY, "view-reveal-symbolic")
+
+        def peek(*_):
+            entry.set_visibility(not entry.get_visibility())
+            entry.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY,
+                                          "view-conceal-symbolic" if entry.get_visibility() else "view-reveal-symbolic")
+        entry.connect("icon-press", peek)
+        go = button("Connect", lambda: send(), "go")
+        short = 8 if self.security(row.data) in ("wpa-psk", "sae") else 5
+        go.set_sensitive(False)
+        entry.connect("changed", lambda *_: go.set_sensitive(len(entry.get_text()) >= short))
+
+        def send(*_):
+            if len(entry.get_text()) >= short:
+                secret = entry.get_text()
+                entry.set_text("")
+                row.open(False)
+                self.connect_(row, secret)
+        on_enter(entry, send)
+        line = box(False, 8)
+        line.pack_start(entry, True, True, 0)
+        line.pack_start(go, False, False, 0)
+        forget = [button("Forget this network", lambda: self.forget(row))] if row.ssid in self.saved else []
+        row.fill(line, *forget)
+        row.open()
+        entry.grab_focus()
+
+    # ---- actions
+    def connect_(self, row, secret=None):
+        path, _wifi, _dev = self.device()
+        row.failed = ""
+        self.try_ = {"key": row.key, "row": row, "device": path, "made": None, "seen": False, "secret": secret,
+                     "timer": GLib.timeout_add_seconds(40, lambda: self.finish("Took too long. Move closer and try again."))}
+        self.paint_row(row, row.data)
+        known = self.saved.get(row.ssid)
+        if known and secret is not None:               # a new password for a saved network replaces the old entry
+            self.nm.call(known, SETTINGS, "Delete")
+            self.saved.pop(row.ssid, None)
+            known = None
+        if known:
+            self.nm.call("/org/freedesktop/NetworkManager", NM, "ActivateConnection",
+                         GLib.Variant("(ooo)", (known, path, row.data["path"])), self.asked)
+            return
+        kind, setup = self.security(row.data), {}
+        if kind == "wep":
+            setup = {"802-11-wireless-security": {"key-mgmt": GLib.Variant("s", "none"), "wep-key0": GLib.Variant("s", secret)}}
+        elif kind:
+            setup = {"802-11-wireless-security": {"key-mgmt": GLib.Variant("s", kind), "psk": GLib.Variant("s", secret)}}
+        self.nm.call("/org/freedesktop/NetworkManager", NM, "AddAndActivateConnection",
+                     GLib.Variant("(a{sa{sv}}oo)", (setup, path, row.data["path"])), self.added)
+
+    def added(self, result, error):
+        if self.try_ and result:
+            self.try_["made"] = result[0]
+        self.asked(result, error)
+
+    def asked(self, _result, error):
+        if error and self.try_:
+            self.finish("Not allowed to change networks" if "PermissionDenied" in str(error) else "Couldn't start the connection")
+
+    def signal(self, path, _iface, member, args):
+        attempt = self.try_
+        if not attempt or member != "StateChanged" or path != attempt["device"] or args.get_type_string() != "(uuu)":
+            return
+        new, _old, reason = args.unpack()
+        if 40 <= new < 100:
+            attempt["seen"] = True
+        elif new == 100 and attempt["seen"]:
+            self.finish()
+        elif new == 120 or (new == 30 and attempt["seen"]):
+            wrong = reason in (7, 8, 9, 10, 11) and attempt["secret"] != "" and self.security(attempt["row"].data)
+            self.finish("Wrong password" if wrong else "Network out of range" if reason == 53 else "Couldn't get an address. Try again."
+                        if reason in (5, 15, 16, 17) else "Couldn't connect")
+
+    def finish(self, problem=""):
+        attempt, self.try_ = self.try_, None
+        if not attempt:
+            return False
+        GLib.source_remove(attempt["timer"]) if not problem.startswith("Took") else None
+        attempt["row"].failed = problem
+        if problem and attempt["made"]:                # do not keep an entry that never worked
+            self.nm.call(attempt["made"], SETTINGS, "Delete")
+        self.load_saved()
+        self.changed()
+        if problem.startswith("Wrong") and self.live and attempt["key"] in self.rows:
+            self.ask(attempt["row"])
+        return False
+
+    def power(self, on):
+        self.nm.set("/org/freedesktop/NetworkManager", NM, "WirelessEnabled", GLib.Variant("b", on))
+        self.status.set_text("Turning on…" if on else "Turning off…")
+        self.on_box.reveal(on)
+        if on:
+            GLib.timeout_add(1800, self.scan)
+
+    def disconnect_(self):
+        path, _wifi, _dev = self.device()
+        self.nm.call(path, NM + ".Device", "Disconnect")
+        for row in self.rows.values():
+            row.open(False)
+
+    def forget(self, row):
+        path = self.saved.pop(row.ssid, None)
+        row.failed = ""
+        row.open(False)
+        if path:
+            self.nm.call(path, SETTINGS, "Delete", None, lambda *_: self.load_saved())
+
+    def editor(self):
+        run(["nm-connection-editor"])
+        self.app.close()
+
+    def traffic(self):
+        _path, _wifi, dev = self.device()
+        name = dev.get("Interface", "")
+        rx, tx = (num(SYS / f"net/{name}/statistics/{k}_bytes") for k in ("rx", "tx"))
+        now = time.monotonic()
+        if rx is not None and tx is not None:
+            if self.bytes:
+                t, a, b = self.bytes
+                down, up = max(0, rx - a) / (now - t), max(0, tx - b) / (now - t)
+                self.graph.add(down, up)
+                self.speed.set_text(f"↓ {rate(down)}     ↑ {rate(up)}")
+            self.bytes = now, rx, tx
+        return True
+
+
+# ------------------------------------------------------------------ Bluetooth
+ADAPTER, DEVICE, POWER = "org.bluez.Adapter1", "org.bluez.Device1", "org.bluez.Battery1"
+AGENT = "/dev/s10/agent"
+AGENT_XML = """<node><interface name="org.bluez.Agent1"><method name="Release"/><method name="Cancel"/>
+<method name="RequestPinCode"><arg type="o" direction="in"/><arg type="s" direction="out"/></method>
+<method name="DisplayPinCode"><arg type="o" direction="in"/><arg type="s" direction="in"/></method>
+<method name="RequestPasskey"><arg type="o" direction="in"/><arg type="u" direction="out"/></method>
+<method name="DisplayPasskey"><arg type="o" direction="in"/><arg type="u" direction="in"/><arg type="q" direction="in"/></method>
+<method name="RequestConfirmation"><arg type="o" direction="in"/><arg type="u" direction="in"/></method>
+<method name="RequestAuthorization"><arg type="o" direction="in"/></method>
+<method name="AuthorizeService"><arg type="o" direction="in"/><arg type="s" direction="in"/></method>
+</interface></node>"""
+KINDS = {"audio-headset": "audio-headset", "audio-headphones": "audio-headphones", "audio-card": "audio-speakers",
+         "input-mouse": "input-mouse", "input-keyboard": "input-keyboard", "input-gaming": "input-gaming",
+         "phone": "phone", "computer": "computer", "input-tablet": "input-tablet"}
+
+
+class Bluetooth(Page):
+    def __init__(self, app):
+        super().__init__(app, "Bluetooth", self.power)
+        self.bz = Bus("org.bluez", "/", self.changed)
+        self.busy, self.failed, self.agent, self.looking, self.stop_id, self.asking = {}, {}, 0, False, 0, None
+        self.radar = Radar(bt_glyph)
+        self.scan_button = button("Search for devices", self.scan)
+        self.empty = Slide(label("Put the device in pairing mode, then search.", "dim", True))
+        self.on_box = Slide(box(True, 10, self.radar, self.make_list(), self.empty, self.scan_button), True, 280)
+        self.fix_note = label("", "dim", True)
+        self.fix_button = button("Restart Bluetooth", self.repair, "go")
+        self.fix_box = Slide(box(True, 10, self.fix_note, self.fix_button))
+        self.add(self.on_box, self.fix_box)
+        self.pick = None
+
+    def adapter(self):
+        """The working controller; a powered one wins if there are two (built-in and USB)."""
+        found = sorted(self.bz.having(ADAPTER).items(), key=lambda a: (not a[1].get("Powered"), a[0]))
+        return found[0] if found else (None, {})
+
+    def start(self):
+        super().start()
+        self.failed = {}
+        self.bz.start()
+        self.register()
+        GLib.timeout_add(260, self.scan)
+
+    def stop(self):
+        super().stop()
+        self.end_scan()
+        self.bz.stop()
+        for row in self.rows.values():
+            row.open(False)
+
+    def changed(self):
+        if not self.live:
+            return
+        path, adapter = self.adapter()
+        on = bool(adapter.get("Powered"))
+        self.switch.show_state(on)
+        self.switch.set_sensitive(path is not None)
+        self.on_box.reveal(on)
+        devices = {p: dict(d, path=p, battery=self.bz.objects[p].get(POWER, {}).get("Percentage"))
+                   for p, d in self.bz.having(DEVICE).items() if d.get("Adapter") == path} if on else {}
+        linked = [d for d in devices.values() if d.get("Connected")]
+        if path is None:
+            self.fix_note.set_text("The Bluetooth service is not running." if not self.bz.alive else
+                                   "Your Bluetooth chip did not start. This happens when its firmware fails to load.")
+        self.fix_box.reveal(path is None)
+        self.status.set_text("Not available" if path is None else "Off" if not on else
+                             f"Connected to {linked[0].get('Alias', 'device')}" if len(linked) == 1 else
+                             f"{len(linked)} devices connected" if linked else "Searching…" if self.looking else "Not connected")
+        show = [d for d in devices.values() if d.get("Paired") or d.get("Connected") or
+                (d.get("Name") and (self.looking or "RSSI" in d or d["path"] in self.busy))]
+        show.sort(key=lambda d: (not d.get("Connected"), not d.get("Paired"), -(d.get("RSSI", -100) // 15), d.get("Alias", "").lower()))
+        self.radar.show_state(on)
+        self.radar.show_dots({d["path"]: (clamp((d.get("RSSI", -55) + 100) / 60), bool(d.get("Connected"))) for d in show
+                              if "RSSI" in d or d.get("Connected")})
+        self.empty.reveal(on and not show and not self.looking)
+        self.sync([(d["path"], d) for d in show[:20]], self.make_row)
+
+    # ---- searching: BlueZ stops by itself when this program disconnects
+    def scan(self):
+        path, adapter = self.adapter()
+        if not self.live or self.looking or not adapter.get("Powered"):
+            if self.live and path is None and self.bz.alive and not self.bz.objects:
+                GLib.timeout_add(400, self.scan)
+            return False
+        self.looking = True
+        self.radar.scan(True)
+        self.scan_button.set_label("Searching…")
+        self.scan_button.set_sensitive(False)
+        self.stop_id = GLib.timeout_add_seconds(20, self.timed_out)
+        self.bz.call(path, ADAPTER, "StartDiscovery", None,
+                     lambda _r, e: self.end_scan() if e and "InProgress" not in str(e) else None)
+        self.changed()
+        return False
+
+    def timed_out(self):
+        self.stop_id = 0
+        self.end_scan()
+        return False
+
+    def end_scan(self):
+        if self.stop_id:
+            GLib.source_remove(self.stop_id)
+            self.stop_id = 0
+        if self.looking:
+            self.looking = False
+            path, _ = self.adapter()
+            if path:
+                self.bz.call(path, ADAPTER, "StopDiscovery")
+        self.radar.scan(False)
+        self.scan_button.set_label("Search again")
+        self.scan_button.set_sensitive(True)
+        self.changed()
+
+    def hover(self, key):
+        self.radar.highlight(key)
+
+    # ---- rows
+    def make_row(self, key):
+        row = Row(self, key, self.clicked)
+        row.image, row.ring = icon("bluetooth-active"), Ring()
+        row.lead.pack_start(row.image, True, True, 0)
+        row.tail.pack_start(row.ring, False, False, 0)
+        return row
+
+    def paint_row(self, row, d):
+        set_icon(row.image, KINDS.get(d.get("Icon", ""), "bluetooth-active"), "bluetooth-active", "bluetooth")
+        row.name.set_text(d.get("Alias") or "Unknown device")
+        row.ring.set(d.get("battery") if d.get("Connected") else None)
+        add_class(row.body, "on", bool(d.get("Connected")))
+        doing = self.busy.get(row.key)
+        row.spinner.spin(bool(doing))
+        if doing:
+            row.say(doing)
+        elif row.key in self.failed:
+            row.say(self.failed[row.key], True)
+        else:
+            row.say("Connected" if d.get("Connected") else "Paired" if d.get("Paired") else "New")
+
+    def clicked(self, row):
+        d = row.data
+        if row.key in self.busy or (self.asking and self.asking[0] == row.key):
+            return
+        if row.drawer.get_reveal_child():
+            row.open(False)
+        elif d.get("Connected"):
+            line = box(False, 8)
+            line.pack_start(button("Disconnect", lambda: self.unlink(row)), True, True, 0)
+            line.pack_start(button("Forget", lambda: self.forget(row)), True, True, 0)
+            row.fill(line)
+            row.open()
+        elif row.key in self.failed and d.get("Paired"):
+            line = box(False, 8)
+            line.pack_start(button("Try again", lambda: self.link(row), "go"), True, True, 0)
+            line.pack_start(button("Forget", lambda: self.forget(row)), True, True, 0)
+            row.fill(line)
+            row.open()
+        else:
+            self.link(row)
+
+    # ---- actions
+    def link(self, row):
+        """Pair if new, trust so it reconnects by itself later, then connect. One quiet retry."""
+        path, name = row.key, row.data.get("Alias", "device")
+        row.open(False)
+        self.failed.pop(path, None)
+        paired = row.data.get("Paired")
+        self.end_scan()                                # searching slows down or breaks connecting on many chips
+
+        def connected(_result, error, again=True):
+            if error and "AlreadyConnected" not in str(error):
+                if again and "InProgress" not in str(error):
+                    GLib.timeout_add(1200, lambda: self.bz.call(path, DEVICE, "Connect", None, lambda r, e: connected(r, e, False), 30000))
+                    return
+                self.end(path, self.explain(str(error), name))
+            else:
+                self.end(path)
+
+        def join(_result=None, error=None):
+            if error and "AlreadyExists" not in str(error):
+                self.end(path, self.explain(str(error), name))
+                return
+            self.busy[path] = "Connecting…"
+            self.changed()
+            self.bz.set(path, DEVICE, "Trusted", GLib.Variant("b", True))
+            self.bz.call(path, DEVICE, "Connect", None, connected, 30000)
+        if paired:
+            join()
+        else:
+            self.busy[path] = "Pairing…"
+            self.changed()
+            self.bz.call(path, DEVICE, "Pair", None, join, 60000)
+
+    @staticmethod
+    def explain(error, name):
+        if "AuthenticationRejected" in error or "AuthenticationCanceled" in error:
+            return "Pairing was cancelled"
+        if "AuthenticationFailed" in error:
+            return "Pairing failed. Forget it on both sides and retry."
+        if "profile-unavailable" in error or "NotAvailable" in error:
+            return "Connected, but sound support is missing"
+        if "timeout" in error.lower() or "NoReply" in error or "page" in error:
+            return "No answer. Is it on and nearby?"
+        return "Couldn't connect. Is it on and nearby?"
+
+    def end(self, path, problem=""):
+        self.busy.pop(path, None)
+        self.failed.pop(path, None)
+        if problem:
+            self.failed[path] = problem
+        if self.asking and self.asking[0] == path:
+            self.asking = None
+            if path in self.rows:
+                self.rows[path].open(False)
+        self.bz.refresh()
+
+    def unlink(self, row):
+        row.open(False)
+        self.busy[row.key] = "Disconnecting…"
+        self.changed()
+        self.bz.call(row.key, DEVICE, "Disconnect", None, lambda *_: self.end(row.key))
+
+    def forget(self, row):
+        row.open(False)
+        self.failed.pop(row.key, None)
+        self.bz.call(row.data["Adapter"], ADAPTER, "RemoveDevice", GLib.Variant("(o)", (row.key,)), lambda *_: self.bz.refresh())
+
+    def power(self, on):
+        path, _ = self.adapter()
+        self.status.set_text("Turning on…" if on else "Turning off…")
+        if not on:
+            self.end_scan()
+
+        def done(_result, error):
+            if error:                                  # blocked by the airplane-mode switch
+                self.bz.refresh()
+                self.status.set_text("Couldn't turn it on. Try Restart Bluetooth.")
+                self.fix_note.set_text("The chip refused to switch on.")
+                self.fix_box.reveal(True)
+            elif on:
+                GLib.timeout_add(700, self.scan)
+
+        def switch(*_):
+            self.bz.set(path, ADAPTER, "Powered", GLib.Variant("b", on), done)
+        run(["rfkill", "unblock", "bluetooth"], switch) if on else switch()
+
+    def repair(self):
+        self.fix_button.set_sensitive(False)
+        self.fix_button.set_label("Restarting…")
+
+        def done(ok, _out):
+            self.fix_button.set_sensitive(True)
+            self.fix_button.set_label("Restart Bluetooth")
+            if not ok:
+                self.fix_note.set_text("Run s10-btfix once in a terminal, then this button can restart the chip.")
+            GLib.timeout_add(1500, self.bz.refresh)
+        run(["systemctl", "start", "--no-ask-password", "s10-bt-recover.service"], done)
+
+    # ---- pairing codes
+    def register(self):
+        if not self.agent:
+            iface = Gio.DBusNodeInfo.new_for_xml(AGENT_XML).interfaces[0]
+            self.agent = self.bz.bus.register_object(AGENT, iface, self.request, None, None)
+        self.bz.call("/org/bluez", "org.bluez.AgentManager1", "RegisterAgent", GLib.Variant("(os)", (AGENT, "KeyboardDisplay")),
+                     lambda *_: self.bz.call("/org/bluez", "org.bluez.AgentManager1", "RequestDefaultAgent", GLib.Variant("(o)", (AGENT,))))
+
+    def request(self, _bus, sender, _path, _iface, method, args, reply):
+        values = args.unpack()
+        row = self.rows.get(values[0]) if values else None
+        refuse = lambda: reply.return_dbus_error("org.bluez.Error.Rejected", "refused")  # noqa: E731
+        if method in ("Release", "Cancel"):
+            if self.asking:
+                path, self.asking = self.asking[0], None
+                if path in self.rows:
+                    self.rows[path].open(False)
+            reply.return_value(None)
+        elif row is None or not self.live:
+            refuse()                                   # nobody is looking: never accept silently
+        elif method == "AuthorizeService":
+            reply.return_value(None) if row.data.get("Paired") or row.key in self.busy else refuse()
+        elif method in ("DisplayPinCode", "DisplayPasskey"):
+            code = values[1] if method == "DisplayPinCode" else f"{values[1]:06d}"
+            self.prompt(row, "Type this code on the device, then press Enter", code)
+            reply.return_value(None)
+        elif method == "RequestConfirmation":
+            self.prompt(row, "Does the device show the same code?", f"{values[1]:06d}", lambda: reply.return_value(None), refuse)
+        elif method == "RequestAuthorization":
+            if row.key in self.busy:                   # you clicked it yourself
+                reply.return_value(None)
+            else:
+                self.prompt(row, "Allow this device to pair?", "", lambda: reply.return_value(None), refuse)
+        else:                                          # RequestPinCode, RequestPasskey
+            entry = Gtk.Entry(placeholder_text="Code shown by the device", max_length=16)
+
+            def send():
+                value = entry.get_text()
+                if method == "RequestPasskey" and not value.isdigit():
+                    refuse()
+                else:
+                    reply.return_value(GLib.Variant("(s)", (value,)) if method == "RequestPinCode" else GLib.Variant("(u)", (int(value),)))
+            self.prompt(row, "Enter the pairing code", "", send, refuse, entry)
+
+    def prompt(self, row, question, code, yes=None, no=None, entry=None):
+        self.asking = (row.key,)
+        parts = [label(question, "dim", True)]
+        if code:
+            big = label(code, "code")
+            big.set_xalign(.5)
+            parts.append(big)
+        if entry:
+            parts.append(entry)
+
+        def answer(action):
+            self.asking = None
+            row.open(False)
+            action()
+        if yes:
+            line = box(False, 8)
+            line.pack_start(button("Pair", lambda: answer(yes), "go"), True, True, 0)
+            line.pack_start(button("Cancel", lambda: answer(no)), True, True, 0)
+            parts.append(line)
+        row.fill(*parts)
+        row.open()
+        row.pinned = True                              # a pending code stays visible until it is answered
+        if entry:
+            on_enter(entry, lambda: answer(yes))
+            entry.grab_focus()
+
+
+# ------------------------------------------------------------------ battery
+def battery():
+    """Battery facts from the kernel, or None. Watts from power_now, or current x voltage."""
+    base = next((d for d in sorted((SYS / "power_supply").glob("*")) if read(d / "type") == "Battery" and read(d / "scope") != "Device"), None)
+    if not base:
+        return None
+    volts, amps, watts = num(base / "voltage_now"), num(base / "current_now"), num(base / "power_now")
+    kind = "energy" if num(base / "energy_full") else "charge"
+    now, full, design = (num(base / f"{kind}_{k}") for k in ("now", "full", "full_design"))
+    flow = watts if kind == "energy" and watts is not None else amps
+    if watts is None:
+        watts = (volts or 0) * (amps or 0) / 1e6
+    state, limit = read(base / "status"), num(base / "charge_control_end_threshold")
+    left = None
+    if flow and now is not None and full:
+        left = now / abs(flow) if state == "Discharging" else max(0, full * (limit or 100) / 100 - now) / abs(flow) if state == "Charging" else None
+    return {"percent": num(base / "capacity") or 0, "state": state, "watts": abs(watts) / 1e6, "left": left,
+            "health": round(full / design * 100) if full and design else None, "cycles": num(base / "cycle_count"), "limit": limit}
+
+
+class Cell(Canvas):
+    """Battery as a glass orb with liquid at the real level. Waves are livelier the more power flows."""
+    H, fps = 158, 40
+
+    def __init__(self):
+        super().__init__(INNER, self.H)
+        self.level, self.shown, self.t, self.info = 0., 0., 0., {}
+
+    def set(self, info):
+        self.info, self.level = info, info["percent"] / 100
+        self.wake()
+
+    def step(self, dt):
+        self.t += dt
+        self.shown += (self.level - self.shown) * min(1, dt * 3.2)
+        return True                                    # only ever runs while the panel is open
+
+    def paint(self, cr):
+        cx, cy, r = 76, self.H / 2, 66
+        charging, v = self.info.get("state") == "Charging", self.shown
+        colour = GREEN if charging else RED if v <= .10 else AMBER if v <= .25 else WHITE
+        lively = clamp(self.info.get("watts", 0) / 45, .12, 1)
+        cr.save()
+        cr.arc(cx, cy, r - 5, 0, 2 * math.pi)
+        cr.clip()
+        cr.set_source_rgba(1, 1, 1, .05)
+        cr.paint()
+        top = cy + (r - 5) * (1 - 2 * v)
+        for shift, alpha, speed in ((1.9, .28, 1.3), (0, .82, 1.9)):
+            cr.move_to(cx - r, cy + r)
+            for i in range(0, 2 * r + 4, 4):
+                y = top + (2 + 3 * lively) * math.sin(i * .055 + self.t * speed + shift) * min(1, 6 * v * (1.02 - v))
+                cr.line_to(cx - r + i, y)
+            cr.line_to(cx + r, cy + r)
+            cr.close_path()
+            cr.set_source_rgba(*colour, alpha)
+            cr.fill()
+        if charging:                                   # bubbles rise while charging
+            for i in range(9):
+                life = (self.t * (.22 + .05 * (i % 4)) + i * .37) % 1
+                y = cy + r - life * 2 * r
+                if y > top + 5:
+                    cr.set_source_rgba(1, 1, 1, .5 * math.sin(math.pi * life))
+                    cr.arc(cx + 42 * math.sin(i * 2.4 + self.t * .5), y, 1.6 + i % 3 * .8, 0, 2 * math.pi)
+                    cr.fill()
+        cr.restore()
+        cr.set_line_width(1.5)
+        cr.set_source_rgba(1, 1, 1, .22)
+        cr.arc(cx, cy, r, 0, 2 * math.pi)
+        cr.stroke()
+        for clip_top, clip_h, shade in ((0, top, 1.), (top, self.H, .07)):      # number inverts where liquid covers it
+            cr.save()
+            cr.rectangle(0, clip_top, 160, clip_h)
+            cr.clip()
+            text(cr, f"{v * 100:.0f}", cx, cy + 13, 38, (shade, shade, min(1, shade + .01), 1), 1, .5)
+            cr.restore()
+
+
+class Battery(Page):
+    LIMITS = (("60%", 60), ("80%", 80), ("100%", 100))
+    MODES = (("Quiet", "Quiet"), ("Balanced", "Balanced"), ("Turbo", "Performance"))
+
+    def __init__(self, app):
+        super().__init__(app, "Battery")
+        self.timer, self.cell, self.graph = 0, Cell(), Graph(46, (AMBER,))
+        self.watts, self.detail, self.wear = label("", "big"), label("", "dim", True), label("", "dim", True)
+        for item in (self.detail, self.wear):
+            item.set_max_width_chars(20)
+        side = box(True, 5, self.watts, self.detail, self.wear)
+        side.set_valign(Gtk.Align.CENTER)
+        side.set_margin_start(172)
+        top = Gtk.Overlay()
+        top.add(self.cell)
+        top.add_overlay(side)
+        top.set_overlay_pass_through(side, True)
+        self.modes = self.segments(self.MODES, self.set_mode)
+        self.limits = self.segments(self.LIMITS, self.set_limit)
+        self.limit_note = label("", "dim", True)
+        self.awake = Switch(self.set_awake)
+        stay = box(False, 10)
+        stay.pack_start(box(True, 1, label("Stay awake"), label("No auto-lock or sleep", "dim")), True, True, 0)
+        stay.pack_end(self.awake, False, False, 0)
+        self.limit_box = box(True, 8, label("Stop charging at", "cap"), self.limits[0], self.limit_note)
+        self.add(top, self.graph, label("Performance", "cap"), self.modes[0], self.limit_box, stay)
+
+    def segments(self, options, action):
+        line = box(False, 8)
+        line.set_homogeneous(True)
+        made = {}
+        for name, value in options:
+            made[value] = button(name, lambda v=value: action(v))
+            line.pack_start(made[value], True, True, 0)
+        return line, made
+
+    @staticmethod
+    def mark(group, value):
+        for key, item in group[1].items():
+            add_class(item, "on", key == value)
+
+    def start(self):
+        super().start()
+        self.limit_note.set_text("")
+        self.update()
+        self.timer = GLib.timeout_add(1000, self.update)
+        self.read_mode()
+        run([os.path.expanduser("~/.local/bin/s10-awake"), "status"], lambda _ok, out: self.awake.show_state(out.strip() == "on"))
+
+    def stop(self):
+        super().stop()
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = 0
+
+    def update(self):
+        info = battery()
+        if not info:
+            self.status.set_text("No battery found")
+            return True
+        state = info["state"]
+        self.cell.set(info)
+        self.graph.colours = (GREEN if state == "Charging" else AMBER,)
+        self.graph.add(info["watts"])
+        self.status.set_text({"Charging": "Charging", "Discharging": "On battery", "Full": "Fully charged"}.get(state, "Plugged in, not charging"))
+        self.watts.set_text(f"{info['watts']:.1f} W")
+        goal = f"{info['limit']}%" if info["limit"] and info["limit"] < 100 else "full"
+        self.detail.set_text((f"{hours(info['left'])} to {goal}" if state == "Charging" else f"{hours(info['left'])} left")
+                             if info["left"] and info["left"] < 48 else "going in" if state == "Charging" else "being used" if state == "Discharging" else "")
+        facts = [f"Health {info['health']}%"] if info["health"] else []
+        facts += [f"{info['cycles']} cycles"] if info["cycles"] else []
+        self.wear.set_text("\n".join(facts))
+        self.limit_box.set_visible(info["limit"] is not None)
+        self.mark(self.limits, info["limit"])
+        return True
+
+    def read_mode(self, *_):
+        run(["asusctl", "profile", "get"], lambda _ok, out: self.mark(self.modes, next(
+            (line.split(":", 1)[1].strip() for line in out.splitlines() if line.startswith("Active profile")), None)))
+
+    def set_mode(self, value):
+        self.mark(self.modes, value)
+
+        def done(*_):
+            self.read_mode()
+            subprocess.Popen(["pkill", "-RTMIN+8", "waybar"])
+        run(["asusctl", "profile", "set", value], done)
+
+    def set_limit(self, value):
+        self.mark(self.limits, value)
+
+        def check():
+            info = battery() or {}
+            self.limit_note.set_text("Your laptop refused this limit" if info.get("limit") != value else
+                                     "Best for a laptop that is mostly plugged in" if value < 100 else "Full range, wears the battery faster")
+            self.update()
+            return False
+        run(["asusctl", "battery", "limit", str(value)], lambda *_: GLib.timeout_add(400, check))
+
+    def set_awake(self, on):
+        run([os.path.expanduser("~/.local/bin/s10-awake"), "on" if on else "off"])
+
+
+# ------------------------------------------------------------------ sound
+class Volume(Pill):
+    """Slider that sends at most one volume change at a time, always the newest."""
+
+    def __init__(self, name, kind, index, value):
+        super().__init__(name, value, lambda v: f"{v * 100:.0f}%", self.send)
+        self.kind, self.index, self.sending, self.next = kind, index, False, None
+        self.add_events(Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK)
+        self.connect("scroll-event", self.scroll)
+
+    def scroll(self, _w, ev):
+        smooth, _dx, dy = ev.get_scroll_deltas()
+        if not smooth:
+            dy = {Gdk.ScrollDirection.UP: -1, Gdk.ScrollDirection.DOWN: 1}.get(ev.direction, 0)
+        if dy and self.set_value(clamp(self.value - dy * .03)):
+            self.on_change(self.value)
+        return True
+
+    def send(self, value):
+        self.next = value
+        if not self.sending:
+            self.push()
+
+    def push(self):
+        value, self.next, self.sending = self.next, None, True
+        run(["pactl", f"set-{self.kind}-volume", str(self.index), f"{round(value * 100)}%"], self.sent)
+
+    def sent(self, *_):
+        self.sending = False
+        if self.next is not None:
+            self.push()
+
+
+class Sound(Page):
+    def __init__(self, app):
+        super().__init__(app, "Sound")
+        self.watch, self.wait, self.apps, self.muted = None, 0, {}, {}
+        self.out, self.mic = Volume("Speakers", "sink", "@DEFAULT_SINK@", 0), Volume("Microphone", "source", "@DEFAULT_SOURCE@", 0)
+        self.app_box = box(True, 8)
+        self.app_part = Slide(box(True, 8, label("Apps", "cap"), self.app_box))
+        lines = []
+        for pill, kind, names in ((self.out, "sink", ("audio-volume-high", "audio-volume-muted")),
+                                  (self.mic, "source", ("audio-input-microphone", "microphone-sensitivity-muted"))):
+            pill.set_size_request(INNER - 50, pill.H)
+            image = icon(*names)
+            mute = add_class(Gtk.Button(), "mute")
+            mute.set_size_request(42, 42)
+            mute.add(image)
+            mute.connect("clicked", lambda _b, k=kind: run(["pactl", f"set-{k}-mute", f"@DEFAULT_{k.upper()}@", "toggle"], lambda *_: self.load()))
+            self.muted[kind] = (mute, image, names)
+            lines.append(box(False, 8, mute, pill))
+        self.add(*lines, self.app_part, label("Devices", "cap"), self.make_list(), button("Open mixer", self.mixer))
+
+    def start(self):
+        super().start()
+        self.load()
+        try:                                           # pactl reports every change, so nothing polls
+            self.watch = Gio.Subprocess.new(["pactl", "subscribe"], Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE)
+            self.stream = Gio.DataInputStream.new(self.watch.get_stdout_pipe())
+            self.stream.read_line_async(GLib.PRIORITY_DEFAULT, None, self.event)
+        except GLib.Error:
+            self.watch = None
+
+    def stop(self):
+        super().stop()
+        if self.watch:
+            self.watch.send_signal(signal.SIGTERM)
+            self.watch = None
+
+    def event(self, stream, result):
+        try:
+            line, _n = stream.read_line_finish_utf8(result)
+        except GLib.Error:
+            return
+        if line is None or not self.live:
+            return
+        if "client" not in line and not self.wait:
+            self.wait = GLib.timeout_add(90, self.load)
+        stream.read_line_async(GLib.PRIORITY_DEFAULT, None, self.event)
+
+    def load(self):
+        self.wait = 0
+        run(["pactl", "-f", "json", "list"], self.loaded)
+        return False
+
+    @staticmethod
+    def level(item):
+        found = [int(c["value_percent"].strip().rstrip("%")) for c in item.get("volume", {}).values()]
+        return max(found, default=0) / 100
+
+    def loaded(self, ok, out):
+        if not ok:
+            self.status.set_text("The sound server is not answering")
+            return
+
+        def named(_ok, info):
+            try:
+                self.show_sound(json.loads(out), json.loads(info))
+            except (ValueError, KeyError) as error:
+                self.status.set_text("Couldn't read the sound devices")
+                print("sound:", repr(error), flush=True)
+        run(["pactl", "-f", "json", "info"], named)
+
+    def show_sound(self, data, info):
+        sinks = data.get("sinks", [])
+        mics = [s for s in data.get("sources", []) if not s["name"].endswith(".monitor")]
+        for pill, kind, items, chosen in ((self.out, "sink", sinks, info["default_sink_name"]), (self.mic, "source", mics, info["default_source_name"])):
+            now = next((i for i in items if i["name"] == chosen), None)
+            if not now:
+                continue
+            if not pill.drag and not pill.sending:
+                pill.set_value(clamp(self.level(now)))
+            muted, (mute, image, names) = bool(now.get("mute")), self.muted[kind]
+            set_icon(image, names[1] if muted else names[0], names[0])
+            pill.set_opacity(.45 if muted else 1)
+            if kind == "sink":
+                self.status.set_text("Muted" if muted else now.get("description", ""))
+        playing = {s["index"]: s for s in data.get("sink_inputs", []) if "easyeffects" not in str(s.get("properties", {})).lower()}
+        for index in set(self.apps) - set(playing):
+            self.apps.pop(index).destroy()
+        for index, item in playing.items():
+            props = item.get("properties", {})
+            if index not in self.apps:
+                pill = self.apps[index] = Volume(props.get("application.name") or props.get("media.name") or "App", "sink-input", index, clamp(self.level(item)))
+                self.app_box.pack_start(pill, False, False, 0)
+                pill.show()
+            elif not self.apps[index].drag and not self.apps[index].sending:
+                self.apps[index].set_value(clamp(self.level(item)))
+        self.app_part.reveal(bool(self.apps))
+        rows = [("sink:" + s["name"], (s, True, s["name"] == info["default_sink_name"])) for s in sinks]
+        rows += [("source:" + s["name"], (s, False, s["name"] == info["default_source_name"])) for s in mics]
+        self.sync(rows, self.make_row)
+
+    def make_row(self, key):
+        row = Row(self, key, self.choose)
+        row.lead.pack_start(icon(*(("audio-speakers",) if key.startswith("sink:") else ("audio-input-microphone",))), True, True, 0)
+        row.tick_ = icon("object-select", "emblem-ok")
+        row.tail.pack_start(row.tick_, False, False, 0)
+        return row
+
+    def paint_row(self, row, data):
+        item, output, on = data
+        row.name.set_text(item.get("description") or item["name"])
+        row.say("Output" if output else "Input")
+        row.tick_.set_opacity(1 if on else 0)
+        add_class(row.body, "on", on)
+
+    def choose(self, row):
+        kind, name = row.key.split(":", 1)
+
+        def moved(*_):
+            if kind == "sink":
+                for index in self.apps:                # bring what is already playing along
+                    run(["pactl", "move-sink-input", str(index), name])
+            self.load()
+        run(["pactl", f"set-default-{kind}", name], moved)
+
+    def mixer(self):
+        run(["pavucontrol"])
+        self.app.close()
+
+
+# ------------------------------------------------------------------ stage
+class Card(Gtk.EventBox):
+    """The visible panel. Opening and closing scale and fade everything it contains."""
+
+    def __init__(self):
+        super().__init__(visible_window=False)
+        self.shown = 0.
+
+    def do_draw(self, cr):
+        if self.shown >= 1:
+            return Gtk.EventBox.do_draw(self, cr)
+        if self.shown <= 0:
+            return False
+        w, s = self.get_allocated_width(), .94 + .06 * self.shown
+        cr.push_group()
+        cr.translate(w / 2, 0)
+        cr.scale(s, s)
+        cr.translate(-w / 2, -10 * (1 - self.shown))
+        Gtk.EventBox.do_draw(self, cr)
+        cr.pop_group_to_source()
+        cr.paint_with_alpha(clamp(self.shown * 1.4))
+        return False
+
+
+class Stage:
+    """The card's own small window, over a clear full-size sheet that catches outside clicks.
+
+    Two windows because GTK copies a window's whole buffer every frame: 8 MB for a full screen, 1 MB for
+    the card. The sheet is drawn once. It starts below the bar, so the bar stays clickable for switching.
+    """
+    PAGES = {"wifi": Wifi, "bluetooth": Bluetooth, "battery": Battery, "sound": Sound}
+
+    def __init__(self, app):
+        self.app, self.name, self.goal, self.x, self.tick, self.last = app, None, 0., None, 0, 0.
+        self.sheet = self.layer(Layer.Edge.TOP, Layer.Edge.BOTTOM, Layer.Edge.LEFT, Layer.Edge.RIGHT)
+        Layer.set_layer(self.sheet, Layer.Layer.TOP)   # above your windows, always below the card
+        self.win = self.layer(Layer.Edge.TOP, Layer.Edge.RIGHT)
+        screen = Gdk.Display.get_default().get_monitor(0).get_geometry().height
+        self.win.set_size_request(WIDTH + 2, min(860, screen - 80))
+        Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.EXCLUSIVE)
+        self.win.connect("key-press-event", self.key)
+        self.card = Card()
+        self.card.set_halign(Gtk.Align.CENTER)
+        self.card.set_valign(Gtk.Align.START)
+        self.card.set_margin_top(8)
+        self.card.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        self.card.connect("button-press-event", lambda *_: True)
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=260,
+                               vhomogeneous=False, hhomogeneous=True, interpolate_size=True)
+        self.stack.set_size_request(WIDTH, -1)
+        frame = add_class(box(True, 0, self.stack), "card")
+        self.card.add(frame)
+        around = Gtk.EventBox(visible_window=False)    # the clear part of the card's window, below a short panel
+        around.add(self.card)
+        around.connect("button-press-event", lambda *_: self.close() or True)
+        self.win.add(around)
+        self.sheet.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        self.sheet.connect("button-press-event", lambda *_: self.close() or True)
+        self.pages = {}
+
+    def layer(self, *edges):
+        win = add_class(Gtk.ApplicationWindow(application=self.app), "s10-stage")
+        visual = win.get_screen().get_rgba_visual()
+        if visual:
+            win.set_visual(visual)
+        win.set_app_paintable(True)
+        Layer.init_for_window(win)
+        Layer.set_namespace(win, "s10-stage")
+        Layer.set_layer(win, Layer.Layer.OVERLAY)
+        for edge in edges:
+            Layer.set_anchor(win, edge, True)
+        return win
+
+    def spot(self, name):
+        return max(12, SPOT[name] - WIDTH // 2)
+
+    def toggle(self, name):
+        if name not in self.PAGES:
+            return
+        if self.goal and name == self.name:
+            self.close()
+            return
+        if name not in self.pages:
+            page = self.pages[name] = self.PAGES[name](self.app)
+            self.stack.add_named(page, name)
+            page.show_all()
+        opening = not self.goal
+        if self.name and not opening:
+            self.pages[self.name].stop()
+        self.name, self.goal = name, 1.
+        if opening and self.card.shown <= 0:
+            self.x = self.spot(name)
+            Layer.set_margin(self.win, Layer.Edge.RIGHT, round(self.x))
+            self.stack.set_transition_duration(0)
+        self.stack.set_visible_child_name(name)
+        self.stack.set_transition_duration(260)
+        self.pages[name].start()
+        self.sheet.show()
+        self.win.show_all()
+        self.win.set_focus(None)                       # no control reacts to a stray key press
+        self.animate()
+
+    def close(self):
+        if self.goal:
+            self.goal = 0.
+            self.pages[self.name].stop()
+            Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.NONE)     # typing goes back to your window at once
+            self.animate()
+
+    def animate(self):
+        if self.goal:
+            Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.EXCLUSIVE)
+        if not self.tick:
+            self.last = time.monotonic()
+            self.tick = self.win.add_tick_callback(self.frame)
+
+    def frame(self, *_):
+        now = time.monotonic()
+        dt, self.last = min(now - self.last, .034), now
+        self.card.shown += (self.goal - self.card.shown) * min(1, dt * (15 if self.goal else 22))
+        if abs(self.goal - self.card.shown) < .008:
+            self.card.shown = self.goal
+        want = self.spot(self.name)
+        self.x += (want - self.x) * min(1, dt * 14)
+        if abs(want - self.x) < .6:
+            self.x = want
+        if Layer.get_margin(self.win, Layer.Edge.RIGHT) != round(self.x):
+            Layer.set_margin(self.win, Layer.Edge.RIGHT, round(self.x))
+        self.card.queue_draw()
+        if self.card.shown == self.goal and self.x == want:
+            self.tick = 0
+            if not self.goal:
+                self.win.hide()
+                self.sheet.hide()
+            return False
+        return True
+
+    def key(self, _w, ev):
+        if Gdk.keyval_name(ev.keyval) == "Escape":
+            self.close()
+            return True
+        return False
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="dev.s10.panels", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.stage = None
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        action = Gio.SimpleAction.new("toggle", GLib.VariantType.new("s"))
+        action.connect("activate", lambda _a, name: self.toggle(name.get_string()))
+        self.add_action(action)
+        action = Gio.SimpleAction.new("close", None)
+        action.connect("activate", lambda *_: self.close())
+        self.add_action(action)
+        self.hold()                                    # stay ready between clicks
+
+    def do_command_line(self, line):
+        args = line.get_arguments()[1:]
+        if args and not args[0].startswith("-"):
+            self.toggle(args[0])
+        return 0
+
+    def toggle(self, name):
+        if self.stage is None:
+            self.stage = Stage(self)
+        subprocess.Popen(["pkill", "-f", "python3 .*/s10-bright-panel$"])      # one panel at a time
+        self.stage.toggle(name)
+
+    def close(self):
+        if self.stage:
+            self.stage.close()
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    sys.exit(App().run(sys.argv))

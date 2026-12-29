@@ -25,6 +25,7 @@ case "${1:-}" in
   up)   v=$(( $(pct) + ${2:-5} )); [ $v -gt 100 ] && v=100; apply "$v" ;;
   down) v=$(( $(pct) - ${2:-5} )); apply "$v" ;;
   set)  apply "${2:?percent}" ;;
-  menu) exec "$HOME/.local/bin/s10-bright-panel" ;;
+  menu) gapplication action dev.s10.panels close 2>/dev/null
+        exec "$HOME/.local/bin/s10-bright-panel" ;;
   *) echo "usage: s10-bright up|down [step] | set <percent> | menu"; exit 2 ;;
 esac

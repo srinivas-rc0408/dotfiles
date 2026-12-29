@@ -6,9 +6,10 @@ window#waybar { background: transparent; color: #e8e8e8; }
   border-radius: 14px;
   padding: 0 6px;
 }
-#workspaces button { color: #e8e8e8; padding: 0 8px; border-radius: 10px; transition: all 0.25s ease; }
-#workspaces button.active { color: #0c0c0e; background: #ffffff; }
-#workspaces button:hover { background: rgba(255,255,255,0.14); }
+#workspaces button { color: #e8e8e8; background: transparent; box-shadow: none; text-shadow: none; padding: 0 8px; margin: 4px 1px; border-radius: 9px;
+  transition: background-color 220ms ease, color 220ms ease, padding 260ms cubic-bezier(0.22, 1, 0.36, 1); }
+#workspaces button:hover { background: rgba(255,255,255,0.14); box-shadow: none; text-shadow: none; }
+#workspaces button.active, #workspaces button.active:hover { color: #0c0c0e; background: #f2f2f4; padding: 0 13px; }
 #window { color: #e8e8e8; padding: 0 10px; }
 #mpris { color: #e8e8e8; padding: 0 10px; }
 #cpu { color: #e8e8e8; padding: 0 8px; }
@@ -30,7 +31,6 @@ window#waybar { background: transparent; color: #e8e8e8; }
 #custom-notes { color: #e8e8e8; padding: 0 10px; font-size: 15px; }
 
 window#waybar { background-color: transparent; }
-#workspaces button.active { background-color: rgba(255,255,255,0.90); color: #0c0c0e; }
 
 #temperature, #custom-profile { padding: 0 10px; }
 #custom-profile { font-weight: 600; }
@@ -40,7 +40,7 @@ window#waybar { background-color: transparent; }
 #battery.charging, #battery.plugged { color: #ffffff; }
 
 tooltip {
-  background: rgba(12, 12, 14, 0.62);
+  background: rgba(15, 15, 19, 0.97);
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 16px;
   box-shadow: none;
@@ -73,7 +73,7 @@ tooltip label {
   border-radius: 999px;
   transition: background-color 180ms ease, color 180ms ease;
 }
-#mpris:hover, #pulseaudio:hover, #network:hover, #backlight:hover,
+#mpris:hover, #pulseaudio:hover, #network:hover, #backlight:hover, #battery:hover,
 #custom-notify:hover, #custom-power:hover { background-color: rgba(255, 255, 255, 0.10); }
 
 #bluetooth { padding: 0 10px; border-radius: 999px; transition: background-color 180ms ease, color 180ms ease; }

@@ -40,12 +40,12 @@ class StateTests(unittest.TestCase):
             with patch.dict(G, STATE=path):
                 self.assertEqual(module["load_prefs"](), module["DEFAULT_PREFS"])
                 save({}, "", False, {"opacity": .4, "accent": "rose", "clock24": False})
-                self.assertEqual(module["load_prefs"](), {"opacity": .4, "panel": .72, "accent": "rose", "clock24": False})
+                self.assertEqual(module["load_prefs"](), {"opacity": .4, "accent": "rose", "clock24": False})
                 save({}, "", False)  # prefs are preserved when not passed
                 self.assertEqual(module["load_prefs"]()["accent"], "rose")
-                path.write_text('{"prefs":{"opacity":7,"panel":0,"accent":"nope"}}')
+                path.write_text('{"prefs":{"opacity":7,"accent":"nope"}}')
                 prefs = module["load_prefs"]()
-                self.assertEqual((prefs["opacity"], prefs["panel"], prefs["accent"]), (.95, .35, "mint"))
+                self.assertEqual((prefs["opacity"], prefs["accent"]), (.95, "mint"))
 
 
 class MetricTests(unittest.TestCase):
@@ -333,6 +333,75 @@ class AutosplitTests(unittest.TestCase):
                    for name in ("horizontal-view-movement", "window-movement", "window-resize")}
         self.assertEqual(len(springs), 1)
         self.assertIn("damping-ratio=1.0", springs.pop())
+
+
+class PanelTests(unittest.TestCase):
+    """Bar panels (s10-panels). None of these need a display."""
+    ROOT = Path(__file__).resolve().parents[1]
+
+    @classmethod
+    def setUpClass(cls):
+        from importlib.machinery import SourceFileLoader
+        from importlib.util import module_from_spec, spec_from_loader
+        loader = SourceFileLoader("s10_panels", str(cls.ROOT / ".local/bin/s10-panels"))
+        cls.p = module_from_spec(spec_from_loader(loader.name, loader))
+        loader.exec_module(cls.p)
+
+    def test_wifi_security_names(self):
+        kind = self.p.Wifi.security
+        self.assertEqual(kind({"RsnFlags": 0x100}), "wpa-psk")
+        self.assertEqual(kind({"RsnFlags": 0x500}), "wpa-psk")       # WPA2/WPA3 mixed
+        self.assertEqual(kind({"RsnFlags": 0x400}), "sae")
+        self.assertEqual(kind({"RsnFlags": 0x200}), "enterprise")
+        self.assertEqual(kind({"Flags": 1}), "wep")
+        self.assertEqual(kind({"Flags": 0}), "")
+
+    def test_battery_time_respects_charge_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bat = Path(tmp, "power_supply/BAT1")
+            bat.mkdir(parents=True)
+            for name, value in {"type": "Battery", "status": "Charging", "capacity": 60, "voltage_now": 16_000_000, "current_now": 2_000_000,
+                                "charge_now": 2_400_000, "charge_full": 4_000_000, "charge_full_design": 5_000_000,
+                                "charge_control_end_threshold": 80}.items():
+                (bat / name).write_text(str(value))
+            old, self.p.SYS = self.p.SYS, Path(tmp)
+            try:
+                info = self.p.battery()
+            finally:
+                self.p.SYS = old
+        self.assertAlmostEqual(info["watts"], 32.0)
+        self.assertAlmostEqual(info["left"], .4)                     # (80 % of 4 Ah - 2.4 Ah) / 2 A
+        self.assertEqual(info["health"], 80)
+
+    def test_units(self):
+        self.assertEqual(self.p.rate(999), "999 B/s")
+        self.assertEqual(self.p.rate(12_500), "12 KB/s")
+        self.assertEqual(self.p.rate(5_250_000), "5.2 MB/s")
+        self.assertEqual(self.p.hours(1.5), "1 h 30 min")
+
+    def test_pairing_is_refused_when_nobody_is_looking(self):
+        from types import SimpleNamespace as NS
+        answers = []
+        reply = NS(return_dbus_error=lambda name, _text: answers.append(name), return_value=lambda *_: answers.append("accepted"))
+        args = self.p.GLib.Variant("(ou)", ("/org/bluez/hci0/dev_X", 1234))
+        page = NS(rows={"/org/bluez/hci0/dev_X": NS(key="x")}, live=False, asking=None)
+        self.p.Bluetooth.request(page, None, None, None, None, "RequestConfirmation", args, reply)
+        self.assertEqual(answers, ["org.bluez.Error.Rejected"])
+
+    def test_every_bar_click_starts_something_that_exists(self):
+        import json, re
+        bar = (self.ROOT / ".config/waybar/config.jsonc").read_text()
+        json.loads(bar)
+        for name in set(re.findall(r"~/[.]local/bin/([a-z0-9-]+)", bar)):
+            self.assertTrue((self.ROOT / ".local/bin" / name).exists(), name)
+
+    def test_popups_are_solid(self):
+        """See-through popups print their text over the text behind them (29 Dec screenshots)."""
+        self.assertIn(b".card { background-color: rgb(", self.p.CSS)
+        self.assertIn("--noti-bg-alpha: 1;", (self.ROOT / ".config/swaync/style.css").read_text())
+
+    def test_widget_manager_rule_matches_its_real_window_name(self):
+        self.assertIn('match app-id="^s10-widgets$"', (self.ROOT / ".config/niri/config.kdl").read_text())
 
 
 class SafetyTests(unittest.TestCase):

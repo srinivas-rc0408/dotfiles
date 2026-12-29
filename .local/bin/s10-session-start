@@ -21,6 +21,7 @@ setsid -f waybar >/dev/null 2>&1
 setsid -f swaync >/dev/null 2>&1
 setsid -f "$HOME/.local/bin/s10-vwall" >/dev/null 2>&1
 setsid -f "$HOME/.local/bin/viz-daemon" >/dev/null 2>&1
+setsid -f /usr/bin/python3 "$HOME/.local/bin/s10-panels" --warm >/dev/null 2>&1   # bar panels, hidden and ready
 systemctl --user restart s10-dash s10-dash-input s10-eyes
 systemctl --user start s10-widgets.service
 # Clipboard history can hold passwords: start every boot with an empty one.
