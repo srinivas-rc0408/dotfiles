@@ -502,6 +502,70 @@ def rounded(cr, x, y, w, h, r):
     cr.close_path()
 
 
+def glide(bar, goal):
+    """Ease a meter to its new value. No frames are drawn for tiny changes or while windows cover the desktop."""
+    if Desktop.covered or abs(goal - bar.get_fraction()) < .01:
+        bar.goal = goal
+        bar.set_fraction(goal)
+        return
+    bar.goal = goal
+    if getattr(bar, "gliding", False):
+        return
+    bar.gliding = True
+
+    def step(_bar, _clock):
+        now = bar.get_fraction()
+        if abs(bar.goal - now) < .004:
+            bar.set_fraction(bar.goal)
+            bar.gliding = False
+            return False
+        bar.set_fraction(now + (bar.goal - now) * .16)
+        return True
+    bar.add_tick_callback(step)
+
+
+class Desktop:
+    """Knows whether a window covers the desktop, from niri's event stream, so animation costs nothing unseen."""
+    covered, _spaces, _on = False, {}, False
+
+    @classmethod
+    def watch(cls):
+        if not cls._on and os.environ.get("NIRI_SOCKET"):
+            cls._on = True
+            threading.Thread(target=cls._loop, daemon=True).start()
+
+    @classmethod
+    def feed(cls, ev):
+        if "WorkspacesChanged" in ev:
+            cls._spaces = {w["id"]: w for w in ev["WorkspacesChanged"]["workspaces"]}
+        elif "WorkspaceActivated" in ev:
+            on = cls._spaces.get(ev["WorkspaceActivated"]["id"])
+            if on:
+                for w in cls._spaces.values():
+                    if w.get("output") == on.get("output"):
+                        w["is_active"] = w is on
+        elif "WorkspaceActiveWindowChanged" in ev:
+            change = ev["WorkspaceActiveWindowChanged"]
+            if change["workspace_id"] in cls._spaces:
+                cls._spaces[change["workspace_id"]]["active_window_id"] = change["active_window_id"]
+        shown = [w for w in cls._spaces.values() if w.get("is_active")]
+        cls.covered = bool(shown) and all(w.get("active_window_id") is not None for w in shown)
+
+    @classmethod
+    def _loop(cls):
+        while True:
+            try:
+                with subprocess.Popen(["niri", "msg", "--json", "event-stream"], stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, text=True) as proc:
+                    for line in proc.stdout:
+                        if line.startswith('{"Workspace'):
+                            cls.feed(json.loads(line))
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                print(f"desktop watch: {e}", flush=True)
+            cls.covered = False
+            time.sleep(2)
+
+
 def set_state(bar, name):
     ctx = bar.get_style_context()
     for cls in ("low", "warn", "hot"):
@@ -514,10 +578,10 @@ def set_state(bar, name):
 SPECS = {}
 
 
-def widget(key, name, desc, cat, icon, w, h, every=1):
+def widget(key, name, desc, cat, icon, w, h, every=1, secs=None):
     def register(cls):
-        # every = units of 5 s (unchanged meaning); the scheduler ticks each second, clocks every tick
-        ticks = 1 if cat == "Time" else every * 5
+        # every = units of 5 s, or give secs; the scheduler ticks each second, clocks every tick
+        ticks = 1 if cat == "Time" else secs or every * 5
         cls.key, cls.name, cls.desc, cls.cat, cls.icon, cls.w, cls.h, cls.every = key, name, desc, cat, icon, w, h, ticks
         SPECS[key] = cls
         return cls
@@ -534,6 +598,71 @@ class ClockW:
         now = dt.datetime.now()
         c.s["t"].set_text(fmt_time(now, c.app.prefs["clock24"]))
         c.s["d"].set_text(now.strftime("%A, %d %B"))
+
+
+@widget("flow", "Flow clock", "Digital time with a sweeping second hand", "Time", "◉", 250, 262)
+class FlowW:
+    """Same dial as the lock screen. 30 frames a second look continuous here: the hand moves under half a pixel per frame."""
+    SIZE = 214
+
+    def build(self, c):
+        Desktop.watch()
+        area = Gtk.DrawingArea()
+        area.set_size_request(self.SIZE, self.SIZE)
+        area.connect("draw", lambda _w, cr: self.draw(c, cr))
+        c.body.pack_start(area, False, False, 0)
+        c.s["area"], c.s["timer"] = area, 0
+        self.start(c)
+
+    def start(self, c):
+        gap = 50 if (power_info() or {}).get("raw") == "Discharging" else 33
+
+        def frame():
+            if not c.alive or Desktop.covered:
+                c.s["timer"] = 0
+                return False
+            c.s["area"].queue_draw()
+            return True
+        c.s["timer"] = GLib.timeout_add(gap, frame)
+
+    def update(self, c):
+        if not c.s["timer"] and not Desktop.covered:
+            self.start(c)
+
+    def draw(self, c, cr):
+        wall = time.time()
+        now = dt.datetime.fromtimestamp(wall)
+        sec, mid, r = now.second + wall % 1, self.SIZE / 2, self.SIZE / 2 - 5
+        accent = [v / 255 for v in hex_rgb(ACCENTS[c.app.prefs["accent"]])]
+        cr.set_line_cap(1)
+        for i in range(60):
+            age, long = (sec - i) % 60, i % 5 == 0
+            glow = math.exp(-age / 9)
+            length = (9 if long else 5) + 3 * math.exp(-age / 1.6)
+            sin, cos = math.sin(i * math.pi / 30), math.cos(i * math.pi / 30)
+            cr.set_source_rgba(1, 1, 1, min(1, (.36 if long else .18) + .75 * glow))
+            cr.set_line_width(1.7)
+            cr.move_to(mid + sin * r, mid - cos * r)
+            cr.line_to(mid + sin * (r - length), mid - cos * (r - length))
+            cr.stroke()
+        x, y = mid + math.sin(sec * math.pi / 30) * (r - 17), mid - math.cos(sec * math.pi / 30) * (r - 17)
+        for size, alpha in ((7, .16), (3.2, 1)):
+            cr.set_source_rgba(*accent, alpha)
+            cr.arc(x, y, size, 0, 2 * math.pi)
+            cr.fill()
+        clock24 = c.app.prefs["clock24"]
+        self.text(cr, fmt_time(now, clock24).split()[0], 46, 1, mid, mid + 10, (1, 1, 1, 1))
+        self.text(cr, f"{now.second:02d}" + ("" if clock24 else now.strftime("  %p")), 15, 0, mid, mid + 36, (.72, .72, .76, 1))
+        self.text(cr, now.strftime("%a %d %b"), 12, 0, mid, mid - 44, (.64, .64, .67, 1))
+        return False
+
+    @staticmethod
+    def text(cr, value, size, weight, x, y, rgba):
+        cr.select_font_face("Inter", 0, weight)
+        cr.set_font_size(size)
+        cr.set_source_rgba(*rgba)
+        cr.move_to(x - cr.text_extents("0" * len(value) if value.isdigit() else value).x_advance / 2, y)
+        cr.show_text(value)
 
 
 @widget("analog", "Analog clock", "A minimal watch face", "Time", "◔", 188, 214)
@@ -613,7 +742,7 @@ class WorldW:
             day.set_text({0: "today", 1: "tomorrow", -1: "yesterday"}.get(offset, ""))
 
 
-@widget("system", "System", "CPU and memory usage", "System", "▥", 270, 151)
+@widget("system", "System", "CPU and memory usage", "System", "▥", 270, 151, secs=2)   # same window as the bar
 class SystemW:
     def build(self, c):
         c.s["cpu"], c.s["mem"], c.s["last"] = c.meter("CPU   …"), c.meter("Memory"), None
@@ -628,7 +757,7 @@ class SystemW:
         c.set_meter(c.s["mem"], f"Memory   {mem:.0%}", mem, "hot" if mem > .92 else "warn" if mem > .8 else "")
 
 
-@widget("hw", "Hardware", "CPU temperature and GPU state", "System", "⚙", 270, 140, 2)
+@widget("hw", "Hardware", "CPU temperature and GPU state", "System", "⚙", 270, 140, secs=3)
 class HardwareW:
     def build(self, c):
         c.s["cpu"], c.s["gpu"] = c.meter("CPU temperature"), c.meter("GPU")
@@ -652,14 +781,14 @@ class HardwareW:
             c.s["note"].set_text("Idle, saving battery")
         elif "util" in gpu:
             c.set_meter(c.s["gpu"], f"GPU   {gpu['util']:.0f}%  ·  {gpu['temp']:.0f}°C", gpu["util"] / 100)
-            c.s["note"].set_text(f"VRAM {gpu['used'] / 1024:.1f} / {gpu['total'] / 1024:.1f} GB")
+            c.s["note"].set_text(f"VRAM {gpu['used'] / 1024:.1f} / {gpu['total'] / 1024:.1f} GiB")
         else:
             lbl.set_text("GPU   awake")
             bar.set_fraction(0)
             c.s["note"].set_text("In use by an app")
 
 
-@widget("net", "Network", "Live download and upload speed", "System", "⇅", 270, 118)
+@widget("net", "Network", "Live download and upload speed", "System", "⇅", 270, 118, secs=2)
 class NetW:
     def build(self, c):
         c.s["prev"] = None
@@ -730,7 +859,7 @@ class ProcsW:
         bg(lambda: proc_top(prev, total), done)
 
 
-@widget("battery", "Battery", "Charge level and power status", "System", "⚡", 260, 134, 3)
+@widget("battery", "Battery", "Charge level and power status", "System", "⚡", 260, 134, secs=5)
 class BatteryW:
     def build(self, c):
         row = box(False, 8)
@@ -779,7 +908,7 @@ class StorageW:
                 continue
             disk = shutil.disk_usage(path)
             frac = disk.used / max(1, disk.used + disk.free)   # same % as df
-            c.set_meter(c.s[key], f"{name}   {disk.free / 1e9:.0f} GB free of {disk.total / 1e9:.0f} GB  ·  {frac:.0%}",
+            c.set_meter(c.s[key], f"{name}   {disk.free / 2**30:.0f} GiB free of {disk.total / 2**30:.0f} GiB  ·  {frac:.0%}",
                         frac, "hot" if frac > .95 else "warn" if frac > .85 else "")
 
 
@@ -1002,7 +1131,7 @@ class Card:
     def set_meter(self, pair, text, value, state=""):
         item, bar = pair
         item.set_text(text)
-        bar.set_fraction(clamp(value))
+        glide(bar, clamp(value))
         set_state(bar, state)
 
     def position(self):

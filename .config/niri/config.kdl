@@ -277,7 +277,7 @@ spawn-at-startup "swayosd-server"
 // nm-applet replaced by s10-wifi
 spawn-at-startup "/usr/lib/polkit-kde-authentication-agent-1"
 spawn-at-startup "sh" "-c" "wl-paste --watch cliphist -max-items 300 store"  // wiped at every boot by s10-session-start
-spawn-at-startup "swayidle" "-w" "timeout" "600" "pidof hyprlock || hyprlock" "timeout" "660" "niri msg action power-off-monitors" "before-sleep" "pidof hyprlock || hyprlock"  // s10-awake pauses this
+spawn-at-startup "swayidle" "-w" "timeout" "600" "~/.local/bin/s10-lock -f" "timeout" "660" "niri msg action power-off-monitors" "before-sleep" "~/.local/bin/s10-lock -f"  // s10-awake pauses this
 // To run a shell command (with variables, pipes, etc.), use spawn-sh-at-startup:
 // spawn-sh-at-startup "qs -c ~/source/qs/MyAwesomeShell"
 
@@ -459,7 +459,7 @@ binds {
 
     // ── system ───────────────────────────────────────────
     Mod+X repeat=false hotkey-overlay-title="Power menu (then U R S L E)" { spawn "~/.local/bin/s10-power"; }
-    Mod+Alt+L hotkey-overlay-title="Lock" { spawn "hyprlock"; }
+    Mod+Alt+L hotkey-overlay-title="Lock" { spawn "~/.local/bin/s10-lock"; }
     Mod+Shift+Slash hotkey-overlay-title="Show shortcuts" { show-hotkey-overlay; }
     Mod+Escape allow-inhibiting=false hotkey-overlay-title=null { toggle-keyboard-shortcuts-inhibit; }
 

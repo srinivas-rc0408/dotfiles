@@ -9,6 +9,22 @@ function fetch
                   --logo-padding-top 2 --logo-padding-left 2 --logo-padding-right 4
     end
     set -g __fetch_fresh 1
+    # keep the numbers live until the first command: a tiny timer signals this shell every 5 s
+    if status is-interactive; and not set -q __fetch_timer
+        sh -c "while sleep 5; do kill -USR1 $fish_pid 2>/dev/null || exit; done" &
+        set -g __fetch_timer $last_pid
+        disown $__fetch_timer 2>/dev/null
+    end
+end
+
+function __fetch_refresh --on-signal USR1
+    set -q __fetch_fresh; or return
+    test -z "$(commandline)"; or return      # never redraw under something being typed
+    printf '\e[?2026h'                       # synchronized update: the terminal swaps the frame in one go
+    clear
+    fetch
+    printf '\e[?2026l'
+    commandline -f repaint
 end
 
 # While the terminal is fresh (no command run yet), redraw on every resize so the
@@ -26,4 +42,8 @@ end
 
 function __fetch_done --on-event fish_preexec
     set -e __fetch_fresh
+    if set -q __fetch_timer
+        kill $__fetch_timer 2>/dev/null
+        set -e __fetch_timer
+    end
 end

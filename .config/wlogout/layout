@@ -1,6 +1,6 @@
 {
     "label" : "lock",
-    "action" : "hyprlock",
+    "action" : "~/.local/bin/s10-lock",
     "text" : "Lock",
     "keybind" : "l"
 }

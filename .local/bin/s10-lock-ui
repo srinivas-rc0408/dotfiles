@@ -1,0 +1,680 @@
+#!/usr/bin/python3
+"""s10-lock-ui — animated lock screen. Start it through s10-lock, which adds the hyprlock safety net.
+
+  dial       digital time inside a ring of 60 marks, with a second hand that sweeps every frame
+  rings      battery, CPU, memory
+  card       playing track with progress, or a quote
+  password   hidden until you type, then slides in; shakes on a wrong password
+
+Security model: the compositor (ext-session-lock) hides the desktop and keeps it hidden even if this
+process dies. unlock() is called in exactly one place, after PAM accepts the password. Exit code 0
+means "unlocked with the right password"; anything else makes s10-lock start hyprlock.
+"""
+import ctypes
+import ctypes.util
+import math
+import os
+import pwd
+import re
+import runpy
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+os.environ.setdefault("GDK_BACKEND", "wayland")
+for lib in ("libgtk4-layer-shell.so", "libgtk4-layer-shell.so.0"):     # must load before GTK
+    try:
+        ctypes.CDLL(lib)
+        break
+    except OSError:
+        continue
+import gi  # noqa: E402
+
+for ns, ver in (("Gdk", "4.0"), ("Gsk", "4.0"), ("Gtk", "4.0"), ("Graphene", "1.0"), ("PangoCairo", "1.0"), ("Gtk4SessionLock", "1.0")):
+    gi.require_version(ns, ver)
+from gi.repository import Gdk, GLib, Graphene, Gsk, Gtk, Pango  # noqa: E402
+from gi.repository import Gtk4SessionLock as SessionLock  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+INFO = runpy.run_path(str(HERE / "s10-lockinfo"), run_name="s10_lockinfo")
+WALL = Path.home() / "Pictures/lock.jpg"
+READY = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "s10-lock.ready"
+PAM_SERVICE = "hyprlock"
+USER = pwd.getpwuid(os.getuid()).pw_name
+COL = 440                                      # width of the content column
+TAU = 2 * math.pi
+
+CSS = """
+window { background: #000; }
+.wall { animation: wall 700ms cubic-bezier(.22,1,.36,1) both; }
+@keyframes wall { from { opacity: 0; transform: scale(1.035); } to { opacity: 1; transform: none; } }
+.rise { animation: rise 650ms cubic-bezier(.22,1,.36,1) both; }
+@keyframes rise { from { opacity: 0; transform: translateY(22px); } to { opacity: 1; transform: none; } }
+.d1 { animation-delay: 60ms; } .d2 { animation-delay: 130ms; } .d3 { animation-delay: 200ms; } .d4 { animation-delay: 270ms; }
+.stage { transition: opacity 170ms ease-out; }
+.stage.gone { opacity: 0; }
+label { font-family: "Inter", sans-serif; color: #fff; }
+.date { font-size: 19px; font-weight: 500; color: #a9a9b1; }
+.card { background-color: rgba(22,22,27,.72); border: 1px solid rgba(255,255,255,.09); border-radius: 22px; padding: 16px 20px; }
+.title { font-size: 17px; font-weight: 600; }
+.sub { font-size: 14px; color: #a3a3ab; }
+.gauge { font-size: 13px; color: #a3a3ab; }
+"""
+
+
+def rgba(r, g, b, a=1.):
+    c = Gdk.RGBA()
+    c.red, c.green, c.blue, c.alpha = r, g, b, max(0., min(1., a))
+    return c
+
+
+def rect(x, y, w, h):
+    return Graphene.Rect().init(x, y, w, h)
+
+
+def rounded(x, y, w, h, r):
+    out = Gsk.RoundedRect()
+    out.init_from_rect(rect(x, y, w, h), r)
+    return out
+
+
+def point(x, y):
+    return Graphene.Point().init(x, y)
+
+
+def ease_out(t):
+    return 1 - (1 - min(1., max(0., t))) ** 3
+
+
+def on_battery():
+    try:
+        return any(p.read_text().strip() == "Discharging" for p in Path("/sys/class/power_supply").glob("BAT*/status"))
+    except OSError:
+        return False
+
+
+# ---------------------------------------------------------------- password check
+class _Msg(ctypes.Structure):
+    _fields_ = [("style", ctypes.c_int), ("msg", ctypes.c_char_p)]
+
+
+class _Resp(ctypes.Structure):
+    _fields_ = [("resp", ctypes.c_void_p), ("code", ctypes.c_int)]
+
+
+_CONV = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.POINTER(_Msg)),
+                         ctypes.POINTER(ctypes.POINTER(_Resp)), ctypes.c_void_p)
+
+
+class _PamConv(ctypes.Structure):
+    _fields_ = [("conv", _CONV), ("data", ctypes.c_void_p)]
+
+
+def authenticate(password):
+    """(accepted, message). Runs in a thread; ctypes releases the GIL, so animations keep moving."""
+    pam, libc = ctypes.CDLL(ctypes.util.find_library("pam")), ctypes.CDLL(None)
+    libc.calloc.restype = libc.strdup.restype = ctypes.c_void_p
+    libc.calloc.argtypes, libc.strdup.argtypes = [ctypes.c_size_t] * 2, [ctypes.c_char_p]
+    pam.pam_authenticate.argtypes = pam.pam_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    secret, notes = password.encode(), []
+
+    def talk(n, msgs, out, _data):
+        replies = ctypes.cast(libc.calloc(n, ctypes.sizeof(_Resp)), ctypes.POINTER(_Resp))   # freed by PAM
+        for i in range(n):
+            m = msgs[i].contents
+            if m.style in (1, 2):
+                replies[i].resp = libc.strdup(secret)
+            elif m.msg:
+                notes.append(m.msg.decode(errors="replace").strip())
+        out[0] = replies
+        return 0
+
+    conv, handle = _PamConv(_CONV(talk), None), ctypes.c_void_p()
+    if pam.pam_start(PAM_SERVICE.encode(), USER.encode(), ctypes.byref(conv), ctypes.byref(handle)) != 0:
+        return False, "Login service unavailable"
+    code = pam.pam_authenticate(handle, 0)
+    pam.pam_end(handle, code)
+    return code == 0, " ".join(notes)
+
+
+def tries_left():
+    """Real count from faillock, not a guess. None when it can't be read."""
+    try:
+        conf = Path("/etc/security/faillock.conf").read_text()
+        found = re.findall(r"^\s*deny\s*=\s*(\d+)", conf, re.M)
+        out = subprocess.run(["faillock", "--user", USER], capture_output=True, text=True, timeout=2)
+        if out.returncode:
+            return None
+        used = sum(1 for line in out.stdout.splitlines() if line.split()[-1:] == ["V"])
+        return max(0, (int(found[-1]) if found else 3) - used)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def failure_text(note):
+    if "locked" in note.lower():
+        left = re.search(r"(\d+)\s+minutes? left", note)
+        return f"Too many tries. Wait {left.group(1)} min" if left else "Too many tries. Wait a few minutes"
+    left = tries_left()
+    if left is None:
+        return "Wrong password"
+    return "Wrong password" + (f"  ·  {left} {'try' if left == 1 else 'tries'} left" if left else "  ·  now locked")
+
+
+# ---------------------------------------------------------------- drawing
+class Animated(Gtk.Widget):
+    """Widget that asks for frames only while something moves."""
+
+    def __init__(self, width, height):
+        super().__init__()
+        self.set_size_request(width, height)
+        self.w, self.h, self._tick, self._layouts = width, height, 0, {}
+
+    def animate(self):
+        if not self._tick:
+            self._tick = self.add_tick_callback(self._frame)
+
+    def _frame(self, _w, clock):
+        moving = self.step(time.monotonic())
+        self.queue_draw()
+        if not moving:
+            self._tick = 0
+        return moving
+
+    def layout(self, text, px, weight):
+        key = (text, px, weight)
+        if key not in self._layouts:
+            if len(self._layouts) > 90:
+                self._layouts.clear()
+            lay = self.create_pango_layout(text)
+            font = Pango.FontDescription("Inter")
+            font.set_absolute_size(px * Pango.SCALE)
+            font.set_weight(Pango.Weight(weight))
+            lay.set_font_description(font)
+            attrs = Pango.AttrList.from_string("0 -1 font-features \"tnum=1\"")     # fixed-width digits: no jitter
+            if attrs:
+                lay.set_attributes(attrs)
+            self._layouts[key] = (lay, *lay.get_pixel_size())
+        return self._layouts[key]
+
+    def text(self, snap, text, px, weight, x, y, colour, align=.5):
+        lay, w, h = self.layout(text, px, weight)
+        snap.save()
+        snap.translate(point(x - w * align, y - h / 2))
+        snap.append_layout(lay, colour)
+        snap.restore()
+        return w
+
+
+class Dial(Animated):
+    SIZE = 372
+
+    def __init__(self):
+        super().__init__(self.SIZE, self.SIZE)
+        now = time.localtime()
+        self.shown, self.old, self.flip = self.hhmm(now), "", 1.
+        self.last = 0.
+        self.gap = 1 / 31 if on_battery() else 1 / 73  # the hand moves under a pixel per frame either way
+        self.add_tick_callback(self.sweep)
+
+    @staticmethod
+    def hhmm(t):
+        return time.strftime("%I:%M", t).lstrip("0")
+
+    def sweep(self, _w, _clock):
+        now = time.monotonic()
+        if now - self.last >= self.gap:
+            self.last = now
+            self.queue_draw()
+        return True
+
+    def do_snapshot(self, snap):
+        wall = time.time()
+        t = time.localtime(wall)
+        sec = t.tm_sec + wall % 1
+        c, r = self.SIZE / 2, self.SIZE / 2 - 8
+        snap.save()
+        snap.translate(point(c, c))
+        for i in range(60):                            # marks light up as the hand passes, then fade behind it
+            age = (sec - i) % 60
+            glow = math.exp(-age / 9)
+            long = i % 5 == 0
+            length = (15 if long else 9) + 5 * math.exp(-age / 1.6)
+            snap.save()
+            snap.rotate(i * 6)
+            snap.append_color(rgba(1, 1, 1, (.34 if long else .17) + .78 * glow), rect(-1.25, -r, 2.5, length))
+            snap.restore()
+        snap.rotate(sec * 6)                           # the hand: a bright bead riding the ring
+        for size, a in ((22, .10), (15, .18), (8, 1.)):
+            snap.push_rounded_clip(rounded(-size / 2, -r + 27 - size / 2, size, size, size / 2))
+            snap.append_color(rgba(1, 1, 1, a), rect(-size / 2, -r + 27 - size / 2, size, size))
+            snap.pop()
+        snap.restore()
+
+        text = self.hhmm(t)
+        if text != self.shown:
+            self.old, self.shown, self.flip = self.shown, text, time.monotonic()
+        k = ease_out((time.monotonic() - self.flip) / .55) if self.flip > 1 else 1.
+        if k < 1:                                      # the old time lifts away, the new one rises in
+            self.text(snap, self.old, 98, 600, c, c - 12 - 34 * k, rgba(1, 1, 1, 1 - k * 1.6))
+        self.text(snap, self.shown, 98, 600, c, c - 12 + 34 * (1 - k), rgba(1, 1, 1, k))
+        self.text(snap, f"{t.tm_sec:02d}", 24, 500, c - 6, c + 62, rgba(1, 1, 1, .92), 1.)
+        self.text(snap, time.strftime("%p", t), 24, 500, c + 6, c + 62, rgba(.64, .64, .67), 0.)
+
+
+class Ring(Animated):
+    SIZE = 92
+
+    def __init__(self):
+        super().__init__(self.SIZE, self.SIZE)
+        self.goal, self.at, self.centre, self.alert = 0., 0., "–", False
+
+    def put(self, frac, centre, alert=False):
+        frac = max(0., min(1., frac))
+        if (frac, centre, alert) != (self.goal, self.centre, self.alert):
+            self.goal, self.centre, self.alert = frac, centre, alert
+            self.animate()
+
+    def step(self, _now):
+        self.at += (self.goal - self.at) * .09
+        if abs(self.goal - self.at) < .002:
+            self.at = self.goal
+            return False
+        return True
+
+    def do_snapshot(self, snap):
+        cr = snap.append_cairo(rect(0, 0, self.w, self.h))
+        c, r = self.SIZE / 2, self.SIZE / 2 - 5
+        cr.set_line_width(5)
+        cr.set_line_cap(1)
+        cr.set_source_rgba(1, 1, 1, .11)
+        cr.arc(c, c, r, 0, TAU)
+        cr.stroke()
+        if self.at > .004:
+            cr.set_source_rgba(*((1, .48, .48, 1) if self.alert else (1, 1, 1, .95)))
+            cr.arc(c, c, r, -TAU / 4, -TAU / 4 + TAU * self.at)
+            cr.stroke()
+        self.text(snap, self.centre, 22, 600, c, c, rgba(1, .55, .55) if self.alert else rgba(1, 1, 1))
+
+
+class Track(Animated):
+    """Song progress, extrapolated between readings so it glides."""
+
+    def __init__(self):
+        super().__init__(COL - 42, 4)
+        self.pos, self.length, self.stamp, self.playing = 0., 1., 0., False
+        GLib.timeout_add(200, lambda: (self.queue_draw() if self.playing and self.get_visible() else None, True)[1])
+
+    def put(self, pos, length, playing):
+        self.pos, self.length, self.stamp, self.playing = pos, max(length, 1.), time.monotonic(), playing
+        self.queue_draw()
+
+    def do_snapshot(self, snap):
+        w = self.get_width()
+        at = self.pos + (time.monotonic() - self.stamp if self.playing else 0)
+        snap.push_rounded_clip(rounded(0, 0, w, 4, 2))
+        snap.append_color(rgba(1, 1, 1, .15), rect(0, 0, w, 4))
+        snap.append_color(rgba(1, 1, 1, .95), rect(0, 0, w * min(1., at / self.length), 4))
+        snap.pop()
+
+
+class PasswordBar(Animated):
+    H = 58
+
+    def __init__(self):
+        super().__init__(COL, self.H + 14)
+        self.dots, self.show, self.open = [], 0., False
+        self.message, self.mood, self.shake, self.busy = "", "plain", -9., False
+        self.tone = [1., 1., 1., .20]
+
+    def sync(self, count):
+        now = time.monotonic()
+        while len(self.dots) < count:
+            x = self.dots[-1][1] + 18 if self.dots else COL / 2
+            self.dots.append([now, x])
+        del self.dots[count:]
+        self.animate()
+
+    def state(self, *, open=None, message=None, mood=None, busy=None, shake=False):
+        if open is not None:
+            self.open = open
+        if message is not None:
+            self.message = message
+        if mood is not None:
+            self.mood = mood
+        if busy is not None:
+            self.busy = busy
+        if shake:
+            self.shake = time.monotonic()
+        self.animate()
+
+    def step(self, now):
+        goal = 1. if self.open else 0.
+        self.show += (goal - self.show) * (.13 if self.open else .10)
+        settled = abs(goal - self.show) < .003
+        if settled:
+            self.show = goal
+        n = min(len(self.dots), 18)
+        for i, dot in enumerate(self.dots[-18:]):
+            target = COL / 2 + (i - (n - 1) / 2) * 18
+            dot[1] += (target - dot[1]) * .22
+            settled &= abs(target - dot[1]) < .1 and now - dot[0] > .4
+        want = {"plain": (1, 1, 1, .20), "caps": (1, .78, .35, .95), "bad": (1, .40, .40, 1.)}[self.mood]
+        for i in range(4):
+            self.tone[i] += (want[i] - self.tone[i]) * .2
+            settled &= abs(want[i] - self.tone[i]) < .01
+        return not (settled and not self.busy and now - self.shake > .6)
+
+    def do_snapshot(self, snap):
+        now = time.monotonic()
+        snap.push_opacity(1 - self.show)               # faint hint while the bar is away
+        self.text(snap, "Type to unlock", 14, 500, COL / 2, self.H / 2, rgba(.64, .64, .67, .8))
+        snap.pop()
+        if self.show <= 0:
+            return
+        since = now - self.shake
+        dx = 11 * math.sin(since * 42) * math.exp(-since * 7) if 0 <= since < .7 else 0.
+        snap.save()
+        snap.push_opacity(self.show)
+        snap.translate(point(COL / 2 + dx, self.H / 2 + 26 * (1 - self.show)))
+        scale = .94 + .06 * self.show
+        snap.scale(scale, scale)
+        snap.translate(point(-COL / 2, -self.H / 2))
+        shape = rounded(.5, .5, COL - 1, self.H - 1, 22)
+        snap.push_rounded_clip(shape)
+        snap.append_color(rgba(.10, .10, .125, .86), rect(0, 0, COL, self.H))
+        if self.busy:                                  # light sweeps across while checking
+            x = (now * 1.5 % 1.6 - .3) * COL
+            stops = []
+            for off, a in ((0, 0), (.5, .16), (1, 0)):
+                stop = Gsk.ColorStop()
+                stop.offset, stop.color = off, rgba(1, 1, 1, a)
+                stops.append(stop)
+            snap.append_linear_gradient(rect(x - 90, 0, 180, self.H), point(x - 90, 0), point(x + 90, 0), stops)
+        snap.pop()
+        edge = rgba(*self.tone)
+        snap.append_border(shape, [1.2] * 4, [edge] * 4)
+        mid = self.H / 2
+        if self.dots:
+            for born, x in self.dots[-18:]:
+                k = min(1., (now - born) / .30)        # pop: overshoot, then settle
+                size = 10 * (1 + 2.7 * (k - 1) ** 3 + 1.7 * (k - 1) ** 2)
+                if size > .5:
+                    snap.push_rounded_clip(rounded(x - size / 2, mid - size / 2, size, size, size / 2))
+                    snap.append_color(rgba(1, 1, 1), rect(x - size / 2, mid - size / 2, size, size))
+                    snap.pop()
+        else:
+            tint = rgba(1, .58, .58) if self.mood == "bad" else rgba(.64, .64, .67)
+            self.text(snap, self.message or "Password", 16, 500, COL / 2, mid, tint)
+        snap.pop()
+        snap.restore()
+
+
+# ---------------------------------------------------------------- one screen
+class View:
+    def __init__(self, texture):
+        self.win = Gtk.Window()
+        root = Gtk.Overlay()
+        self.win.set_child(root)
+        if texture:
+            pic = Gtk.Picture.new_for_paintable(texture)
+            pic.set_content_fit(Gtk.ContentFit.COVER)
+            pic.add_css_class("wall")
+            root.set_child(pic)
+        else:
+            root.set_child(Gtk.Box())
+        self.stage = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, halign=Gtk.Align.END, valign=Gtk.Align.CENTER)
+        self.stage.set_margin_end(150)
+        self.stage.set_size_request(COL, -1)
+        self.stage.add_css_class("stage")
+        root.add_overlay(self.stage)
+
+        self.date = self.add(Gtk.Label(), "date", "rise")
+        dial = Dial()
+        dial.set_halign(Gtk.Align.CENTER)
+        self.add(dial, "rise", "d1")
+
+        row = self.add(Gtk.Box(homogeneous=True), "rise", "d2")
+        self.gauges = {}
+        for name in ("battery", "cpu", "memory"):
+            cell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, halign=Gtk.Align.CENTER)
+            ring, caption = Ring(), Gtk.Label()
+            ring.set_halign(Gtk.Align.CENTER)
+            caption.add_css_class("gauge")
+            cell.append(ring)
+            cell.append(caption)
+            row.append(cell)
+            self.gauges[name] = (cell, ring, caption)
+
+        card = self.add(Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4), "card", "rise", "d3")
+        self.title, self.sub, self.track = Gtk.Label(xalign=0), Gtk.Label(xalign=0), Track()
+        self.title.add_css_class("title")
+        self.title.set_wrap(True)
+        self.title.set_lines(2)
+        self.sub.add_css_class("sub")
+        for lab in (self.title, self.sub):
+            lab.set_ellipsize(Pango.EllipsizeMode.END)
+            lab.set_max_width_chars(1)
+            lab.set_hexpand(True)
+            card.append(lab)
+        self.track.set_margin_top(8)
+        card.append(self.track)
+        self.bar = PasswordBar()
+        self.add(self.bar, "rise", "d4")
+
+    def add(self, widget, *classes):
+        for name in classes:
+            widget.add_css_class(name)
+        self.stage.append(widget)
+        return widget
+
+    def show_data(self, d):
+        self.date.set_text(d["date"])
+        for name, item in d["gauges"].items():
+            cell, ring, caption = self.gauges[name]
+            cell.set_visible(item is not None)
+            if item:
+                ring.put(item[0], item[1], item[3])
+                caption.set_text(item[2])
+        self.title.set_text(d["title"])
+        self.sub.set_text(d["sub"])
+        self.sub.set_visible(bool(d["sub"]))
+        self.track.set_visible(d["track"] is not None)
+        if d["track"]:
+            self.track.put(*d["track"])
+
+
+# ---------------------------------------------------------------- the lock
+class Locker:
+    def __init__(self):
+        self.loop, self.code = GLib.MainLoop(), 3
+        self.views, self.typed, self.checking, self.touched, self.data = [], [], False, 0., None
+        self.ticks, self.reading = INFO["cpu_ticks"](), False
+        provider = Gtk.CssProvider()
+        provider.load_from_string(CSS) if hasattr(provider, "load_from_string") else provider.load_from_data(CSS, -1)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), provider, 800)
+        try:
+            self.texture = Gdk.Texture.new_from_filename(str(WALL))
+        except GLib.Error:
+            self.texture = None
+
+        self.lock = SessionLock.Instance.new()
+        self.lock.connect("locked", self.on_locked)
+        self.lock.connect("failed", lambda *_: self.quit(3))
+        self.lock.connect("monitor", self.on_monitor)
+        if not self.lock.lock():
+            sys.exit(3)
+        GLib.timeout_add(4000, lambda: (None if self.lock.is_locked() else self.quit(3), False)[1])
+        GLib.timeout_add(2000, self.poll)
+        GLib.timeout_add(250, self.housekeeping)
+        self.poll()
+        self.beat = time.monotonic()
+        threading.Thread(target=self.watchdog, daemon=True).start()
+
+    def quit(self, code):
+        self.code = code
+        self.loop.quit()
+
+    def on_locked(self, *_):
+        READY.touch()
+
+    def on_monitor(self, _lock, monitor):
+        view = View(self.texture)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.on_key)
+        view.win.add_controller(keys)
+        self.views.append(view)
+        view.win.connect("unrealize", lambda *_: self.views.remove(view) if view in self.views else None)
+        if self.data:
+            view.show_data(self.data)
+        self.lock.assign_window_to_monitor(view.win, monitor)
+
+    def watchdog(self):
+        """If the interface freezes, leave with an error: s10-lock then hands over to hyprlock."""
+        while True:
+            time.sleep(2)
+            if time.monotonic() - self.beat > 12:
+                os._exit(4)
+
+    # ---- readings
+    def poll(self):
+        if not self.reading:
+            self.reading = True
+            threading.Thread(target=self.read, daemon=True).start()
+        return True
+
+    def read(self):
+        try:
+            data = self.collect()
+        except Exception as e:                         # a broken reading must never affect the lock itself
+            print(f"readings: {e!r}", flush=True)
+            data = None
+        GLib.idle_add(self.show, data)
+
+    def collect(self):
+        new = INFO["cpu_ticks"]()
+        load, self.ticks = INFO["cpu_load"](self.ticks, new), new
+        temp, (used, gib), bat = INFO["cpu_temp"](), INFO["memory_data"](), INFO["battery_data"]()
+        out = {"date": time.strftime("%A, %-d %B"), "track": None, "gauges": {
+            "battery": bat and (bat["pct"] / 100, f'{bat["pct"]}%', bat["note"], bat["low"]),
+            "cpu": (load, f"{load:.0%}", f"CPU  ·  {temp}°" if temp else "CPU", bool(temp and temp >= 90)),
+            "memory": (used, f"{used:.0%}", f"RAM  ·  {gib:.1f} GiB", used >= .92)}}
+        try:
+            row = INFO["track"]()
+        except (OSError, subprocess.SubprocessError):
+            row = None
+        if row:
+            state, out["title"], artist, pos, length = row
+            out["sub"] = (artist or "Now playing") + ("  ·  paused" if state == "Paused" else "")
+            if pos.isdigit() and length.isdigit() and int(length):
+                out["track"] = (int(pos) / 1e6, int(length) / 1e6, state == "Playing")
+        else:
+            out["title"], out["sub"] = INFO["quote_of_the_hour"]()
+        return out
+
+    def show(self, data):
+        self.reading = False
+        if data:
+            self.data = data
+            for view in self.views:
+                view.show_data(data)
+        return False
+
+    # ---- typing
+    def each(self, **state):
+        for view in self.views:
+            view.bar.state(**state)
+
+    def caps(self):
+        seat = Gdk.Display.get_default().get_default_seat()
+        kb = seat and seat.get_keyboard()
+        return bool(kb and kb.get_caps_lock_state())
+
+    def on_key(self, _c, keyval, _code, mods):
+        if self.checking:
+            return True
+        name, ctrl = Gdk.keyval_name(keyval) or "", bool(mods & Gdk.ModifierType.CONTROL_MASK)
+        self.touched = time.monotonic()
+        if name in ("Return", "KP_Enter", "ISO_Enter"):
+            if self.typed:
+                self.submit()
+            return True
+        if name == "Escape" or (ctrl and name.lower() in ("u", "a", "backspace")):
+            self.typed.clear()
+            self.each(open=False, message="")
+        elif name == "BackSpace":
+            if self.typed:
+                self.typed.pop()
+        else:
+            char = Gdk.keyval_to_unicode(keyval)
+            if ctrl or mods & (Gdk.ModifierType.ALT_MASK | Gdk.ModifierType.SUPER_MASK):
+                return True
+            if char >= 32 and char != 127 and len(self.typed) < 256:
+                self.typed.append(chr(char))
+            self.each(open=True, message="")
+        for view in self.views:
+            view.bar.sync(len(self.typed))
+        return True
+
+    def housekeeping(self):
+        self.beat = now = time.monotonic()
+        idle = now - self.touched
+        if not self.checking and self.views:
+            bar = self.views[0].bar
+            if self.typed and idle > 30:               # don't leave half a password sitting there
+                self.typed.clear()
+                for view in self.views:
+                    view.bar.sync(0)
+            if bar.open and not self.typed and idle > 3:
+                self.each(open=False)
+            if not bar.open and bar.show == 0 and bar.message:
+                self.each(message="", mood="plain")
+            elif bar.open and not bar.message:
+                mood = "caps" if self.caps() else "plain"
+                if mood != bar.mood:
+                    self.each(mood=mood)
+        return True
+
+    def submit(self):
+        password, self.checking = "".join(self.typed), True
+        self.each(busy=True, mood="plain")
+
+        def work():
+            try:
+                accepted, note = authenticate(password)
+                text = "" if accepted else failure_text(note)
+            except Exception as e:                     # never treat an error as a success
+                print(f"auth: {e!r}", flush=True)
+                accepted, text = False, "Couldn't check the password"
+            GLib.idle_add(self.verdict, accepted, text)
+        threading.Thread(target=work, daemon=True).start()
+
+    def verdict(self, accepted, text):
+        self.typed.clear()
+        if accepted is True:
+            for view in self.views:
+                view.stage.add_css_class("gone")
+            GLib.timeout_add(170, self.release)
+            return False
+        self.checking, self.touched = False, time.monotonic()
+        for view in self.views:
+            view.bar.sync(0)
+        self.each(open=True, busy=False, message=text, mood="bad", shake=True)
+        return False
+
+    def release(self):
+        """The only place that unlocks."""
+        self.lock.unlock()
+        Gdk.Display.get_default().sync()
+        self.quit(0)
+        return False
+
+
+if __name__ == "__main__":
+    if not Gtk.init_check() or not SessionLock.is_supported():
+        sys.exit(3)
+    locker = Locker()
+    locker.loop.run()
+    os._exit(locker.code)

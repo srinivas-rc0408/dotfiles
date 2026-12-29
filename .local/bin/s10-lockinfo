@@ -1,5 +1,6 @@
 #!/usr/bin/python3
-"""s10-lockinfo battery|cpu|now - one lock-screen widget each, as Pango markup.
+"""s10-lockinfo battery|cpu|now - one widget each for the fallback lock screen (hyprlock), as Pango markup.
+s10-lock-ui imports the *_data functions, so both lock screens show the same numbers.
 
   battery   charge, time left, level bar
   cpu       temperature, load, load bar
@@ -17,7 +18,8 @@ import time
 from pathlib import Path
 
 HOME = Path.home()
-POWER, HWMON, STAT = Path("/sys/class/power_supply"), Path("/sys/class/hwmon"), Path("/proc/stat")
+POWER, HWMON = Path("/sys/class/power_supply"), Path("/sys/class/hwmon")
+STAT, MEMINFO = Path("/proc/stat"), Path("/proc/meminfo")
 LAST = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "s10-lock-cpu"
 QUOTES = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "rofi/quotes.txt"
 WHITE, GREY, TRACK, RED = "#ffffff", "#a3a3ab", "#3a3a42", "#ff7a7a"
@@ -44,7 +46,8 @@ def number(path):
         return None
 
 
-def battery():
+def battery_data():
+    """{pct, note, low}, or None without a battery."""
     for bat in sorted(POWER.glob("BAT*")):
         cap = number(bat / "capacity")
         if cap is None:
@@ -59,33 +62,66 @@ def battery():
             if hours is not None and hours < 24:
                 clock = f"{int(hours)}h {int(hours * 60) % 60:02d}m"
                 note = f"{clock} left" if state == "Discharging" else f"Full in {clock}"
-        low = cap <= 15 and state == "Discharging"
-        return "\n".join((span(f"{cap}%", 21, RED if low else WHITE, 'weight="600"'), span(note, 11),
-                          bar(cap / 100, 26, RED if low else WHITE)))
-    return span("AC", 21, WHITE, 'weight="600"') + "\n" + span("Plugged in", 11)
+        return {"pct": cap, "note": note, "low": cap <= 15 and state == "Discharging"}
+    return None
 
 
 def cpu_temp():
+    """CPU package temperature: the same sensor as the bar."""
     for mon in HWMON.glob("hwmon*"):
         try:
             if (mon / "name").read_text().strip() == "coretemp":
-                return (number(mon / "temp1_input") or 0) // 1000
+                return round((number(mon / "temp1_input") or 0) / 1000)
         except OSError:
             continue
     return None
 
 
-def cpu():
+def cpu_ticks():
     ticks = [int(x) for x in STAT.read_text().split("\n", 1)[0].split()[1:9]]
-    total, idle = sum(ticks), ticks[3] + ticks[4]
+    return sum(ticks), ticks[3] + ticks[4]
+
+
+def cpu_load(old, new):
+    """Busy share between two cpu_ticks() readings."""
+    span_ticks = new[0] - old[0]
+    return max(0., 1 - (new[1] - old[1]) / span_ticks) if span_ticks > 0 else 0.
+
+
+def memory_data():
+    """(used share, used GiB). Used = total - available, like the bar and fastfetch."""
+    info = {k: int(v.split()[0]) for k, v in (line.split(":", 1) for line in MEMINFO.read_text().splitlines())}
+    used = info["MemTotal"] - info["MemAvailable"]
+    return used / info["MemTotal"], used / 2 ** 20
+
+
+def quote_of_the_hour():
+    """(words, author)"""
     try:
-        old_total, old_idle = json.loads(LAST.read_text())
+        quotes = [q.strip() for q in QUOTES.read_text().splitlines() if q.strip()]
+    except OSError:
+        quotes = []
+    quote = quotes[int(time.time() // 3600) % len(quotes)] if quotes else "Make it work, make it right, make it fast. — Kent Beck"
+    words, _, author = quote.rpartition(" — ")
+    return (words or author).strip("“”\" "), author if words else ""
+
+
+def battery():
+    b = battery_data()
+    if not b:
+        return span("AC", 21, WHITE, 'weight="600"') + "\n" + span("Plugged in", 11)
+    colour = RED if b["low"] else WHITE
+    return "\n".join((span(f'{b["pct"]}%', 21, colour, 'weight="600"'), span(b["note"], 11), bar(b["pct"] / 100, 26, colour)))
+
+
+def cpu():
+    new = cpu_ticks()
+    try:
+        old = json.loads(LAST.read_text())
     except (OSError, ValueError):
-        old_total, old_idle = total, idle
-    LAST.write_text(json.dumps([total, idle]))
-    span_ticks = total - old_total
-    load = max(0., 1 - (idle - old_idle) / span_ticks) if span_ticks > 0 else 0.
-    temp = cpu_temp()
+        old = new
+    LAST.write_text(json.dumps(new))
+    load, temp = cpu_load(old, new), cpu_temp()
     return "\n".join((span(f"{temp}°" if temp else f"{load:.0%}", 21, RED if temp and temp >= 90 else WHITE, 'weight="600"'),
                       span(f"CPU at {load:.0%}", 11), bar(load, 26)))
 
@@ -111,17 +147,12 @@ def now():
         if pos.isdigit() and length.isdigit() and int(length):
             lines.append(bar(int(pos) / int(length), 61))
         return "\n".join(lines)
-    try:
-        quotes = [q.strip() for q in QUOTES.read_text().splitlines() if q.strip()]
-    except OSError:
-        quotes = []
-    quote = quotes[int(time.time() // 3600) % len(quotes)] if quotes else "Make it work, make it right, make it fast. — Kent Beck"
-    words, _, author = quote.rpartition(" — ")
-    lines = textwrap.wrap((words or author).strip("“”\" "), 44)
+    words, author = quote_of_the_hour()
+    lines = textwrap.wrap(words, 44)
     if len(lines) > 2:
         lines = [lines[0], clip(lines[1], 42).rstrip("…") + "…"]
     out = [span(line, 13, WHITE, 'weight="500"') for line in lines]
-    if words:
+    if author:
         out.append(span(author, 11))
     return "\n".join(out)
 

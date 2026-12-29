@@ -7,7 +7,7 @@ if [ "$ROFI_RETV" = "1" ]; then
     "Battery Saver") run "asusctl profile set Quiet && notify-send \"Battery Saver\" \"Quiet profile on\"" ;;
     Screenshot)      run "grim -g \"\$(slurp)\" - | swappy -f -" ;;
     Clipboard)       run "cliphist list | rofi -dmenu -p clipboard | cliphist decode | wl-copy" ;;
-    Lock)            run "hyprlock" ;;
+    Lock)            run "~/.local/bin/s10-lock" ;;
     Sleep)           run "systemctl suspend" ;;
     Restart)         run "systemctl reboot" ;;
     "Power Off")     run "systemctl poweroff" ;;

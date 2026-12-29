@@ -244,9 +244,10 @@ class PlacementTests(unittest.TestCase):
 class SchedulerTests(unittest.TestCase):
     def test_clocks_tick_every_second_others_keep_rates(self):
         specs = module["SPECS"]
-        for key in ("clock", "analog", "world"):
+        for key in ("clock", "flow", "analog", "world"):
             self.assertEqual(specs[key].every, 1)
-        self.assertEqual(specs["battery"].every, 15)
+        self.assertEqual(specs["battery"].every, 5)
+        self.assertEqual(specs["system"].every, 2)         # same averaging window as the bar
         self.assertEqual(specs["storage"].every, 60)
 
 
@@ -319,6 +320,34 @@ class LightPanelTests(unittest.TestCase):
         """'100%' + newline inside a printf format dropped every row after the first (29 Dec)."""
         text = (Path(__file__).resolve().parents[1] / ".local/bin/s10-bright").read_text()
         self.assertNotIn('printf "$', text)
+
+
+class DesktopWatchTests(unittest.TestCase):
+    def test_covered_follows_windows_and_workspaces(self):
+        d = module["Desktop"]
+        space = lambda i, active, win: {"id": i, "output": "eDP-1", "is_active": active, "active_window_id": win}
+        d.feed({"WorkspacesChanged": {"workspaces": [space(1, True, None), space(2, False, 7)]}})
+        self.assertFalse(d.covered)
+        d.feed({"WorkspaceActivated": {"id": 2, "focused": True}})
+        self.assertTrue(d.covered)
+        d.feed({"WorkspaceActiveWindowChanged": {"workspace_id": 2, "active_window_id": None}})
+        self.assertFalse(d.covered)
+
+
+class LockSafetyTests(unittest.TestCase):
+    root = Path(__file__).resolve().parents[1]
+
+    def test_unlock_has_one_guarded_path(self):
+        ui = (self.root / ".local/bin/s10-lock-ui").read_text()
+        self.assertEqual(ui.count(".unlock()"), 1)
+        self.assertIn("if accepted is True:", ui)
+
+    def test_everything_locks_through_the_safety_net(self):
+        for f in (".config/niri/config.kdl", ".local/bin/s10-awake", ".local/bin/s10-power", ".local/bin/quick-actions",
+                  ".config/wlogout/layout", ".local/bin/s10-session-start"):
+            text = (self.root / f).read_text()
+            self.assertIn("s10-lock", text, f)
+            self.assertNotIn('"hyprlock"', text, f)
 
 
 class LockInfoTests(unittest.TestCase):

@@ -20,7 +20,7 @@ case $rc in 10|11|12|13|14) idx=$((rc - 10)) ;; 0) ;; *) exit 0 ;; esac
 
 sleep 0.12   # let the menu close before acting
 case $idx in
-  0) pidof hyprlock >/dev/null || setsid -f hyprlock ;;
+  0) "$HOME/.local/bin/s10-lock" -f ;;
   1) niri msg action quit --skip-confirmation ;;
   2) systemctl suspend ;;
   3) systemctl reboot ;;

@@ -1,0 +1,36 @@
+#!/bin/sh
+# s10-lock — lock the screen.
+#   s10-lock      lock, and return after the correct password
+#   s10-lock -f   lock, and return as soon as the screen really is locked (sleep, idle, boot, keybinds)
+#
+# s10-lock-ui draws the lock screen. If it ever crashes, hangs or can't start, the compositor keeps
+# the session locked and hyprlock takes over, so a bug there can neither unlock nor strand you.
+RUN="${XDG_RUNTIME_DIR:-/tmp}"
+READY="$RUN/s10-lock.ready"
+BIN="$HOME/.local/bin"
+
+if [ "${1:-}" = -f ]; then
+  if flock -n "$RUN/s10-lock.lock" true; then          # not locked yet
+    rm -f "$READY"
+    setsid -f "$0" >/dev/null 2>&1
+  fi
+  i=0
+  while [ ! -e "$READY" ] && [ $i -lt 60 ]; do sleep 0.05; i=$((i + 1)); done
+  [ -e "$READY" ]; exit
+fi
+
+exec 9>"$RUN/s10-lock.lock"
+flock -n 9 || exit 0                                   # already locked
+LOG="${XDG_STATE_HOME:-$HOME/.local/state}/s10/lock.log"
+mkdir -p "${LOG%/*}"
+echo "== $(date '+%F %T') lock" >"$LOG"
+"$BIN/s10-lock-ui" >>"$LOG" 2>&1
+code=$?
+if [ $code -ne 0 ]; then
+  echo "s10-lock-ui ended with $code: hyprlock takes over" >>"$LOG"
+  hyprlock --immediate-render --no-fade-in >>"$LOG" 2>&1 &
+  hypr=$!
+  sleep 0.6; : >"$READY"
+  wait $hypr
+fi
+rm -f "$READY"

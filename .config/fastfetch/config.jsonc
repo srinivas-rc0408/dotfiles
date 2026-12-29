@@ -55,14 +55,14 @@
       "key": "󰓡  swap"
     },
     {
-      "type": "disk",
+      "type": "command",
       "key": "󰋊  root",
-      "folders": "/"
+      "text": "df -h --output=used,size,pcent / | awk 'NR==2 {gsub(/[KMGT]$/, \" &iB\", $1); gsub(/[KMGT]$/, \" &iB\", $2); print $1 \" / \" $2 \" (\" $3 \")\"}'"
     },
     {
-      "type": "disk",
+      "type": "command",
       "key": "󰋊  home",
-      "folders": "/home"
+      "text": "df -h --output=used,size,pcent /home | awk 'NR==2 {gsub(/[KMGT]$/, \" &iB\", $1); gsub(/[KMGT]$/, \" &iB\", $2); print $1 \" / \" $2 \" (\" $3 \")\"}'"
     },
     {
       "type": "display",

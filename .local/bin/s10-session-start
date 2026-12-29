@@ -2,7 +2,7 @@
 # s10-session-start — lock first, then build the desktop behind the lock.
 #
 # Login is SDDM autologin, so niri starts unlocked. Everything visible (bar, wallpaper,
-# widgets, eyes, notifications) waits here until hyprlock holds the session lock, so the
+# widgets, eyes, notifications) waits here until the lock screen holds the session lock, so the
 # desktop never flashes on boot. Until then niri shows only its black background.
 LOG="${XDG_STATE_HOME:-$HOME/.local/state}/s10/session-start.log"
 mkdir -p "$(dirname "$LOG")"
@@ -12,18 +12,8 @@ echo "== $(date '+%F %T') session start"
 # Clipboard history can hold passwords: start every boot with an empty one.
 command -v cliphist >/dev/null && cliphist wipe
 
-hyprlock --immediate-render --no-fade-in &
-
-# Wait until hyprlock is up (max 3 s), then give it one frame budget to take the lock.
-i=0
-while [ $i -lt 30 ] && ! pidof hyprlock >/dev/null; do sleep 0.1; i=$((i + 1)); done
-if pidof hyprlock >/dev/null; then
-  sleep 0.9
-else
-  echo "hyprlock did not start; retrying once"
-  hyprlock --immediate-render --no-fade-in &
-  sleep 1.5
-fi
+# Returns once the compositor confirms the lock (max 3 s).
+"$HOME/.local/bin/s10-lock" -f || echo "lock not confirmed within 3 s"
 
 # Desktop, behind the lock.
 setsid -f swww-daemon >/dev/null 2>&1
