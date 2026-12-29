@@ -37,7 +37,7 @@ for s in s10-dash s10-dash-input s10-eyes s10-widgets niri-autosplit s10-cpuwatc
   systemctl --user is-active -q $s || systemctl --user restart $s; sleep 0.5
   systemctl --user is-active -q $s && ok "$s" || bad "$s — journalctl --user -u $s -n 20"
 done
-for p in waybar swww-daemon swaync swayosd-server; do
+for p in waybar swww-daemon swaync; do
   pgrep -x $p >/dev/null || { setsid -f $p >/dev/null 2>&1; sleep 0.5; }
   pgrep -x $p >/dev/null && ok "$p" || bad "$p not running"
 done

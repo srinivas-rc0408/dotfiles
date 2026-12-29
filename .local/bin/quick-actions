@@ -9,8 +9,8 @@ if [ "$ROFI_RETV" = "1" ]; then
     Clipboard)       run "cliphist list | rofi -dmenu -p clipboard | cliphist decode | wl-copy" ;;
     Lock)            run "~/.local/bin/s10-lock" ;;
     Sleep)           run "systemctl suspend" ;;
-    Restart)         run "systemctl reboot" ;;
-    "Power Off")     run "systemctl poweroff" ;;
+    Restart)         run "~/.local/bin/s10-power" ;;
+    "Power Off")     run "~/.local/bin/s10-power" ;;
   esac
   exit 0
 fi

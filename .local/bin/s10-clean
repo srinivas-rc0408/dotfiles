@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# s10-clean — free disk space without losing anything of yours.
+#   s10-clean           show what can go, ask once, delete it
+#   s10-clean --look    only show
+#
+# Deleted: caches that programs rebuild by themselves, old package versions (the newest stays, for a way back), old logs,
+#   the trash, and copies in Downloads that are byte for byte in this repo's history, so none of them is ever the last one.
+# Only listed, never deleted: your own big folders. You decide about those.
+set -u
+REPO=${S10_REPO:-$HOME/Linux-Customizations} DOWN=${S10_DOWNLOADS:-$HOME/Downloads}
+B=$'\e[1m' D=$'\e[2m' N=$'\e[0m'
+size() { du -scb -- "$@" 2>/dev/null | awk 'END { print $1 + 0 }'; }
+human() { numfmt --to=iec --suffix=B --format=%.1f "$1"; }
+row()  { [ "$2" -gt 0 ] && printf '  %9s  %s\n' "$(human "$2")" "$1"; total=$((total + $2)); }
+total=0
+
+# ---- what can go
+copies=()                                            # numbered copies of S10 files: only if git has exactly the same content
+while IFS= read -r -d '' f; do
+  id=$(git -C "$REPO" hash-object -- "$f" 2>/dev/null) && git -C "$REPO" cat-file -e "$id" 2>/dev/null && copies+=("$f")
+done < <(find "$DOWN" -maxdepth 1 -type f -size -30M -size +0 -print0 2>/dev/null)
+
+caches=()
+for c in "$HOME"/.cache/{thumbnails,cliphist-thumbs,yay,paru,pip,uv,go-build,node-gyp} "$HOME"/.npm/_cacache \
+         "$HOME"/.bun/install/cache "$HOME"/.cargo/registry/cache "$HOME"/.cargo/registry/src; do
+  [ -d "$c" ] && [ ! -L "$c" ] && caches+=("$c")
+done
+trash=("$HOME"/.local/share/Trash/files "$HOME"/.local/share/Trash/info)
+packages=$(paccache -dvk1 2>/dev/null | grep -oE 'disk space saved: .*' | sed 's/.*: //; s/ //; s/iB//' | numfmt --from=iec 2>/dev/null || echo 0)
+dumps=$(sudo -n du -sb /var/lib/systemd/coredump 2>/dev/null | cut -f1)
+logs=$(journalctl --disk-usage 2>/dev/null | grep -oE '[0-9.]+[KMGT]' | head -1 | numfmt --from=iec 2>/dev/null || echo 0)
+logs=$(( logs > 209715200 ? logs - 209715200 : 0 ))
+
+echo "${B}Can go${N} ${D}(rebuilt when needed, or already safe elsewhere)${N}"
+[ ${#copies[@]} -gt 0 ] && row "${#copies[@]} old S10 copies in Downloads ${D}(identical ones are in your repo)${N}" "$(size "${copies[@]}")"
+for c in "${caches[@]}"; do row "cache  ${c/#$HOME/\~}" "$(size "$c")"; done
+row "trash" "$(size "${trash[@]}")"
+row "old package versions ${D}(one is kept)${N}" "${packages:-0}"
+row "crash dumps" "${dumps:-0}"
+row "logs beyond 200 MB" "$logs"
+printf '  %9s  %s\n\n' "$(human $total)" "${B}together${N}"
+
+# ---- yours: only listed
+echo "${B}Your own big ones${N} ${D}(never touched: delete what you no longer need)${N}"
+{ find "$HOME" -mindepth 1 -maxdepth 1 -type d ! -name .cache ! -name Downloads -print0
+  find "$DOWN" -mindepth 1 -maxdepth 1 -print0
+  find "$HOME"/.cache -mindepth 1 -maxdepth 1 -print0
+} 2>/dev/null | xargs -0r du -sb -- 2>/dev/null | sort -rn | awk '$1 > 300000000' | head -20 |
+  while IFS=$'\t' read -r bytes path; do printf '  %9s  %s\n' "$(human "$bytes")" "${path/#$HOME/\~}"; done
+orphans=$(pacman -Qdtq 2>/dev/null | tr '\n' ' ')
+[ -n "$orphans" ] && printf '\n%s\n  %s\n' "${B}Packages nothing needs any more${N} ${D}(remove: sudo pacman -Rns NAME)${N}" "$orphans"
+[ "${1:-}" = --look ] && exit 0
+
+# ---- do it
+[ "$total" -gt 0 ] || { echo; echo "Nothing to clean."; exit 0; }
+for p in pacman yay paru mtk edl fastboot; do
+  pgrep -x "$p" >/dev/null && { printf '\n  %s is running: let it finish, then run this again.\n' "$p"; exit 1; }
+done
+printf '\nDelete %sthe first list%s (%s)? [y/N] ' "$B" "$N" "$(human $total)"
+read -r answer; case "$answer" in y|Y|yes) ;; *) echo "Nothing deleted."; exit 0 ;; esac
+before=$(df --output=avail -B1 "$HOME" | tail -1)
+[ ${#copies[@]} -gt 0 ] && rm -f -- "${copies[@]}"
+[ ${#caches[@]} -gt 0 ] && { chmod -R u+w -- "${caches[@]}" 2>/dev/null; rm -rf -- "${caches[@]}"; }
+find "${trash[@]}" -mindepth 1 -delete 2>/dev/null
+if [ -z "${S10_DOWNLOADS:-}" ]; then
+  sudo paccache -rk1 >/dev/null; sudo paccache -ruk0 >/dev/null
+  sudo journalctl -q --vacuum-size=200M
+  sudo find /var/lib/systemd/coredump -type f -delete
+  command -v flatpak >/dev/null && flatpak uninstall --unused -y >/dev/null 2>&1
+fi
+printf '  \e[32m✓\e[0m %s freed, %s free now\n' "$(human $(( $(df --output=avail -B1 "$HOME" | tail -1) - before )) 2>/dev/null)" "$(df --output=avail -h "$HOME" | tail -1 | tr -d ' ')"

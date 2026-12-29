@@ -16,7 +16,7 @@
   "modules-right": [
     "custom/widgets",
     "custom/awake",
-    "mpris",
+    "custom/media",
     "cpu",
     "memory",
     "temperature",
@@ -57,14 +57,13 @@
     },
     "on-click": "~/.local/bin/s10-dash"
   },
-  "mpris": {
-    "format": "{status_icon} {title}",
-    "status-icons": {
-      "playing": "󰏤",
-      "paused": "󰐊"
-    },
-    "max-length": 30,
-    "on-click": "playerctl play-pause"
+  "custom/media": {
+    "exec": "~/.local/bin/s10-media --bar",
+    "return-type": "json",
+    "restart-interval": 5,
+    "hide-empty-text": true,
+    "on-click": "~/.local/bin/s10-media play-pause",
+    "on-click-right": "~/.local/bin/s10-media next"
   },
   "cpu": {
     "interval": 2,
@@ -94,8 +93,8 @@
     "smooth-scrolling-threshold": 1
   },
   "pulseaudio": {
-    "on-scroll-up": "~/.local/bin/s10-vol --output-volume +2 --max-volume 150",
-    "on-scroll-down": "~/.local/bin/s10-vol --output-volume -2",
+    "on-scroll-up": "~/.local/bin/s10-vol up 2",
+    "on-scroll-down": "~/.local/bin/s10-vol down 2",
     "smooth-scrolling-threshold": 1,
     "format": "󰕾 {volume}%",
     "format-muted": "󰝟",

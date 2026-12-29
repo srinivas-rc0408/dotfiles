@@ -1,12 +1,19 @@
 #!/usr/bin/python3
 # S10 Dash: clock | calendar | music | wallpapers (Images / Live). GTK4, resident, toggled over D-Bus.
 import datetime, glob, hashlib, json, math, os, shutil, socket, subprocess, sys, threading
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("Pango", "1.0")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
+
+_loader = SourceFileLoader("s10_media", os.path.join(os.path.dirname(os.path.realpath(__file__)), "s10-media"))
+sys.dont_write_bytecode = True
+media = module_from_spec(spec_from_loader(_loader.name, _loader))
+_loader.exec_module(media)
 
 HOME = os.path.expanduser("~")
 WALL_DIRS = sorted({d for p in ("*", "*/*", "*/*/*") for d in glob.glob(f"{HOME}/{p}")
@@ -341,18 +348,18 @@ class Dash(Gtk.ApplicationWindow):
                                  ("media-skip-forward-symbolic", "next", None)):
             b = Gtk.Button.new_from_icon_name(icon); b.add_css_class("mbtn")
             if extra: b.add_css_class(extra); self.b_play = b
-            b.connect("clicked", lambda _b, c=cmd: (sh("playerctl", c), GLib.timeout_add(250, self.tick_slow)))
+            b.connect("clicked", lambda _b, c=cmd: (sh(os.path.expanduser("~/.local/bin/s10-media"), c), GLib.timeout_add(250, self.tick_slow)))
             ctr.append(b)
         body.append(ctr); return box
 
     def tick_slow(self):
         if not self.get_visible(): return True
         now = datetime.datetime.now()
-        self.l_time.set_label(now.strftime("%I:%M")); self.l_secs.set_label(now.strftime(" %p"))
+        self.l_time.set_label(now.strftime("%I:%M").lstrip("0")); self.l_secs.set_label(now.strftime(" %p"))
         self.l_date.set_label(now.strftime("%A, %d %B"))
-        st = sh("playerctl", "status")
-        if st:
-            meta = (sh("playerctl", "metadata", "--format", "{{title}}\t{{artist}}\t{{mpris:artUrl}}").split("\t") + ["", "", ""])
+        row = media.now()
+        if row:
+            st, meta = row["status"], (row["title"], row["artist"], row["mpris:artUrl"])
             self.l_track.set_label(meta[0] or "Unknown"); self.l_artist.set_label(meta[1] or "")
             art = meta[2]
             if art.startswith("file://"):

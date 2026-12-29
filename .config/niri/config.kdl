@@ -277,7 +277,6 @@ layout {
 // This line starts waybar, a commonly used bar for Wayland compositors.
 // Lock first; bar, wallpaper, widgets and notifications start behind the lock (no desktop flash on boot).
 spawn-sh-at-startup "sh ~/.local/bin/s10-session-start"   // via sh: locks even if the run permission is lost
-spawn-at-startup "swayosd-server"
 // nm-applet replaced by the Wi-Fi panel (s10-panels)
 spawn-at-startup "/usr/lib/polkit-kde-authentication-agent-1"
 spawn-at-startup "sh" "-c" "wl-paste --watch cliphist -max-items 300 store"  // wiped at every boot by s10-session-start
@@ -496,16 +495,17 @@ binds {
     Shift+Print hotkey-overlay-title="Record area (toggle)" { spawn "~/.local/bin/screenrec"; }
 
     // ── hardware keys ────────────────────────────────────
-    XF86AudioRaiseVolume  allow-when-locked=true { spawn "~/.local/bin/s10-vol" "--output-volume" "+3" "--max-volume" "150"; }
-    XF86AudioLowerVolume  allow-when-locked=true { spawn "~/.local/bin/s10-vol" "--output-volume" "-3"; }
-    XF86AudioMute         allow-when-locked=true { spawn "swayosd-client" "--output-volume" "mute-toggle"; }
-    XF86AudioMicMute      allow-when-locked=true { spawn "swayosd-client" "--input-volume" "mute-toggle"; }
+    XF86AudioRaiseVolume  allow-when-locked=true { spawn "~/.local/bin/s10-vol" "up"; }
+    Shift+XF86AudioRaiseVolume allow-when-locked=true hotkey-overlay-title="Volume above 100%" { spawn "~/.local/bin/s10-vol" "boost"; }
+    XF86AudioLowerVolume  allow-when-locked=true { spawn "~/.local/bin/s10-vol" "down"; }
+    XF86AudioMute         allow-when-locked=true repeat=false { spawn "~/.local/bin/s10-vol" "mute"; }
+    XF86AudioMicMute      allow-when-locked=true repeat=false { spawn "~/.local/bin/s10-vol" "mic"; }
     XF86MonBrightnessUp   allow-when-locked=true { spawn "~/.local/bin/s10-bright" "up"; }
     XF86MonBrightnessDown allow-when-locked=true { spawn "~/.local/bin/s10-bright" "down"; }
-    XF86AudioPlay allow-when-locked=true { spawn-sh "playerctl play-pause"; }
-    XF86AudioStop allow-when-locked=true { spawn-sh "playerctl stop"; }
-    XF86AudioPrev allow-when-locked=true { spawn-sh "playerctl previous"; }
-    XF86AudioNext allow-when-locked=true { spawn-sh "playerctl next"; }
+    XF86AudioPlay allow-when-locked=true { spawn "~/.local/bin/s10-media" "play-pause"; }
+    XF86AudioStop allow-when-locked=true { spawn "~/.local/bin/s10-media" "stop"; }
+    XF86AudioPrev allow-when-locked=true { spawn "~/.local/bin/s10-media" "previous"; }
+    XF86AudioNext allow-when-locked=true { spawn "~/.local/bin/s10-media" "next"; }
 }
 
 

@@ -11,7 +11,7 @@ window#waybar { background: transparent; color: #e8e8e8; }
 #workspaces button:hover { background: rgba(255,255,255,0.14); box-shadow: none; text-shadow: none; }
 #workspaces button.active, #workspaces button.active:hover { color: #0c0c0e; background: #f2f2f4; padding: 0 13px; }
 #window { color: #e8e8e8; padding: 0 10px; }
-#mpris { color: #e8e8e8; padding: 0 10px; }
+#custom-media { color: #e8e8e8; padding: 0 10px; }
 #cpu { color: #e8e8e8; padding: 0 8px; }
 #memory { color: #e8e8e8; padding: 0 8px; }
 #backlight { color: #e8e8e8; padding: 0 8px; }
@@ -92,12 +92,12 @@ tooltip label {
 #custom-clock.eye { padding: 0 10px; }
 
 /* subtle, consistent hover on every module */
-#mpris, #cpu, #memory, #temperature, #backlight, #pulseaudio, #network, #battery,
+#custom-media, #cpu, #memory, #temperature, #backlight, #pulseaudio, #network, #battery,
 #custom-profile, #custom-notify, #custom-power, #window {
   border-radius: 999px;
   transition: background-color 180ms ease, color 180ms ease;
 }
-#mpris:hover, #pulseaudio:hover, #network:hover, #backlight:hover, #battery:hover,
+#custom-media:hover, #pulseaudio:hover, #network:hover, #backlight:hover, #battery:hover,
 #custom-notify:hover, #custom-power:hover { background-color: rgba(255, 255, 255, 0.10); }
 
 #bluetooth { padding: 0 10px; border-radius: 999px; transition: background-color 180ms ease, color 180ms ease; }

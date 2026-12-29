@@ -1,0 +1,76 @@
+#!/usr/bin/python3
+"""s10-media — what is playing, for the desktop widget, the dashboard and the lock screen; and its controls.
+
+  s10-media                                    print title and artist
+  s10-media play-pause | next | previous | stop   act on what is shown
+  s10-media --bar                              for waybar: one JSON line per change, no polling
+
+A browser reports every tab that holds a video or sound, even a chat page with a preview in it. Real music and video
+sites also name an artist or channel, so a browser tab without one is left out.
+"""
+import html
+import json
+import subprocess
+import sys
+
+BROWSERS = ("brave", "chrom", "firefox", "vivaldi", "edge", "opera", "zen", "plasma-browser")
+FIELDS = ("playerInstance", "status", "title", "artist", "position", "mpris:length", "mpris:artUrl")
+
+
+def choose(lines):
+    """The best row as a dict: playing before paused, None when nothing is music."""
+    rows = []
+    for line in lines:
+        row = dict(zip(FIELDS, line.split("\t") + [""] * len(FIELDS)))
+        browser = row["playerInstance"].lower().startswith(BROWSERS)
+        if row["status"] in ("Playing", "Paused") and row["title"] and (row["artist"].strip() or not browser):
+            rows.append(row)
+    return min(rows, key=lambda r: r["status"] != "Playing") if rows else None
+
+
+def now():
+    try:
+        out = subprocess.run(["playerctl", "-a", "metadata", "--format", "\t".join("{{%s}}" % f for f in FIELDS)],
+                             capture_output=True, text=True, timeout=2).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return choose(out.splitlines())
+
+
+def act(command):
+    row = now()
+    subprocess.run(["playerctl", *(["-p", row["playerInstance"]] if row else []), command], stderr=subprocess.DEVNULL)
+
+
+def bar():
+    last = None
+
+    def show():
+        nonlocal last
+        row = now()
+        title = row["title"] if row else ""
+        line = json.dumps({"text": html.escape(f"{'󰏤' if row['status'] == 'Playing' else '󰐊'} {title if len(title) < 29 else title[:27].rstrip() + '…'}") if row else "",
+                           "tooltip": html.escape(f"{title}\n{row['artist']}") if row else ""}, ensure_ascii=False)
+        if line != last:
+            last = line
+            print(line, flush=True)
+    show()
+    with subprocess.Popen(["playerctl", "-a", "metadata", "--follow", "--format", "{{status}} {{title}} {{artist}}"],
+                          stdout=subprocess.PIPE, text=True, stderr=subprocess.DEVNULL) as watch:
+        for _ in watch.stdout:                         # says when something changed; now() says what
+            show()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 1:
+        found = now()
+        print(f"{found['title']} — {found['artist'] or found['status']}" if found else "Nothing playing")
+    elif sys.argv[1] == "--bar":
+        try:
+            bar()
+        except (KeyboardInterrupt, BrokenPipeError):
+            pass
+    elif sys.argv[1] in ("play-pause", "next", "previous", "stop"):
+        act(sys.argv[1])
+    else:
+        sys.exit(__doc__.strip())

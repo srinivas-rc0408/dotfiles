@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# s10-quiet — no text on the screen while starting and switching off.
+#   s10-quiet            install
+#   s10-quiet --undo     put everything back
+#   s10-quiet --status   show what is set, change nothing
+#
+# This laptop's firmware makes the kernel print "ACPI BIOS Error" lines at every start. They are harmless, but Linux
+# prints errors even with "quiet". Everything is still recorded: journalctl -b. Emergencies are still shown.
+#
+# How boot stays safe: only the main "linux" entry gets a few extra words at the end of its options line. The new file is
+# compared with the old one before it takes its place, a copy is kept, and the LTS entry is never touched.
+set -euo pipefail
+ROOT=${S10_ROOT:-}                                   # tests run this against a throw-away folder
+ENTRIES=$ROOT/boot/loader/entries KEEP=$ROOT/var/lib/s10-quiet
+UNIT=$ROOT/etc/systemd/system.conf.d/20-s10-quiet.conf KERNEL=$ROOT/etc/sysctl.d/20-s10-quiet.conf
+WORDS="quiet loglevel=3 systemd.show_status=false rd.udev.log_level=3 vt.global_cursor_default=0"
+ok()  { printf '  \e[32m✓\e[0m %s\n' "$*"; }
+die() { printf '  \e[31m✗\e[0m %s\n' "$*"; exit 1; }
+[ "$(id -u)" = 0 ] || [ -n "$ROOT" ] || exec sudo "$(readlink -f "$0")" "$@"
+
+found=()
+for f in "$ENTRIES"/*.conf; do
+  [ -f "$f" ] && grep -qE '^linux[[:space:]]+/vmlinuz-linux[[:space:]]*$' "$f" && found+=("$f")
+done
+[ ${#found[@]} = 1 ] || die "expected one main Linux entry, found ${#found[@]}: nothing changed"
+ENTRY=${found[0]} COPY=$KEEP/$(basename "${found[0]}")
+
+replace() {  # replace FILE — put FILE in place of the entry, and prove it arrived
+  cp "$1" "$ENTRY.s10-new"; sync
+  cmp -s "$1" "$ENTRY.s10-new" || { rm -f "$ENTRY.s10-new"; die "could not write to /boot: nothing changed"; }
+  mv "$ENTRY.s10-new" "$ENTRY"; sync
+}
+
+case "${1:-}" in
+  --status)
+    echo "boot entry:  $(grep '^options' "$ENTRY")"
+    echo "services:    $([ -f "$UNIT" ] && echo quiet || echo 'as usual')"
+    echo "kernel:      $([ -f "$KERNEL" ] && echo quiet || echo 'as usual')"
+    exit 0 ;;
+  --undo)
+    [ -s "$COPY" ] && { replace "$COPY"; rm -f "$COPY"; }
+    rm -f "$UNIT" "$KERNEL"
+    ok "back to how it was"; exit 0 ;;
+esac
+
+[ "$(grep -c '^options' "$ENTRY")" = 1 ] || die "the entry has no single options line: nothing changed"
+WORK=$(mktemp); trap 'rm -f "$WORK"' EXIT
+line=$(grep '^options' "$ENTRY") new=$line
+for word in $WORDS; do                               # an older value of the same option is replaced, nothing else is
+  key=${word%%=*} kept=""
+  for have in $new; do
+    [ "$have" = "$word" ] || [ "${have%%=*}" = "$key" ] || kept+="${kept:+ }$have"
+  done
+  new="$kept $word"
+done
+awk -v new="$new" '/^options/ { print new; next } { print }' "$ENTRY" > "$WORK"
+root=$(grep -o 'root=[^ ]*' <<<"$line" || true)
+[ -n "$root" ] && grep -qF -- "$root" "$WORK" || die "the root disk would be lost: nothing changed"
+[ "$(grep -v '^options' "$ENTRY")" = "$(grep -v '^options' "$WORK")" ] || die "more than the options line would change: nothing changed"
+for have in $line; do                                # every word from before must still be there, apart from the ones set here
+  case " $WORDS " in *" ${have%%=*}"[=\ ]*) continue ;; esac
+  grep -qF -- " $have" <<<" $new" || die "the word $have would be lost: nothing changed"
+done
+if cmp -s "$WORK" "$ENTRY"; then ok "boot entry already quiet"
+else
+  mkdir -p "$KEEP"; [ -s "$COPY" ] || cp "$ENTRY" "$COPY"
+  replace "$WORK"; ok "boot entry quiet (a copy of the old one is in $KEEP)"
+fi
+mkdir -p "$(dirname "$UNIT")" "$(dirname "$KERNEL")"
+printf '[Manager]\nShowStatus=no\n' > "$UNIT"
+printf '# only emergencies on the screen; everything is in: journalctl -k\nkernel.printk = 3 4 1 3\n' > "$KERNEL"
+[ -n "$ROOT" ] || { sysctl -q -p "$KERNEL"; systemctl daemon-reexec; }
+ok "services and kernel quiet while switching off"
+ok "done: you'll see the difference at the next start"

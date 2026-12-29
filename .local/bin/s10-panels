@@ -2,6 +2,7 @@
 """s10-panels — Wi-Fi, Bluetooth, battery and sound panels that drop from the bar.
 
   s10-panel wifi|bluetooth|battery|sound|power|launcher     open, switch to, or close a panel
+  s10-vol, s10-bright                        show the slider in s10-osd
   s10-panels --warm                          start hidden, so the first click is instant
 
 Wi-Fi talks to NetworkManager and Bluetooth to BlueZ over D-Bus. Scans are real: the radar
@@ -1573,10 +1574,16 @@ class Volume(Pill):
     """Slider that sends at most one volume change at a time, always the newest."""
 
     def __init__(self, name, kind, index, value):
-        super().__init__(name, value, lambda v: f"{v * 100:.0f}%", self.send)
-        self.kind, self.index, self.sending, self.next = kind, index, False, None
+        super().__init__(name, value, lambda v: f"{self.over or v * 100:.0f}%", self.send)
+        self.kind, self.index, self.sending, self.next, self.over = kind, index, False, None, 0
         self.add_events(Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK)
         self.connect("scroll-event", self.scroll)
+
+    def follow(self, level):
+        """Show the real level; a full bar can stand for more than 100 %, and the number says so."""
+        self.over = round(level * 100) if level > 1 else 0
+        self.set_value(clamp(level))
+        self.queue_draw()
 
     def scroll(self, _w, ev):
         smooth, _dx, dy = ev.get_scroll_deltas()
@@ -1587,7 +1594,7 @@ class Volume(Pill):
         return True
 
     def send(self, value):
-        self.next = value
+        self.next, self.over = value, 0
         if not self.sending:
             self.push()
 
@@ -1679,7 +1686,7 @@ class Sound(Page):
             if not now:
                 continue
             if not pill.drag and not pill.sending:
-                pill.set_value(clamp(self.level(now)))
+                pill.follow(self.level(now))
             muted, (mute, image, names) = bool(now.get("mute")), self.muted[kind]
             set_icon(image, names[1] if muted else names[0], names[0])
             pill.set_opacity(.45 if muted else 1)
@@ -1695,7 +1702,7 @@ class Sound(Page):
                 self.app_box.pack_start(pill, False, False, 0)
                 pill.show()
             elif not self.apps[index].drag and not self.apps[index].sending:
-                self.apps[index].set_value(clamp(self.level(item)))
+                self.apps[index].follow(self.level(item))
         self.app_part.reveal(bool(self.apps))
         rows = [("sink:" + s["name"], (s, True, s["name"] == info["default_sink_name"])) for s in sinks]
         rows += [("source:" + s["name"], (s, False, s["name"] == info["default_source_name"])) for s in mics]
@@ -1877,7 +1884,7 @@ class Stage:
 class App(Gtk.Application):
     def __init__(self):
         super().__init__(application_id="dev.s10.panels", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
-        self.stage = self.launchpad = self.power = None
+        self.stage = self.launchpad = self.power = self.osd = None
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
@@ -1886,6 +1893,9 @@ class App(Gtk.Application):
         Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         action = Gio.SimpleAction.new("toggle", GLib.VariantType.new("s"))
         action.connect("activate", lambda _a, name: self.toggle(name.get_string()))
+        self.add_action(action)
+        action = Gio.SimpleAction.new("osd", GLib.VariantType.new("s"))
+        action.connect("activate", lambda _a, line: self.show_osd(line.get_string()))
         self.add_action(action)
         action = Gio.SimpleAction.new("close", None)
         action.connect("activate", lambda *_: self.close())
@@ -1900,9 +1910,18 @@ class App(Gtk.Application):
             GLib.timeout_add(600, self.prepare)        # read the app icons now, so the first tap of Win is instant
         return 0
 
+    def show_osd(self, line):
+        if self.stage is None:
+            self.stage = Stage(self)
+        if self.osd is None:
+            self.osd = load("s10-osd").Osd(self.stage, sys.modules[__name__])
+        self.osd.command(line)
+
     def prepare(self):
         if self.stage is None:
             self.stage = Stage(self)
+        if self.osd is None:
+            self.osd = load("s10-osd").Osd(self.stage, sys.modules[__name__])
         if self.launchpad is None:
             self.launchpad = load("s10-launchpad").Launchpad(self, self.stage, sys.modules[__name__])
             self.power = load("s10-powerscreen").PowerScreen(self, self.stage, sys.modules[__name__])

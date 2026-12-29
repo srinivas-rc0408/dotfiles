@@ -41,6 +41,8 @@ else printf '%s\n' "$out" | grep -E '^(FAIL|ERROR|[A-Za-z]*Error)' | head; die "
 python3 "$REPO/.local/bin/s10-sound" --make 2>/dev/null
 for old in s10-strike s10-eclipse; do rm -f "$HOME/.local/bin/$old" "$REPO/.local/bin/$old"; done      # retired: replaced by s10-drop
 rm -f "$REPO/system/usr/share/plymouth/themes/s10/draw-frames.py"
+rm -rf "$REPO/.config/swayosd"; find "$HOME/.config/swayosd" -type l -delete 2>/dev/null; rmdir "$HOME/.config/swayosd" 2>/dev/null
+pkill -x swayosd-server                                               # retired: replaced by s10-osd
 systemctl --user daemon-reload
 systemctl --user restart s10-widgets s10-dash niri-autosplit
 pkill -f "^/usr/bin/python3 $HOME/.local/bin/s10-panels"

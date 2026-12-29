@@ -39,8 +39,8 @@ class StateTests(unittest.TestCase):
             path = Path(tmp) / "layout.json"
             with patch.dict(G, STATE=path):
                 self.assertEqual(module["load_prefs"](), module["DEFAULT_PREFS"])
-                save({}, "", False, {"opacity": .4, "accent": "rose", "clock24": False})
-                self.assertEqual(module["load_prefs"](), {"opacity": .4, "accent": "rose", "clock24": False})
+                save({}, "", False, {"opacity": .4, "accent": "rose", "hours24": False})
+                self.assertEqual(module["load_prefs"](), {"opacity": .4, "accent": "rose", "hours24": False})
                 save({}, "", False)  # prefs are preserved when not passed
                 self.assertEqual(module["load_prefs"]()["accent"], "rose")
                 path.write_text('{"prefs":{"opacity":7,"accent":"nope"}}')
@@ -591,6 +591,111 @@ class SoundTests(unittest.TestCase):
                 self.assertLess(max(abs(v) for v in [*data[:40], *data[-40:]]), 400)
 
 
+class MediaAndVolumeTests(unittest.TestCase):
+    BIN = Path(__file__).resolve().parents[1] / ".local/bin"
+
+    def load(self, name):
+        from importlib.machinery import SourceFileLoader
+        from importlib.util import module_from_spec, spec_from_loader
+        loader = SourceFileLoader(name.replace("-", "_"), str(self.BIN / name))
+        module = module_from_spec(spec_from_loader(loader.name, loader))
+        loader.exec_module(module)
+        return module
+
+    def test_chat_tab_is_not_music(self):
+        choose = self.load("s10-media").choose
+        tab, tube = "brave.instance1\tPlaying\tRofi motto configuration fix - Claude\t", "brave.instance2\tPaused\tA song\tA channel\t5\t9\t"
+        self.assertIsNone(choose([tab]))
+        self.assertEqual(choose([tab, tube])["title"], "A song")
+        self.assertEqual(choose([tube, "spotify\tPlaying\tB\tC\t"])["title"], "B")
+        self.assertEqual(choose(["mpv\tPlaying\tholiday.mp4\t"])["title"], "holiday.mp4")          # a real player may have no artist
+        self.assertIsNone(choose([""]))
+
+    def test_volume_moves_in_round_steps(self):
+        text = (self.BIN / "s10-osd").read_text()
+        space = {}
+        exec("import math\n" + text[text.index("def step_to"):text.index("def panel_light")], space)
+        step = space["step_to"]
+        self.assertEqual([step(37, "up", 5), step(40, "up", 5), step(98, "up", 5), step(100, "up", 5)], [40, 45, 100, 100])
+        self.assertEqual([step(37, "down", 5), step(35, "down", 5), step(3, "down", 5), step(0, "down", 5)], [35, 30, 0, 0])
+        self.assertEqual([step(120, "up", 5), step(120, "down", 5), step(100, "boost", 5), step(150, "boost", 5)], [120, 115, 105, 150])
+
+    def test_every_clock_shows_12_hours(self):
+        import re
+        for name in ("s10-clockd", "s10-dash", "s10-lock-ui", "s10-powerscreen", "s10-panels", "s10-launchpad"):
+            self.assertIsNone(re.search(r"strftime\([^)]*%H", (self.BIN / name).read_text()), name)
+        self.assertIn('"hours24": False', (self.BIN / "s10-widgets").read_text())
+
+
+class QuietBootTests(unittest.TestCase):
+    ROOT = Path(__file__).resolve().parents[1]
+    ENTRY = ("# Created by: archinstall\ntitle   Arch Linux (linux)\nlinux   /vmlinuz-linux\ninitrd  /initramfs-linux.img\n"
+             "options root=PARTUUID=abc-1 rw quiet splash loglevel=4 mem_sleep_default=deep nvidia-drm.modeset=1\n")
+
+    def run_it(self, tmp, *args):
+        import os, subprocess
+        return subprocess.run(["bash", str(self.ROOT / ".local/bin/s10-quiet"), *args], env=dict(os.environ, S10_ROOT=tmp), capture_output=True, text=True)
+
+    def test_adds_words_keeps_the_rest_and_undoes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp, "boot/loader/entries")
+            folder.mkdir(parents=True)
+            main, lts = folder / "a_linux.conf", folder / "a_linux-lts.conf"
+            main.write_text(self.ENTRY)
+            lts.write_text(self.ENTRY.replace("vmlinuz-linux", "vmlinuz-linux-lts"))
+            before = lts.read_text()
+            for _ in range(2):                          # the second run changes nothing
+                self.assertEqual(self.run_it(tmp).returncode, 0)
+                words = main.read_text().splitlines()[-1].split()
+                self.assertEqual(len(words), len(set(words)))
+                for word in ("root=PARTUUID=abc-1", "rw", "quiet", "splash", "mem_sleep_default=deep", "nvidia-drm.modeset=1", "loglevel=3"):
+                    self.assertIn(word, words)
+                self.assertNotIn("loglevel=4", words)
+                self.assertEqual(main.read_text().splitlines()[:-1], self.ENTRY.splitlines()[:-1])
+            self.assertEqual(lts.read_text(), before)
+            self.assertEqual(self.run_it(tmp, "--undo").returncode, 0)
+            self.assertEqual(main.read_text(), self.ENTRY)
+            self.assertEqual(sorted(p.name for p in folder.iterdir()), ["a_linux-lts.conf", "a_linux.conf"])
+
+    def test_strange_entry_is_left_alone(self):
+        for text in (self.ENTRY.replace("root=PARTUUID=abc-1 ", ""), self.ENTRY + "options extra\n"):
+            with tempfile.TemporaryDirectory() as tmp:
+                entry = Path(tmp, "boot/loader/entries/a.conf")
+                entry.parent.mkdir(parents=True)
+                entry.write_text(text)
+                self.assertNotEqual(self.run_it(tmp).returncode, 0)
+                self.assertEqual(entry.read_text(), text)
+
+
+class CleanTests(unittest.TestCase):
+    def test_only_copies_that_git_has_are_deleted(self):
+        import os, subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            home, repo, down = (Path(tmp, n) for n in ("home", "repo", "home/Downloads"))
+            for folder in (home / ".cache/yay", repo, down / "folder"):
+                folder.mkdir(parents=True)
+            git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+            (repo / "config.kdl").write_text("old\n")
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            for text in ("old\n", "new\n"):
+                (repo / "config.kdl").write_text(text)
+                subprocess.run([*git, "add", "-A"], check=True)
+                subprocess.run([*git, "commit", "-qm", "x"], check=True)
+            (down / "config_1.kdl").write_text("old\n")
+            (down / "config_2.kdl").write_text("mine\n")
+            (down / "resume.pdf").write_text("resume\n")
+            (down / "folder/config.kdl").write_text("old\n")
+            (home / ".cache/yay/x").write_text("x" * 5000)
+            env = dict(os.environ, HOME=str(home), S10_REPO=str(repo), S10_DOWNLOADS=str(down))
+            script = str(Path(__file__).resolve().parents[1] / ".local/bin/s10-clean")
+            subprocess.run(["bash", script], env=env, input="n\n", text=True, capture_output=True)
+            self.assertTrue((down / "config_1.kdl").exists())
+            subprocess.run(["bash", script], env=env, input="y\n", text=True, capture_output=True)
+            left = sorted(str(p.relative_to(down)) for p in down.rglob("*") if p.is_file())
+            self.assertEqual(left, ["config_2.kdl", "folder/config.kdl", "resume.pdf"])
+            self.assertFalse((home / ".cache/yay").exists())
+
+
 class SafetyTests(unittest.TestCase):
     def test_no_script_restarts_journald(self):
         """Restarting journald from a live desktop kills every app niri started (grey screen, 29 Dec)."""
@@ -708,7 +813,7 @@ class LockInfoTests(unittest.TestCase):
 
     def test_track_is_escaped_and_playing_wins(self):
         import xml.dom.minidom
-        fake = type("R", (), {"stdout": "Paused\tOld\tX\t1\t2\nPlaying\tA & B <live>\tR&B\t50\t100\n"})()
+        fake = type("R", (), {"stdout": "mpv\tPaused\tOld\tX\t1\t2\nspotify\tPlaying\tA & B <live>\tR&B\t50\t100\n"})()
         with mock.patch.object(self.g["subprocess"], "run", return_value=fake):
             out = self.lock["now"]()
         xml.dom.minidom.parseString(f"<a>{out}</a>")

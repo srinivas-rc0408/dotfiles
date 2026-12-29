@@ -11,7 +11,7 @@ A minimal black and white glass desktop on Arch Linux, tuned for an ASUS TUF F15
 | Launcher | rofi 2.0 (custom grid + quick actions) |
 | Terminal | Ghostty + fish + starship + fastfetch |
 | Notifications | swaync |
-| Volume and brightness OSD | swayosd |
+| Volume and brightness slider | `s10-osd` (drag, scroll, click to mute) |
 | Lock screen | s10-lock (GTK4, animated) with hyprlock as automatic fallback |
 | Power menu | rofi (s10-power) |
 | Cursor | S10-Pointer (custom, drawn from scratch) |
@@ -55,7 +55,7 @@ A minimal black and white glass desktop on Arch Linux, tuned for an ASUS TUF F15
 
 ## Repo layout
 
-    .config/        app configs (niri, rofi, waybar, swaync, swayosd, wlogout, ghostty, fish, ...)
+    .config/        app configs (niri, rofi, waybar, swaync, wlogout, ghostty, fish, ...)
     .local/bin/     launcher, quick-actions, screenrec
     cursor/         S10-Pointer cursor theme and its source SVG
     system/         /etc, /usr and /boot tweaks (review before copying)
@@ -121,6 +121,18 @@ after changing the design), so Plymouth just plays them.
 
 It builds the new start-up image next to the current one, checks it, and keeps the
 old one. The LTS entry is never touched. `s10-splash --undo` goes back.
+
+`s10-quiet` keeps the firmware's "ACPI BIOS Error" lines and service messages off the screen while starting and switching
+off. They stay in the log. It changes only the main entry, keeps a copy, and `--undo` puts everything back.
+
+## Volume, music, disk space
+
+Volume, microphone and brightness keys show one slider (`s10-osd`): drag it, scroll on it, click the sign to mute. Keys move
+in steps of 5 and stop at 100 %; Shift + volume up goes on to 150 %. The number is read back from the system each time.
+
+`s10-media` decides what counts as music for the bar, the widget, the dashboard and the lock screen: a browser tab without an
+artist or channel is left out. `s10-clean` (or `tidy`) shows what can go, asks once, and deletes only caches, old package
+versions, the trash and Downloads copies that are identical to files in this repo's history. Your own big folders are only listed.
 
 `s10-btfix` stops the Bluetooth chip from auto-suspending and restarts it when its firmware fails to load
 (`--status` shows what the chip is doing, `--undo` removes everything).

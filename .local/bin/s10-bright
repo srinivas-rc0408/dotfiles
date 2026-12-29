@@ -15,15 +15,14 @@ DEV=$(pick)
 [ -n "$DEV" ] || { notify-send -a Brightness "No backlight device found"; exit 1; }
 pct() { brightnessctl -d "$DEV" -m info | awk -F, '{gsub("%","",$4); print $4}'; }
 osd() {
+  gapplication action dev.s10.panels osd "'bright'" 2>/dev/null && return
   local p; p=$(pct)
-  swayosd-client --custom-progress "$(awk -v p="$p" 'BEGIN{printf "%.2f", p/100}')" \
-    --custom-icon display-brightness-symbolic >/dev/null 2>&1 \
-    || notify-send -a Brightness -h int:value:"$p" -h string:x-canonical-private-synchronous:bright "Brightness $p%"
+  notify-send -a Brightness -h int:value:"$p" -h string:x-canonical-private-synchronous:bright "Brightness $p%"
 }
 apply() { local v=$1; [ "$v" -lt 1 ] && v=1; [ "$v" -gt 100 ] && v=100; brightnessctl -q -d "$DEV" set "$v%"; osd; }
 case "${1:-}" in
-  up)   v=$(( $(pct) + ${2:-5} )); [ $v -gt 100 ] && v=100; apply "$v" ;;
-  down) v=$(( $(pct) - ${2:-5} )); apply "$v" ;;
+  up)   s=${2:-5}; apply $(( ($(pct) / s + 1) * s )) ;;                 # round steps: 43 -> 45 -> 50
+  down) s=${2:-5}; apply $(( (($(pct) + s - 1) / s - 1) * s )) ;;
   set)  apply "${2:?percent}" ;;
   menu) gapplication action dev.s10.panels close 2>/dev/null
         exec "$HOME/.local/bin/s10-bright-panel" ;;

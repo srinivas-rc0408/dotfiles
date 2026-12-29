@@ -1,0 +1,311 @@
+#!/usr/bin/python3
+"""s10-osd — the slider that appears when you change volume, microphone or brightness. Loaded by s10-panels.
+
+It is a real control: drag it, scroll on it, click the sign to mute. It stays while your pointer is on it.
+The number is always what the system reports: read before the first press, and again after every change.
+Keys move in round steps (37 -> 40 -> 45), one change is sent at a time, always the newest, so holding a key never
+lags behind or bounces.
+"""
+import math
+import re
+import subprocess
+
+import cairo
+from gi.repository import Gdk, GLib, GtkLayerShell as Layer
+
+W, H, BAR_X, BAR_W, STAY = 336, 60, 62, 196, 1500      # STAY: ms on screen after the last change
+AMBER = (1., .76, .36)
+TARGET = {"volume": ("sink", "@DEFAULT_SINK@"), "mic": ("source", "@DEFAULT_SOURCE@")}
+
+
+def step_to(value, act, step):
+    """The next round level, in percent. up stops at 100, boost at 150, and neither ever lowers the volume."""
+    if act == "down":
+        return max(0, (math.ceil(value / step - .001) - 1) * step)
+    top = 150 if act == "boost" else 100
+    return max(value, min(top, (math.floor(value / step + .001) + 1) * step))
+
+
+def panel_light(root):
+    """The backlight that drives the screen: same choice as s10-bright."""
+    found = [d for d in root.glob("*") if (d / "max_brightness").exists()]
+    return next((d for d in found if d.name == "intel_backlight"), max(found, key=lambda d: int((d / "max_brightness").read_text()), default=None))
+
+
+class Osd:
+    def __init__(self, stage, kit):
+        self.kit, self.kind, self.value, self.muted = kit, "volume", 0, False
+        self.level, self.quiet, self.vis, self.goal, self.fat, self.nudge = 0., 0., 0., 0., 0., 0.
+        self.drag = self.hover = self.busy = False
+        self.next, self.timer = None, 0
+        self.win = stage.layer(Layer.Edge.BOTTOM)
+        Layer.set_margin(self.win, Layer.Edge.BOTTOM, 72)
+        Layer.set_exclusive_zone(self.win, -1)
+        Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.NONE)
+        osd, mask = self, Gdk.EventMask
+
+        class Face(kit.Canvas):
+            def step(self, dt):
+                return osd.step(dt)
+
+            def paint(self, cr):
+                osd.paint(cr)
+        self.face = Face(W + 16, H + 16)
+        self.face.add_events(mask.BUTTON_PRESS_MASK | mask.BUTTON_RELEASE_MASK | mask.POINTER_MOTION_MASK | mask.SCROLL_MASK
+                             | mask.SMOOTH_SCROLL_MASK | mask.ENTER_NOTIFY_MASK | mask.LEAVE_NOTIFY_MASK)
+        for name, react in (("button-press-event", self.press), ("button-release-event", self.release), ("motion-notify-event", self.motion),
+                            ("scroll-event", self.scroll), ("enter-notify-event", self.enter), ("leave-notify-event", self.leave)):
+            self.face.connect(name, react)
+        self.win.add(self.face)
+
+    # ---- the system
+    def read(self):
+        """(percent, muted) as the system has it now, or None."""
+        if self.kind == "bright":
+            light = panel_light(self.kit.SYS / "backlight")
+            return light and (round(100 * int((light / "brightness").read_text()) / int((light / "max_brightness").read_text())), False)
+        kind, name = TARGET[self.kind]
+        try:
+            level, mute = (subprocess.run(["pactl", f"get-{kind}-{what}", name], capture_output=True, text=True, timeout=.6, env=None).stdout
+                           for what in ("volume", "mute"))
+            return max(int(n) for n in re.findall(r"(\d+)%", level)), mute.strip().endswith("yes")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+
+    def send(self, percent):
+        self.next = percent
+        if not self.busy:
+            self.push()
+
+    def push(self):
+        percent, self.next, self.busy = self.next, None, True
+        if self.kind == "bright":
+            args = ["brightnessctl", "-q", "-d", panel_light(self.kit.SYS / "backlight").name, "set", f"{max(1, percent)}%"]
+        else:
+            args = ["pactl", f"set-{TARGET[self.kind][0]}-volume", TARGET[self.kind][1], f"{percent}%"]
+        self.kit.run(args, self.sent)
+
+    def sent(self, *_):
+        self.busy = False
+        if self.next is not None:
+            self.push()
+        elif not self.drag:
+            self.settle()
+
+    def settle(self):
+        now = self.read()                              # what it really is, not what was asked for
+        if now:
+            self.value, self.muted = now
+            self.face.wake()
+
+    def mute(self, on):
+        if self.kind != "bright":
+            self.muted = on
+            kind, name = TARGET[self.kind]
+            self.kit.run(["pactl", f"set-{kind}-mute", name, "1" if on else "0"], lambda *_: self.settle())
+
+    # ---- keys and bar
+    def command(self, line):
+        act, step = (line.split() + ["5"])[:2]
+        kind, step = {"mic": "mic", "bright": "bright"}.get(act, "volume"), max(1, int(step))
+        if kind != self.kind or not self.goal:
+            if self.busy:                              # a change of the other kind is still on its way
+                GLib.timeout_add(30, lambda: self.command(line) and False)
+                return
+            self.kind = kind
+        if not self.busy and self.next is None:
+            now = self.read()
+            if now is None:
+                return
+            self.value, self.muted = now
+            if not self.goal and self.vis < .05:
+                self.level, self.quiet = self.value, float(self.muted)
+        if act in ("mute", "mic"):
+            self.mute(not self.muted)
+        elif act in ("up", "down", "boost"):
+            if self.muted and act != "down":
+                self.mute(False)
+            new = step_to(self.value, act, step)
+            if new == self.value:
+                self.nudge = 1.                        # the end: it says so with a small push
+            else:
+                self.value = new
+                self.send(new)
+        self.show()
+
+    def show(self):
+        self.goal = 1.
+        self.win.show_all()
+        window = self.win.get_window()
+        if window:                                     # clicks beside the slider go to what is behind it
+            window.input_shape_combine_region(cairo.Region(cairo.RectangleInt(8, 8, W, H)), 0, 0)
+        self.face.wake()
+        self.stay()
+
+    def stay(self):
+        if self.timer:
+            GLib.source_remove(self.timer)
+        self.timer = GLib.timeout_add(STAY, self.leave_screen)
+
+    def leave_screen(self):
+        self.timer = 0
+        if self.hover or self.drag:
+            self.stay()
+        else:
+            self.goal = 0.
+            self.face.wake()
+        return False
+
+    # ---- pointer
+    def aim(self, x):
+        percent = round(100 * self.kit.clamp((x - 8 - BAR_X) / BAR_W))
+        percent = max(1, percent) if self.kind == "bright" else percent
+        if percent != self.value:
+            self.value = percent
+            if self.muted and percent:
+                self.mute(False)
+            self.send(percent)
+        self.face.wake()
+
+    def press(self, _w, ev):
+        if ev.type != Gdk.EventType.BUTTON_PRESS:
+            return True
+        if ev.x - 8 < BAR_X - 12:
+            self.mute(not self.muted)
+            self.face.wake()
+        else:
+            self.drag = True
+            self.aim(ev.x)
+        self.stay()
+        return True
+
+    def motion(self, _w, ev):
+        if self.drag:
+            self.aim(ev.x)
+        return True
+
+    def release(self, *_):
+        if self.drag:
+            self.drag = False
+            if not self.busy:
+                self.settle()
+        self.stay()
+        return True
+
+    def scroll(self, _w, ev):
+        smooth, _dx, dy = ev.get_scroll_deltas()
+        if not smooth:
+            dy = {Gdk.ScrollDirection.UP: -1, Gdk.ScrollDirection.DOWN: 1}.get(ev.direction, 0)
+        if dy:
+            new = step_to(self.value, "down" if dy > 0 else "up", 2)
+            new = max(1, new) if self.kind == "bright" else new
+            if new != self.value:
+                self.value = new
+                self.send(new)
+            self.face.wake()
+            self.stay()
+        return True
+
+    def enter(self, *_):
+        self.hover = True
+        self.face.wake()
+
+    def leave(self, *_):
+        self.hover = False
+        self.face.wake()
+        self.stay()
+
+    # ---- drawing
+    def step(self, dt):
+        def near(value, goal, speed, close=.004):
+            value += (goal - value) * (1 - math.exp(-dt * speed))
+            return goal if abs(goal - value) < close else value
+        self.vis = near(self.vis, self.goal, 18 if self.goal else 13)
+        self.level = near(self.level, float(self.value), 40 if self.drag else 20, .1)
+        self.quiet = near(self.quiet, float(self.muted), 16)
+        self.fat = near(self.fat, float(self.hover or self.drag), 16)
+        self.nudge = max(0., self.nudge - dt / .32)
+        if self.vis == self.goal == 0:
+            self.win.hide()
+            return False
+        return not (self.vis == self.goal and self.level == self.value and self.quiet == self.muted
+                    and self.fat == (self.hover or self.drag) and not self.nudge)
+
+    def sign(self, cr, x, y, alpha):
+        """Speaker with waves that follow the level, a microphone, or a sun."""
+        loud, off = self.level / 100, self.quiet
+        cr.set_source_rgba(1, 1, 1, alpha * (1 - .45 * off))
+        cr.set_line_width(1.8)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_join(cairo.LINE_JOIN_ROUND)
+        if self.kind == "volume":
+            for i, (px, py) in enumerate(((-10, -3.2), (-6.2, -3.2), (-1.4, -7.4), (-1.4, 7.4), (-6.2, 3.2), (-10, 3.2))):
+                (cr.line_to if i else cr.move_to)(x + px, y + py)
+            cr.close_path()
+            cr.fill_preserve()
+            cr.stroke()
+            for i, r in enumerate((4.6, 8.4, 12.2)):
+                there = self.kit.clamp((loud - (.005, .34, .67)[i]) / .12) * (1 - off)
+                cr.set_source_rgba(1, 1, 1, alpha * (.16 * (1 - off) + .84 * there))
+                cr.arc(x + .6, y, r, -.78, .78)
+                cr.stroke()
+        elif self.kind == "mic":
+            self.kit.rounded(cr, x - 3.6, y - 9.5, 7.2, 12.4, 3.6)
+            cr.fill()
+            cr.arc(x, y - .8, 6.6, .12, math.pi - .12)
+            cr.move_to(x, y + 6)
+            cr.line_to(x, y + 9)
+            cr.stroke()
+        else:
+            cr.arc(x, y, 3.2 + 1.2 * loud, 0, 2 * math.pi)
+            cr.fill()
+            for i in range(8):
+                a, r = i * math.pi / 4, 7.4 + 1.2 * loud
+                cr.move_to(x + r * math.cos(a), y + r * math.sin(a))
+                cr.line_to(x + (r + .6 + 1.9 * loud) * math.cos(a), y + (r + .6 + 1.9 * loud) * math.sin(a))
+            cr.stroke()
+        if off > .01:                                  # muted: a line is drawn across
+            cr.set_source_rgba(1, 1, 1, alpha)
+            cr.move_to(x - 9, y - 9)
+            cr.line_to(x - 9 + 18 * off, y - 9 + 18 * off)
+            cr.stroke()
+
+    def paint(self, cr):
+        kit, vis = self.kit, self.vis
+        push = 5 * math.sin(self.nudge * math.pi * 2) * self.nudge
+        cr.push_group()
+        cr.translate(8 + push, 8 + 14 * (1 - vis))
+        kit.rounded(cr, .5, .5, W - 1, H - 1, 22)
+        cr.set_source_rgb(15 / 255, 15 / 255, 19 / 255)
+        cr.fill_preserve()
+        cr.set_source_rgba(1, 1, 1, .11)
+        cr.set_line_width(1)
+        cr.stroke()
+        self.sign(cr, 32, H / 2, .95)
+        thick, mid = 6 + 4 * self.fat, H / 2
+        part, over = min(1., self.level / 100), kit.clamp((self.level - 100) / 50)
+        kit.rounded(cr, BAR_X, mid - thick / 2, BAR_W, thick, thick / 2)
+        cr.set_source_rgba(1, 1, 1, .15)
+        cr.fill()
+        bright = 1 - .62 * self.quiet
+        if part > .002:
+            cr.save()
+            kit.rounded(cr, BAR_X, mid - thick / 2, BAR_W, thick, thick / 2)
+            cr.clip()
+            kit.rounded(cr, BAR_X - thick, mid - thick / 2, BAR_W * part + thick, thick, thick / 2)
+            cr.set_source_rgba(1, 1, 1, bright)
+            cr.fill()
+            if over:                                   # above 100 %: the boost shows in amber
+                cr.rectangle(BAR_X, mid - thick / 2, BAR_W * over, thick)
+                cr.set_source_rgba(*AMBER, bright)
+                cr.fill()
+            cr.restore()
+        if self.fat > .01:
+            cr.arc(BAR_X + BAR_W * part, mid, 8.5 * self.fat, 0, 2 * math.pi)
+            cr.set_source_rgb(1, 1, 1)
+            cr.fill()
+        colour = AMBER if self.value > 100 else (1, 1, 1)
+        word = "Muted" if self.muted and self.kind == "volume" else "Off" if self.muted else f"{round(self.level)}%"
+        kit.text(cr, word, W - 22, mid + 5, 14, (*colour, 1 - .35 * self.quiet), 1, 1.)
+        cr.pop_group_to_source()
+        cr.paint_with_alpha(kit.clamp(vis))

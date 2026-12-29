@@ -131,7 +131,6 @@ sudo
 swaybg
 swayidle
 swaync
-swayosd
 telegram-desktop
 timeshift
 ttf-jetbrains-mono-nerd

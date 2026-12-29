@@ -141,7 +141,7 @@ def clock_text(now_m):
     show_date = forced or (int(time.time()) % 10) >= 7
     if show_date:
         return f"{CLOCK_ICON}  " + time.strftime("%a %d %b", t), "date"
-    return f"{CLOCK_ICON}  " + time.strftime("%I:%M %p", t), "time"
+    return f"{CLOCK_ICON}  " + time.strftime("%I:%M %p", t).lstrip("0"), "time"
 
 def fade_in(text, cls):
     for a in FADE_STEPS:
