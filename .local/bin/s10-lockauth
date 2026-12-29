@@ -1,0 +1,121 @@
+#!/usr/bin/python3
+"""s10-lockauth — remove the ~2 s wait after a wrong password on the lock screen.
+
+Only the lock screen's own login file (/etc/pam.d/hyprlock) changes; sudo, SDDM and TTY logins
+keep their delay. The lockout after repeated failures (faillock) stays fully active.
+
+The new rules are installed under a test name and tried with your real password first. The live
+file is replaced only if the right password is accepted AND a wrong one is refused.
+
+  s10-lockauth          test, then apply
+  s10-lockauth --undo   restore the previous file
+"""
+import ctypes
+import ctypes.util
+import getpass
+import os
+import subprocess
+import sys
+import time
+
+LIVE, TEST, BACKUP = "/etc/pam.d/hyprlock", "/etc/pam.d/s10-locktest", "/etc/pam.d/hyprlock.s10-before"
+RULES = """#%PAM-1.0
+# S10 lock screen: Arch's system-auth order, without the delay after a wrong password.
+auth       required                    pam_faillock.so      preauth nodelay
+auth       [success=1 default=bad]     pam_unix.so          try_first_pass nodelay
+auth       [default=die]               pam_faillock.so      authfail nodelay
+auth       optional                    pam_permit.so
+auth       required                    pam_faillock.so      authsucc nodelay
+"""
+KEYRING = "auth       optional                    pam_gnome_keyring.so\n"
+ACCOUNT = "account    include                     login\n"
+
+
+class Message(ctypes.Structure):
+    _fields_ = [("style", ctypes.c_int), ("msg", ctypes.c_char_p)]
+
+
+class Response(ctypes.Structure):
+    _fields_ = [("resp", ctypes.c_void_p), ("code", ctypes.c_int)]
+
+
+CONV = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.POINTER(Message)),
+                        ctypes.POINTER(ctypes.POINTER(Response)), ctypes.c_void_p)
+
+
+class Conv(ctypes.Structure):
+    _fields_ = [("conv", CONV), ("data", ctypes.c_void_p)]
+
+
+def check(service, user, password):
+    """Ask PAM the way hyprlock does. Returns (accepted, seconds)."""
+    pam = ctypes.CDLL(ctypes.util.find_library("pam"))
+    libc = ctypes.CDLL(None)
+    libc.calloc.restype = libc.strdup.restype = ctypes.c_void_p
+    libc.calloc.argtypes, libc.strdup.argtypes = [ctypes.c_size_t] * 2, [ctypes.c_char_p]
+    pam.pam_authenticate.argtypes = pam.pam_end.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    secret = password.encode()
+
+    def talk(n, msgs, out, _data):
+        block = libc.calloc(n, ctypes.sizeof(Response))      # PAM frees these
+        replies = ctypes.cast(block, ctypes.POINTER(Response))
+        for i in range(n):
+            if msgs[i].contents.style in (1, 2):             # a password or name prompt
+                replies[i].resp = libc.strdup(secret)
+        out[0] = replies
+        return 0
+
+    conv, handle = Conv(CONV(talk), None), ctypes.c_void_p()
+    if pam.pam_start(service.encode(), user.encode(), ctypes.byref(conv), ctypes.byref(handle)):
+        return False, 0.
+    start = time.monotonic()
+    code = pam.pam_authenticate(handle, 0)
+    took = time.monotonic() - start
+    pam.pam_end(handle, code)
+    return code == 0, took
+
+
+def root(*cmd, **kw):
+    subprocess.run(["sudo", *cmd], check=True, **kw)
+
+
+def main():
+    if os.geteuid() == 0:
+        sys.exit("Run this as yourself, not with sudo: the lock screen checks passwords as you.")
+    if "--undo" in sys.argv:
+        if not os.path.exists(BACKUP):
+            sys.exit("Nothing to undo.")
+        root("cp", "-a", BACKUP, LIVE)
+        return print("✓ previous lock screen login file restored")
+    if not os.path.exists(LIVE):
+        sys.exit(f"{LIVE} is missing: is hyprlock installed? Nothing changed.")
+
+    user = getpass.getuser()
+    password = getpass.getpass("Your login password (tested locally, never stored): ")
+    if not check("hyprlock", user, password)[0]:
+        sys.exit("✗ That password wasn't accepted. Nothing changed.")
+    wrong = password + "-wrong"
+    before = check("hyprlock", user, wrong)[1]
+
+    rules = RULES + (KEYRING if os.path.exists("/usr/lib/security/pam_gnome_keyring.so") else "") + ACCOUNT
+    try:
+        root("tee", TEST, input=rules.encode(), stdout=subprocess.DEVNULL)
+        root("chmod", "644", TEST)
+        refused, after = check(TEST.rsplit("/", 1)[1], user, wrong)
+        accepted, _ = check(TEST.rsplit("/", 1)[1], user, password)   # a success also clears the test failures
+        if refused or not accepted:
+            sys.exit("✗ The new rules failed the test. The lock screen was not changed.")
+        if not os.path.exists(BACKUP):
+            root("cp", "-a", LIVE, BACKUP)
+        root("install", "-m", "644", TEST, LIVE + ".new")
+        root("mv", LIVE + ".new", LIVE)
+    except subprocess.CalledProcessError:
+        sys.exit("✗ sudo failed. The lock screen was not changed.")
+    finally:
+        subprocess.run(["sudo", "rm", "-f", TEST, LIVE + ".new"])
+    print(f"✓ right password accepted, wrong password refused\n✓ wrong-password wait: {before:.1f} s -> {after:.1f} s")
+    print("  undo any time: s10-lockauth --undo")
+
+
+if __name__ == "__main__":
+    main()

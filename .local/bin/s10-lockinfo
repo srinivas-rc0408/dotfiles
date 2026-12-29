@@ -1,116 +1,136 @@
 #!/usr/bin/python3
-"""s10-lockinfo weather|battery|now - one lock-screen widget each, as two lines of Pango markup.
+"""s10-lockinfo battery|cpu|now - one lock-screen widget each, as Pango markup.
 
-Runs while locked, so it must return fast and never show private text:
-calendar entries appear as a count, never by title.
+  battery   charge, time left, level bar
+  cpu       temperature, load, load bar
+  now       playing track with progress; a quote when nothing plays
+
+Runs every few seconds while locked, so it returns fast and never touches the network.
 """
-import datetime as dt
 import html
 import json
 import os
 import subprocess
 import sys
+import textwrap
 import time
-import urllib.parse
-import urllib.request
 from pathlib import Path
 
 HOME = Path.home()
-CACHE = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / "s10-widgets/weather.json"  # shared with s10-widgets
-CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "s10-widgets/config.json"
-EVENTS = HOME / ".local/share/s10/events.json"
-POWER = Path("/sys/class/power_supply")
-WHITE, GREY = "#ffffff", "#a3a3ab"
+POWER, HWMON, STAT = Path("/sys/class/power_supply"), Path("/sys/class/hwmon"), Path("/proc/stat")
+LAST = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "s10-lock-cpu"
+QUOTES = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "rofi/quotes.txt"
+WHITE, GREY, TRACK, RED = "#ffffff", "#a3a3ab", "#3a3a42", "#ff7a7a"
 
 
-def load(path):
-    try:
-        return json.loads(Path(path).read_text())
-    except (OSError, ValueError):
-        return {}
+def span(text, size, colour=GREY, extra=""):
+    return f'<span size="{size}pt" foreground="{colour}" {extra}>{html.escape(text)}</span>'
+
+
+def bar(frac, cells, colour=WHITE):
+    n = round(max(0., min(1., frac)) * cells)
+    font = 'font_family="JetBrainsMono Nerd Font"'
+    return (span("━" * n, 8, colour, font) if n else "") + (span("━" * (cells - n), 8, TRACK, font) if n < cells else "")
 
 
 def clip(text, n):
     return text if len(text) <= n else text[:n - 1].rstrip() + "…"
 
 
-def tile(big, small, size="21pt"):
-    return (f'<span size="{size}" weight="600" foreground="{WHITE}">{html.escape(big)}</span>\n'
-            f'<span size="11pt" foreground="{GREY}">{html.escape(small)}</span>')
-
-
-def sky(code):
-    for limit, name in ((0, "Clear"), (1, "Mostly clear"), (2, "Partly cloudy"), (3, "Overcast"), (48, "Fog"),
-                        (57, "Drizzle"), (67, "Rain"), (77, "Snow"), (82, "Showers"), (86, "Snow showers")):
-        if code <= limit:
-            return name
-    return "Thunderstorm"
-
-
-def fetch_weather():
-    cfg = load(CONFIG)
-    imperial = bool(cfg.get("fahrenheit"))
-    params = {"latitude": cfg.get("lat", 12.9716), "longitude": cfg.get("lon", 77.5946), "timezone": "auto",
-              "forecast_days": 1, "daily": "temperature_2m_max,temperature_2m_min",
-              "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day"}
-    if imperial:
-        params.update(temperature_unit="fahrenheit", wind_speed_unit="mph")
-    with urllib.request.urlopen("https://api.open-meteo.com/v1/forecast?" + urllib.parse.urlencode(params), timeout=6) as r:
-        data = json.load(r)
-    cur, day = data["current"], data["daily"]
-    out = {"temp": cur["temperature_2m"], "feels": cur["apparent_temperature"], "humidity": cur["relative_humidity_2m"],
-           "wind": cur["wind_speed_10m"], "code": cur["weather_code"], "day": cur.get("is_day", 1),
-           "hi": day["temperature_2m_max"][0], "lo": day["temperature_2m_min"][0]}
-    CACHE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = CACHE.with_suffix(".lock.tmp")
-    tmp.write_text(json.dumps({"t": time.time(), "d": out}))
-    tmp.replace(CACHE)
-
-
-def weather():
-    raw = load(CACHE)
-    age = time.time() - raw.get("t", 0)
-    if age > 1800:  # refresh in the background; this call still returns at once
-        subprocess.Popen([sys.executable, __file__, "fetch"], start_new_session=True,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if "d" not in raw or age > 6 * 3600:
-        return tile("–°", "Weather")
-    return tile(f'{round(raw["d"]["temp"])}°', sky(raw["d"]["code"]))
+def number(path):
+    try:
+        return int(path.read_text())
+    except (OSError, ValueError):
+        return None
 
 
 def battery():
     for bat in sorted(POWER.glob("BAT*")):
-        try:
-            cap, state = int((bat / "capacity").read_text()), (bat / "status").read_text().strip()
-        except (OSError, ValueError):
+        cap = number(bat / "capacity")
+        if cap is None:
             continue
-        return tile(f"{cap}%", {"Discharging": "On battery", "Full": "Fully charged",
-                                "Not charging": "Plugged in"}.get(state, state))
-    return tile("AC", "Plugged in")
+        state = (bat / "status").read_text().strip()
+        note = {"Discharging": "On battery", "Full": "Fully charged", "Not charging": "Plugged in"}.get(state, state)
+        left = number(bat / "charge_now") or number(bat / "energy_now")
+        full = number(bat / "charge_full") or number(bat / "energy_full")
+        rate = abs(number(bat / "current_now") or number(bat / "power_now") or 0)
+        if left and full and rate:
+            hours = {"Discharging": left / rate, "Charging": (full - left) / rate}.get(state)
+            if hours is not None and hours < 24:
+                clock = f"{int(hours)}h {int(hours * 60) % 60:02d}m"
+                note = f"{clock} left" if state == "Discharging" else f"Full in {clock}"
+        low = cap <= 15 and state == "Discharging"
+        return "\n".join((span(f"{cap}%", 21, RED if low else WHITE, 'weight="600"'), span(note, 11),
+                          bar(cap / 100, 26, RED if low else WHITE)))
+    return span("AC", 21, WHITE, 'weight="600"') + "\n" + span("Plugged in", 11)
+
+
+def cpu_temp():
+    for mon in HWMON.glob("hwmon*"):
+        try:
+            if (mon / "name").read_text().strip() == "coretemp":
+                return (number(mon / "temp1_input") or 0) // 1000
+        except OSError:
+            continue
+    return None
+
+
+def cpu():
+    ticks = [int(x) for x in STAT.read_text().split("\n", 1)[0].split()[1:9]]
+    total, idle = sum(ticks), ticks[3] + ticks[4]
+    try:
+        old_total, old_idle = json.loads(LAST.read_text())
+    except (OSError, ValueError):
+        old_total, old_idle = total, idle
+    LAST.write_text(json.dumps([total, idle]))
+    span_ticks = total - old_total
+    load = max(0., 1 - (idle - old_idle) / span_ticks) if span_ticks > 0 else 0.
+    temp = cpu_temp()
+    return "\n".join((span(f"{temp}°" if temp else f"{load:.0%}", 21, RED if temp and temp >= 90 else WHITE, 'weight="600"'),
+                      span(f"CPU at {load:.0%}", 11), bar(load, 26)))
+
+
+def track():
+    out = subprocess.run(["playerctl", "-a", "metadata", "--format",
+                          "{{status}}\t{{title}}\t{{artist}}\t{{position}}\t{{mpris:length}}"],
+                         capture_output=True, text=True, timeout=1).stdout
+    rows = [(line.split("\t") + [""] * 4)[:5] for line in out.splitlines()]
+    rows = [r for r in rows if r[0] in ("Playing", "Paused") and r[1]]
+    return min(rows, key=lambda r: r[0] != "Playing") if rows else None
 
 
 def now():
     try:
-        out = subprocess.run(["playerctl", "-a", "metadata", "--format", "{{status}}\t{{title}}\t{{artist}}"],
-                             capture_output=True, text=True, timeout=1).stdout
-        for line in out.splitlines():
-            state, title, artist = (line.split("\t") + ["", ""])[:3]
-            if state == "Playing" and title:
-                return tile(clip(title, 30), clip(artist or "Now playing", 42), "15pt")
+        row = track()
     except (OSError, subprocess.SubprocessError):
-        pass
-    n = len(load(EVENTS).get(dt.date.today().isoformat(), []))
-    return tile(f"{n} event{'s' * (n != 1)} today" if n else "Nothing scheduled", "Calendar", "15pt")
+        row = None
+    if row:
+        state, title, artist, pos, length = row
+        lines = [span(clip(title, 34), 14, WHITE, 'weight="600"'),
+                 span(clip(artist or "Now playing", 40) + ("  ·  paused" if state == "Paused" else ""), 11)]
+        if pos.isdigit() and length.isdigit() and int(length):
+            lines.append(bar(int(pos) / int(length), 61))
+        return "\n".join(lines)
+    try:
+        quotes = [q.strip() for q in QUOTES.read_text().splitlines() if q.strip()]
+    except OSError:
+        quotes = []
+    quote = quotes[int(time.time() // 3600) % len(quotes)] if quotes else "Make it work, make it right, make it fast. — Kent Beck"
+    words, _, author = quote.rpartition(" — ")
+    lines = textwrap.wrap((words or author).strip("“”\" "), 44)
+    if len(lines) > 2:
+        lines = [lines[0], clip(lines[1], 42).rstrip("…") + "…"]
+    out = [span(line, 13, WHITE, 'weight="500"') for line in lines]
+    if words:
+        out.append(span(author, 11))
+    return "\n".join(out)
 
 
 if __name__ == "__main__":
-    what = sys.argv[1] if len(sys.argv) > 1 else ""
+    widgets = {"battery": battery, "cpu": cpu, "now": now}
+    if len(sys.argv) != 2 or sys.argv[1] not in widgets:
+        sys.exit("usage: s10-lockinfo battery|cpu|now")
     try:
-        if what == "fetch":
-            fetch_weather()
-        else:
-            print({"weather": weather, "battery": battery, "now": now}[what]())
-    except KeyError:
-        sys.exit("usage: s10-lockinfo weather|battery|now")
+        print(widgets[sys.argv[1]]())
     except (OSError, ValueError):
         sys.exit(1)

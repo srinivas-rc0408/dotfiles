@@ -3,6 +3,7 @@ import datetime as dt
 import runpy
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -290,6 +291,60 @@ class SafetyTests(unittest.TestCase):
             if f.is_file():
                 text = f.read_text(errors="ignore")
                 self.assertIsNone(re.search(r"(restart|stop)\s+systemd-journald", text), f.name)
+
+
+class LightPanelTests(unittest.TestCase):
+    def setUp(self):
+        import os
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        for name, top in (("acpi_video0", 10), ("intel_backlight", 19200)):
+            d = self.root / "backlight" / name
+            d.mkdir(parents=True)
+            (d / "max_brightness").write_text(str(top))
+            (d / "brightness").write_text("0")
+        os.environ["S10_SYS"] = str(self.root)
+        self.addCleanup(os.environ.pop, "S10_SYS")
+        self.addCleanup(self.tmp.cleanup)
+        script = Path(__file__).resolve().parents[1] / ".local/bin/s10-bright-panel"
+        self.panel = runpy.run_path(str(script), run_name="s10_bright_panel")
+
+    def test_uses_the_real_screen_and_clamps(self):
+        screen = self.panel["Light"].screen()
+        self.assertEqual(screen.path.name, "intel_backlight")
+        screen.set_raw(999999)
+        self.assertEqual(screen.raw(), 19200)
+
+    def test_menu_never_builds_rows_with_printf(self):
+        """'100%' + newline inside a printf format dropped every row after the first (29 Dec)."""
+        text = (Path(__file__).resolve().parents[1] / ".local/bin/s10-bright").read_text()
+        self.assertNotIn('printf "$', text)
+
+
+class LockInfoTests(unittest.TestCase):
+    def setUp(self):
+        script = Path(__file__).resolve().parents[1] / ".local/bin/s10-lockinfo"
+        self.lock = runpy.run_path(str(script), run_name="s10_lockinfo")
+        self.g = self.lock["now"].__globals__
+
+    def test_battery_time_left_and_low_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bat = Path(tmp, "BAT1")
+            bat.mkdir()
+            for k, v in dict(capacity=12, status="Discharging", charge_now=3000000, charge_full=4000000, current_now=2000000).items():
+                (bat / k).write_text(str(v))
+            self.g["POWER"] = Path(tmp)
+            out = self.lock["battery"]()
+        self.assertIn("1h 30m left", out)
+        self.assertIn(self.g["RED"], out)
+
+    def test_track_is_escaped_and_playing_wins(self):
+        import xml.dom.minidom
+        fake = type("R", (), {"stdout": "Paused\tOld\tX\t1\t2\nPlaying\tA & B <live>\tR&B\t50\t100\n"})()
+        with mock.patch.object(self.g["subprocess"], "run", return_value=fake):
+            out = self.lock["now"]()
+        xml.dom.minidom.parseString(f"<a>{out}</a>")
+        self.assertIn("A &amp; B &lt;live&gt;", out)
 
 
 if __name__ == "__main__":

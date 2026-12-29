@@ -1,0 +1,462 @@
+#!/usr/bin/python3
+"""s10-bright-panel — interactive light panel that drops from the bar.
+
+  dial      drag the sun, or scroll, or arrow keys: screen brightness
+  warmth    eye-friendly colour temperature (needs gammastep)
+  keyboard  keyboard backlight, in the steps the hardware has
+  presets   Night / Indoor / Day / Max  (keys 1-4)
+
+Esc, a click outside, or running it again closes it. Nothing keeps running afterwards
+except gammastep while warmth is on.
+"""
+import math
+import os
+import random
+import shutil
+import subprocess
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell as Layer  # noqa: E402
+
+SYS = Path(os.environ.get("S10_SYS", "/sys/class"))
+STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "s10/warmth"
+COOL, WARM = 6500, 2700           # kelvin at warmth 0 and 1
+WIDTH, PAD = 372, 20
+WHITE, AMBER = (1., 1., 1.), (1., .70, .34)
+PRESETS = (("Night", 8, .65), ("Indoor", 45, .25), ("Day", 80, 0.), ("Max", 100, 0.))
+CSS = b"""
+window { background: transparent; }
+.panel { background-color: rgba(14,14,18,.66); border: 1px solid rgba(255,255,255,.12); border-radius: 24px; padding: 16px 20px 20px 20px; }
+button { background-image: none; background-color: rgba(255,255,255,.07); color: #e9e9ec; border: 1px solid rgba(255,255,255,.08);
+  border-radius: 12px; box-shadow: none; text-shadow: none; padding: 8px 0; font: 600 12px "Inter", sans-serif; transition: background-color 140ms ease, color 140ms ease; }
+button:hover { background-color: rgba(255,255,255,.16); }
+button.on { background-color: #ffffff; color: #101014; }
+"""
+
+
+def clamp(v, lo=0., hi=1.):
+    return max(lo, min(hi, v))
+
+
+def mix(a, b, t):
+    return tuple(x + (y - x) * t for x, y in zip(a, b))
+
+
+class Light:
+    """One kernel light (screen or keyboard). Set through logind, so no root and no process per step."""
+
+    def __init__(self, subsystem, path):
+        self.sub, self.path = subsystem, path
+        self.max = int((path / "max_brightness").read_text())
+
+    @classmethod
+    def screen(cls):
+        base = SYS / "backlight"
+        found = sorted(base.glob("*")) if base.is_dir() else []
+        found.sort(key=lambda p: p.name != "intel_backlight")
+        return cls("backlight", found[0]) if found else None
+
+    @classmethod
+    def keyboard(cls):
+        found = sorted((SYS / "leds").glob("*kbd_backlight*"))
+        return cls("leds", found[0]) if found else None
+
+    def raw(self):
+        try:
+            return int((self.path / "brightness").read_text())
+        except (OSError, ValueError):
+            return 0
+
+    def set_raw(self, value):
+        value = int(clamp(value, 0, self.max))
+        node = self.path / "brightness"
+        if os.access(node, os.W_OK):
+            node.write_text(str(value))
+            return
+        try:
+            bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+            bus.call("org.freedesktop.login1", "/org/freedesktop/login1/session/auto", "org.freedesktop.login1.Session",
+                     "SetBrightness", GLib.Variant("(ssu)", (self.sub, self.path.name, value)), None,
+                     Gio.DBusCallFlags.NONE, 1000, None, self.done, value)
+        except GLib.Error:
+            self.fallback(value)
+
+    def done(self, bus, result, value):
+        try:
+            bus.call_finish(result)
+        except GLib.Error:
+            self.fallback(value)
+
+    def fallback(self, value):
+        subprocess.Popen(["brightnessctl", "-q", "-c", self.sub, "-d", self.path.name, "set", str(value)],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+class Warmth:
+    available = bool(shutil.which("gammastep"))
+
+    @staticmethod
+    def running():
+        return subprocess.run(["pgrep", "-x", "gammastep"], stdout=subprocess.DEVNULL).returncode == 0
+
+    @classmethod
+    def load(cls):
+        try:
+            return clamp(float(STATE.read_text())) if cls.running() else 0.
+        except (OSError, ValueError):
+            return 0.
+
+    @classmethod
+    def apply(cls, value):
+        if not cls.available:
+            return
+        subprocess.run(["pkill", "-x", "gammastep"])      # exiting restores normal colours
+        STATE.parent.mkdir(parents=True, exist_ok=True)
+        STATE.write_text(f"{value:.3f}")
+        if value >= .03:
+            subprocess.Popen(["gammastep", "-m", "wayland", "-P", "-O", str(round(COOL - (COOL - WARM) * value))],
+                             start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def text(cr, s, x, y, size, rgba, weight=0, align=0.):
+    cr.select_font_face("Inter", 0, weight)
+    cr.set_font_size(size)
+    ext = cr.text_extents(s)
+    cr.set_source_rgba(*rgba)
+    cr.move_to(x - ext.x_advance * align, y)
+    cr.show_text(s)
+
+
+class Dial(Gtk.DrawingArea):
+    """Sun on an arc. `shown` eases toward `level`, and frames stop once it arrives."""
+    H, R = 196, 138
+
+    def __init__(self, level, warmth, on_change):
+        super().__init__()
+        self.level, self.shown, self.warmth, self.tint = level, 0., warmth, warmth
+        self.on_change, self.tick, self.drag = on_change, 0, False
+        rnd = random.Random(10)
+        self.stars = [(rnd.uniform(.12, .88), rnd.uniform(.10, .72), rnd.uniform(.6, 1.5)) for _ in range(26)]
+        self.set_size_request(WIDTH - 2 * PAD, self.H)
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.POINTER_MOTION_MASK
+                        | Gdk.EventMask.SCROLL_MASK | Gdk.EventMask.SMOOTH_SCROLL_MASK)
+        self.connect("draw", self.draw_dial)
+        self.connect("button-press-event", self.press)
+        self.connect("button-release-event", self.release)
+        self.connect("motion-notify-event", self.motion)
+        self.connect("scroll-event", self.scroll)
+        self.connect("realize", lambda *_: self.get_window().set_cursor(Gdk.Cursor.new_from_name(self.get_display(), "pointer")))
+        self.animate()
+
+    def centre(self):
+        return self.get_allocated_width() / 2, self.H - 22
+
+    def animate(self):
+        if not self.tick:
+            self.tick = self.add_tick_callback(self.frame)
+
+    def frame(self, *_):
+        ease = .45 if self.drag else .16
+        self.shown += (self.level - self.shown) * ease
+        self.tint += (self.warmth - self.tint) * .16
+        still = abs(self.level - self.shown) < .0015 and abs(self.warmth - self.tint) < .003
+        if still:
+            self.shown, self.tint, self.tick = self.level, self.warmth, 0
+        self.queue_draw()
+        return not still
+
+    def aim(self, ev):
+        cx, cy = self.centre()
+        angle = math.atan2(max(0, cy - ev.y), ev.x - cx)      # below the horizon counts as an end stop
+        self.on_change(clamp(1 - angle / math.pi))
+
+    def press(self, _w, ev):
+        self.drag = True
+        self.aim(ev)
+        return True
+
+    def release(self, *_):
+        self.drag = False
+        return True
+
+    def motion(self, _w, ev):
+        if self.drag:
+            self.aim(ev)
+        return True
+
+    def scroll(self, _w, ev):
+        smooth, _dx, dy = ev.get_scroll_deltas()
+        if not smooth:
+            dy = {Gdk.ScrollDirection.UP: -1, Gdk.ScrollDirection.DOWN: 1}.get(ev.direction, 0)
+        if dy:
+            self.on_change(clamp(self.level - dy * .02))
+        return True
+
+    def draw_dial(self, _w, cr):
+        cx, cy = self.centre()
+        w, v, r = self.get_allocated_width(), self.shown, self.R
+        glow = mix(WHITE, AMBER, min(1, self.tint * 1.3))
+        night = clamp(1 - v / .30)                            # stars and moon fade in below 30 %
+        for x, y, size in self.stars:
+            if math.hypot(x * w - cx, y * self.H - cy) < r - 14:
+                cr.set_source_rgba(1, 1, 1, .55 * night)
+                cr.arc(x * w, y * self.H, size, 0, 2 * math.pi)
+                cr.fill()
+        angle = math.pi * (1 + v)
+        cr.set_line_cap(1)
+        cr.set_line_width(5)
+        cr.set_source_rgba(1, 1, 1, .12)
+        cr.arc(cx, cy, r, math.pi, 2 * math.pi)
+        cr.stroke()
+        cr.set_source_rgba(*glow, .92)
+        sx, sy, size = cx + r * math.cos(angle), cy + r * math.sin(angle), 10 + 5 * v
+        stop = angle - (size + 5) / r                         # leave a gap so the line never crosses the moon
+        if stop > math.pi:
+            cr.arc(cx, cy, r, math.pi, stop)
+            cr.stroke()
+        for i in range(8, 0, -1):                             # soft halo
+            cr.set_source_rgba(*glow, .035 * (.25 + v))
+            cr.arc(sx, sy, size + i * (1.2 + 1.8 * v), 0, 2 * math.pi)
+            cr.fill()
+        rays = 1 - night
+        if rays > .05:
+            cr.set_line_width(2)
+            cr.set_source_rgba(*glow, .9 * rays)
+            for i in range(8):
+                a = i * math.pi / 4 + v * math.pi             # rays turn as the sun travels
+                inner, outer = size + 4, size + 4 + 6 * v * rays
+                cr.move_to(sx + inner * math.cos(a), sy + inner * math.sin(a))
+                cr.line_to(sx + outer * math.cos(a), sy + outer * math.sin(a))
+                cr.stroke()
+        cr.push_group()
+        cr.set_source_rgb(*glow)
+        cr.arc(sx, sy, size, 0, 2 * math.pi)
+        cr.fill()
+        if night > 0:                                         # bite a crescent out of the disc
+            cr.set_operator(0)
+            cr.arc(sx + size * (2.1 - 1.55 * night), sy - size * .30, size * .92, 0, 2 * math.pi)
+            cr.fill()
+        cr.pop_group_to_source()
+        cr.paint()
+
+        text(cr, f"{round(v * 100)}", cx, cy - 18, 58, (1, 1, 1, 1), 1, .5)
+        text(cr, "Brightness", cx, cy + 6, 12, (.64, .64, .67, 1), 0, .5)
+
+
+class Pill(Gtk.DrawingArea):
+    """Chunky slider with its label inside. `steps` snaps it to hardware levels."""
+    H = 42
+
+    def __init__(self, name, value, show, on_change, on_release=None, steps=0, fill=lambda v: WHITE, enabled=True):
+        super().__init__()
+        self.name, self.value, self.shown, self.show_value = name, value, value, show
+        self.on_change, self.on_release, self.steps, self.fill_at, self.enabled = on_change, on_release, steps, fill, enabled
+        self.drag, self.tick = False, 0
+        self.set_size_request(WIDTH - 2 * PAD, self.H)
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.BUTTON_RELEASE_MASK | Gdk.EventMask.POINTER_MOTION_MASK)
+        self.connect("draw", self.draw_pill)
+        if enabled:
+            self.connect("button-press-event", self.press)
+            self.connect("button-release-event", self.release)
+            self.connect("motion-notify-event", self.motion)
+
+    def set_value(self, value):
+        if self.steps:
+            value = round(value * self.steps) / self.steps
+        if value != self.value:
+            self.value = value
+            if not self.tick:
+                self.tick = self.add_tick_callback(self.frame)
+            return True
+        return False
+
+    def frame(self, *_):
+        self.shown += (self.value - self.shown) * (.5 if self.drag and not self.steps else .25)
+        still = abs(self.value - self.shown) < .003
+        if still:
+            self.shown, self.tick = self.value, 0
+        self.queue_draw()
+        return not still
+
+    def aim(self, ev):
+        if self.set_value(clamp(ev.x / self.get_allocated_width())):
+            self.on_change(self.value)
+
+    def press(self, _w, ev):
+        self.drag = True
+        self.aim(ev)
+        return True
+
+    def motion(self, _w, ev):
+        if self.drag:
+            self.aim(ev)
+        return True
+
+    def release(self, *_):
+        self.drag = False
+        if self.on_release:
+            self.on_release(self.value)
+        return True
+
+    def labels(self, cr, colour, dim):
+        w = self.get_allocated_width()
+        text(cr, self.name, 16, self.H / 2 + 5, 13, (*colour, dim), 1)
+        text(cr, self.show_value(self.value), w - 16, self.H / 2 + 5, 13, (*colour, dim), 0, 1.)
+
+    def draw_pill(self, _w, cr):
+        w, h, r = self.get_allocated_width(), self.H, 14
+        cr.new_sub_path()
+        for i, (x, y) in enumerate(((w - r, r), (w - r, h - r), (r, h - r), (r, r))):
+            cr.arc(x, y, r, (i - 1) * math.pi / 2, i * math.pi / 2)
+        cr.close_path()
+        cr.clip()
+        cr.set_source_rgba(1, 1, 1, .08 if self.enabled else .04)
+        cr.paint()
+        self.labels(cr, WHITE, .92 if self.enabled else .45)
+        edge = w * self.shown
+        if edge > .5:                                         # dark text where the fill passes under it
+            cr.rectangle(0, 0, edge, h)
+            cr.clip()
+            cr.set_source_rgb(*self.fill_at(self.shown))
+            cr.paint()
+            self.labels(cr, (.06, .06, .08), 1)
+        cr.reset_clip()
+        for i in range(1, self.steps):
+            cr.set_source_rgba(.5, .5, .55, .45)
+            cr.rectangle(w * i / self.steps - .5, 13, 1, h - 26)
+            cr.fill()
+
+
+class Panel:
+    def __init__(self, app):
+        self.app, self.screen, self.keys = app, Light.screen(), Light.keyboard()
+        level = self.screen.raw() / self.screen.max if self.screen else 0.
+        warmth = Warmth.load()
+
+        # Invisible full-screen sheet under the panel: a click anywhere else closes it.
+        self.sheet = self.layer("s10-bright-sheet", Layer.Layer.TOP)
+        for edge in (Layer.Edge.TOP, Layer.Edge.BOTTOM, Layer.Edge.LEFT, Layer.Edge.RIGHT):
+            Layer.set_anchor(self.sheet, edge, True)
+        Layer.set_exclusive_zone(self.sheet, -1)
+        self.sheet.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        self.sheet.connect("button-press-event", lambda *_: app.quit())
+
+        self.win = self.layer("s10-panel", Layer.Layer.OVERLAY)
+        Layer.set_anchor(self.win, Layer.Edge.TOP, True)
+        Layer.set_anchor(self.win, Layer.Edge.RIGHT, True)
+        Layer.set_margin(self.win, Layer.Edge.TOP, 10)
+        Layer.set_margin(self.win, Layer.Edge.RIGHT, 289)     # centred under the bar's brightness item
+        Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.EXCLUSIVE)
+        self.win.connect("key-press-event", self.key)
+
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        col.get_style_context().add_class("panel")
+        self.win.add(col)
+        self.dial = Dial(level, warmth, self.set_level)
+        col.pack_start(self.dial, False, False, 0)
+
+        ok = Warmth.available
+        self.warm = Pill("Warmth", warmth, (lambda v: f"{round(COOL - (COOL - WARM) * v, -2)} K" if v >= .03 else "Off") if ok
+                         else (lambda v: "Install gammastep"), self.preview_warmth, Warmth.apply,
+                         fill=lambda v: mix(WHITE, AMBER, min(1, v * 1.3)), enabled=ok)
+        col.pack_start(self.warm, False, False, 0)
+        if self.keys and self.keys.max:
+            top = self.keys.max
+            self.kbd = Pill("Keyboard", self.keys.raw() / top, lambda v: f"{round(v * top)} of {top}" if v else "Off",
+                            lambda v: self.keys.set_raw(round(v * top)), steps=top if top <= 10 else 0)
+            col.pack_start(self.kbd, False, False, 0)
+
+        row = Gtk.Box(spacing=8, homogeneous=True)
+        self.buttons = []
+        for i, (name, pct, _w) in enumerate(PRESETS):
+            b = Gtk.Button(label=name)
+            b.set_can_focus(False)
+            b.connect("clicked", lambda _b, n=i: self.preset(n))
+            row.pack_start(b, True, True, 0)
+            self.buttons.append((b, pct))
+        col.pack_start(row, False, False, 0)
+
+        self.mark()
+        self.sheet.show_all()
+        self.win.show_all()
+        GLib.timeout_add(400, self.follow)
+
+    def layer(self, name, layer):
+        win = Gtk.ApplicationWindow(application=self.app)
+        visual = win.get_screen().get_rgba_visual()
+        if visual:
+            win.set_visual(visual)
+        win.set_app_paintable(True)
+        Layer.init_for_window(win)
+        Layer.set_namespace(win, name)
+        Layer.set_layer(win, layer)
+        return win
+
+    def mark(self):
+        for button, pct in self.buttons:
+            style = button.get_style_context()
+            (style.add_class if abs(self.dial.level * 100 - pct) < .6 else style.remove_class)("on")
+
+    def set_level(self, level):
+        level = max(.01, round(level, 2))                     # never fully black
+        if self.screen and level != self.dial.level:
+            self.dial.level = level
+            self.screen.set_raw(round(level * self.screen.max))
+            self.dial.animate()
+            self.mark()
+
+    def preview_warmth(self, value):
+        self.dial.warmth = value
+        self.dial.animate()
+
+    def preset(self, n):
+        _name, pct, warmth = PRESETS[n]
+        self.set_level(pct / 100)
+        if Warmth.available and self.warm.set_value(warmth):
+            self.preview_warmth(warmth)
+            Warmth.apply(warmth)
+
+    def follow(self):
+        """Pick up the Fn keys while the panel is open."""
+        if self.screen and not self.dial.drag:
+            level = self.screen.raw() / self.screen.max
+            if abs(level - self.dial.level) > .012:
+                self.dial.level = level
+                self.dial.animate()
+                self.mark()
+        return True
+
+    def key(self, _w, ev):
+        name = Gdk.keyval_name(ev.keyval)
+        step = {"Right": .05, "Up": .05, "Left": -.05, "Down": -.05}.get(name)
+        if name == "Escape":
+            self.app.quit()
+        elif step:
+            self.set_level(clamp(self.dial.level + step))
+        elif name in ("1", "2", "3", "4"):
+            self.preset(int(name) - 1)
+        else:
+            return False
+        return True
+
+
+def activate(app):
+    if app.panel:                                             # second launch toggles it off
+        app.quit()
+        return
+    provider = Gtk.CssProvider()
+    provider.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    app.panel = Panel(app)
+
+
+if __name__ == "__main__":
+    application = Gtk.Application(application_id="dev.s10.bright")
+    application.panel = None
+    application.connect("activate", activate)
+    application.run(None)

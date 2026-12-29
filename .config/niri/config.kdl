@@ -621,6 +621,16 @@ layer-rule {
     }
 }
 
+// Brightness panel (s10-bright-panel): same frosted glass as the bar popups.
+layer-rule {
+    match namespace="^s10-panel$"
+    geometry-corner-radius 24
+    background-effect {
+        blur true
+        xray false
+    }
+}
+
 // Desktop cards stay behind normal windows; widget catalog floats above them.
 window-rule {
     match app-id="^dev[.]s10[.]widgets$"
