@@ -1,0 +1,16 @@
+#!/bin/sh
+# s10-lockinfo — one status line for the lock screen: battery, charging, network.
+out=""
+for b in /sys/class/power_supply/BAT*; do
+  [ -r "$b/capacity" ] || continue
+  cap=$(cat "$b/capacity"); st=$(cat "$b/status" 2>/dev/null)
+  if   [ "$cap" -ge 90 ]; then ic="󰁹"; elif [ "$cap" -ge 70 ]; then ic="󰂁"
+  elif [ "$cap" -ge 50 ]; then ic="󰁿"; elif [ "$cap" -ge 30 ]; then ic="󰁽"
+  elif [ "$cap" -ge 15 ]; then ic="󰁻"; else ic="󰂃"; fi
+  case "$st" in Charging) ic="󰂄";; esac
+  out="$ic  $cap%"
+  break
+done
+ssid=$(nmcli -t -f active,ssid dev wifi 2>/dev/null | awk -F: '$1=="yes"{print $2; exit}')
+[ -n "$ssid" ] && out="$out     󰖩  $ssid"
+printf '%s\n' "$out"

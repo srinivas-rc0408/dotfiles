@@ -271,15 +271,13 @@ layout {
 // See the binds section below for more spawn examples.
 
 // This line starts waybar, a commonly used bar for Wayland compositors.
-spawn-at-startup "hyprlock"
-spawn-at-startup "waybar"
+// Lock first; bar, wallpaper, widgets and notifications start behind the lock (no desktop flash on boot).
+spawn-at-startup "~/.local/bin/s10-session-start"
 spawn-at-startup "swayosd-server"
-spawn-at-startup "swaync"
-spawn-at-startup "~/.local/bin/s10-vwall"
 // nm-applet replaced by s10-wifi
 spawn-at-startup "/usr/lib/polkit-kde-authentication-agent-1"
-spawn-at-startup "sh" "-c" "wl-paste --watch cliphist store"
-spawn-at-startup "swayidle" "-w" "timeout" "600" "pidof hyprlock || hyprlock" "before-sleep" "pidof hyprlock || hyprlock"  // s10-awake pauses this
+spawn-at-startup "sh" "-c" "wl-paste --watch cliphist -max-items 300 store"  // wiped at every boot by s10-session-start
+spawn-at-startup "swayidle" "-w" "timeout" "600" "pidof hyprlock || hyprlock" "timeout" "660" "niri msg action power-off-monitors" "before-sleep" "pidof hyprlock || hyprlock"  // s10-awake pauses this
 // To run a shell command (with variables, pipes, etc.), use spawn-sh-at-startup:
 // spawn-sh-at-startup "qs -c ~/source/qs/MyAwesomeShell"
 
@@ -561,7 +559,6 @@ spawn-sh-at-startup "sleep 20; ~/.local/bin/shutdown-check"
 
 spawn-at-startup "systemctl" "--user" "restart" "niri-autosplit" "s10-cpuwatch"
 
-spawn-at-startup "~/.local/bin/viz-daemon"
 
 spawn-at-startup "easyeffects" "--gapplication-service"
 
@@ -603,12 +600,9 @@ window-rule {
     }
 }
 
-spawn-at-startup "systemctl" "--user" "restart" "s10-dash" "s10-dash-input"
 
 
-spawn-at-startup "swww-daemon"
 
-spawn-at-startup "systemctl" "--user" "restart" "s10-eyes"
 
 // resident terminal: makes every new terminal window instant
 spawn-at-startup "ghostty" "--initial-window=false"
@@ -633,7 +627,6 @@ window-rule {
     default-column-width { fixed 860; }
 }
 
-spawn-at-startup "systemctl" "--user" "start" "s10-widgets.service"
 
 // S10 transparent widget glass
 layer-rule {
