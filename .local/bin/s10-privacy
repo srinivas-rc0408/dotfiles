@@ -20,6 +20,8 @@ size_of() { du -sb "$@" 2>/dev/null | awk '{s+=$1} END {print s+0}'; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
 if [ $APPLY = 1 ]; then sudo -v || exit 1; fi
+# Run detached from the terminal's fate: if anything closes the terminal, the run still finishes.
+trap '' HUP PIPE
 printf '%sS10 privacy & security — %s%s  %s\n' "$B" "$(date '+%d %b %H:%M')" "$N" \
   "$([ $APPLY = 1 ] && echo "(applying)" || echo "(audit only — run with --apply to fix)")"
 
@@ -74,7 +76,9 @@ sec "Privacy"
 root_file /etc/systemd/coredump.conf.d/90-s10.conf $'[Coredump]\nStorage=none\nProcessSizeMax=0' \
   "crash dumps not stored (they can contain passwords from memory)"
 root_file /etc/systemd/journald.conf.d/90-s10.conf $'[Journal]\nSystemMaxUse=400M\nMaxRetentionSec=1month' \
-  "system log capped at 400 MB / 1 month" "systemctl restart systemd-journald"
+  "system log capped at 400 MB / 1 month (applies from next boot)"
+# NEVER restart the journald service from a running desktop: it cuts the log stream of every app niri
+# started, and they die on their next log line (bar, wallpaper, terminal -> grey screen).
 root_file /etc/NetworkManager/conf.d/90-s10-privacy.conf \
   $'[device]\nwifi.scan-rand-mac-address=yes\n\n[connection]\nwifi.cloned-mac-address=stable\nethernet.cloned-mac-address=stable\nipv6.ip6-privacy=2' \
   "Wi-Fi: random MAC when scanning, a different stable MAC per network, private IPv6" \

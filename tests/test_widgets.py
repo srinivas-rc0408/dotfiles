@@ -281,5 +281,16 @@ class AutosplitTests(unittest.TestCase):
             self.assertEqual(focus, ["msg action focus-window --id 1", "msg action focus-window --id 2"])
 
 
+class SafetyTests(unittest.TestCase):
+    def test_no_script_restarts_journald(self):
+        """Restarting journald from a live desktop kills every app niri started (grey screen, 29 Dec)."""
+        import re
+        root = Path(__file__).resolve().parents[1]
+        for f in (root / ".local/bin").iterdir():
+            if f.is_file():
+                text = f.read_text(errors="ignore")
+                self.assertIsNone(re.search(r"(restart|stop)\s+systemd-journald", text), f.name)
+
+
 if __name__ == "__main__":
     unittest.main()
