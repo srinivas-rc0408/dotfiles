@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# s10-splash — install the S10 boot animation (two eyes that wake up; they fall asleep at power off).
+# s10-splash — install the S10 boot animation (a total eclipse; the sun sets again at power off).
 #   s10-splash            install or update
 #   s10-splash --undo     go back to the animation you had before
 #   s10-splash --status   show what is set, change nothing
@@ -74,7 +74,7 @@ fi
 
 [ -f "$SRC/s10.script" ] || die "theme files not found in $SRC"
 WORK=$(mktemp -d); trap 'rm -rf "$NEW" "$WORK"' EXIT
-"${S10_PY:-/usr/bin/python3}" -I "$SRC/draw-frames.py" "$WORK" && [ "$(ls "$WORK"/*.png | wc -l)" = 99 ] || die "could not draw the pictures (python-cairo missing?)"
+"${S10_PY:-/usr/bin/python3}" -I "$SRC/draw-frames.py" "$WORK" && [ "$(ls "$WORK"/*.png | wc -l)" = 145 ] || die "could not draw the pictures (python-cairo missing?)"
 now=$(plymouth-set-default-theme)
 [ "$now" = s10 ] || echo "$now" > "$KEEP/previous"
 rm -rf "$THEMES/s10"; mkdir -p "$THEMES"

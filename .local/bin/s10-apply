@@ -38,6 +38,8 @@ ok "lock screen ready"
 if out=$(python3 -m unittest tests/test_widgets.py 2>&1); then ok "$(printf '%s\n' "$out" | sed -n 's/^Ran \([0-9]* tests\).*/\1 passed/p')"
 else printf '%s\n' "$out" | grep -E '^(FAIL|ERROR|[A-Za-z]*Error)' | head; die "tests failed — nothing reloaded"; fi
 
+python3 "$REPO/.local/bin/s10-eclipse" --make 2>/dev/null; python3 "$REPO/.local/bin/s10-sound" --make 2>/dev/null
+rm -f "$HOME/.local/bin/s10-strike" "$REPO/.local/bin/s10-strike"      # retired: replaced by s10-eclipse
 systemctl --user daemon-reload
 systemctl --user restart s10-widgets s10-dash niri-autosplit
 pkill -f "^/usr/bin/python3 $HOME/.local/bin/s10-panels"

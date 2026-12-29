@@ -11,11 +11,10 @@ exec >>"$LOG" 2>&1
 echo "== $(date '+%F %T') session start"
 
 # Returns once the compositor confirms the lock (max 3 s).
+setsid -f pactl info >/dev/null 2>&1                  # wakes the sound server early, for the arrival sound
 t0=$(date +%s%N)
-sh "$HOME/.local/bin/s10-lock" -f || echo "lock not confirmed within 3 s"
+S10_ARRIVE=1 sh "$HOME/.local/bin/s10-lock" -f || echo "lock not confirmed within 3 s"
 echo "locked after $(( ($(date +%s%N) - t0) / 1000000 )) ms"
-
-setsid -f /usr/bin/python3 "$HOME/.local/bin/s10-sound" wake >/dev/null 2>&1      # chime as the lock screen appears; off: s10-sound off
 
 # Desktop, behind the lock.
 setsid -f swww-daemon >/dev/null 2>&1

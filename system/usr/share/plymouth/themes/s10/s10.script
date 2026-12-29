@@ -1,32 +1,32 @@
-# S10 boot animation. plymouth calls refresh() 50 times a second.
+# S10 boot animation: a total eclipse. plymouth calls refresh() 50 times a second.
 #
-# Start      a spark appears, stretches into a line, the line splits into two eyes, they open. A ring of 60 marks
-#            sweeps in around them and fills with the real boot progress while a comet circles it.
-# Power off  picks up where the power screen ends: the eyes are asleep in the middle. The ring goes out mark by
-#            mark, the eyes slide together, and what is left is a small breathing light until the power is cut.
-# Restart    the same, but the comet keeps circling: it is coming back.
+# Start      One point of sun ignites at the top of a black disc and runs around its rim both ways. The corona comes up
+#            behind it, two eyes open in the dark. The point then travels around the rim with the real boot progress,
+#            daylight fills in behind it, and the eyes follow it.
+# Power off  picks up where the power screen ends, eyes asleep in the middle: the light runs back around the rim, and a
+#            single point is left breathing until the power is cut.
+# Restart    the same, but the point keeps circling: it is coming back.
 # Everything starts and ends in black, so nothing flashes before or after it.
 
 Window.SetBackgroundTopColor(0, 0, 0);
 Window.SetBackgroundBottomColor(0, 0, 0);
 
-FRAMES = 32;
-WIDE_OPEN = 0.87;                           # the last frames are a little taller than normal: room for a bounce
-GAP = 58;                                   # between the centres of the eyes
-RADIUS = 168;
+R = 178;                                    # the same radius as the clock on the lock screen
+SLICES = 16;
+FROM = 186;
+PIECES = 90;
+EYES = 32;
+WIDE_OPEN = 0.9;                            # the last eye pictures are a little taller than normal: room for a bounce
+STARS = 46;
+IGNITE = 0.35;
 PI = 3.14159265;
 
 cx = Window.GetX() + Window.GetWidth() / 2;
 cy = Window.GetY() + Window.GetHeight() / 2;
 
-fun place(sprite, image, x, y, z) {         # by its centre
-  sprite.SetPosition(Math.Int(x - image.GetWidth() / 2 + 0.5), Math.Int(y - image.GetHeight() / 2 + 0.5), z);
-}
-
-seed = 4211;
-fun chance() {                              # 0 to 1. plymouth's own Math.Random() returns 0 every time on some versions
-  seed = (seed * 1103 + 12347) % 65521;
-  return seed / 65521;
+# Never name a variable `image` here: Sprite() without a picture would pick it up and show it in the corner.
+fun place(sprite, picture, x, y, z) {       # by its centre
+  sprite.SetPosition(Math.Int(x - picture.GetWidth() / 2 + 0.5), Math.Int(y - picture.GetHeight() / 2 + 0.5), z);
 }
 
 fun smooth(t) {
@@ -42,102 +42,146 @@ fun bounce(t) {                             # overshoots by a tenth, then settle
   return 1 + 2.4 * u * u * u + 1.4 * u * u;
 }
 
-for (i = 0; i < FRAMES; i++) eye[i] = Image("eye-" + i + ".png");
-left = Sprite();
-right = Sprite();
+seed = 4211;
+fun chance() {                              # 0 to 1. plymouth's own random function returns 0 every time on some versions
+  seed = (seed * 1103 + 12347) % 65521;
+  return seed / 65521;
+}
 
-aura_image = Image("aura.png");
-aura = Sprite(aura_image);
-place(aura, aura_image, cx, cy, 0);
-aura.SetOpacity(0);
-
-spark_image = Image("spark.png");
-spark = Sprite(spark_image);
-place(spark, spark_image, cx, cy, 6);
-spark.SetOpacity(0);
-
-for (i = 0; i < 60; i++) {
-  image = Image("tick-" + i + ".png");
-  tick[i] = Sprite(image);
-  place(tick[i], image, cx + RADIUS * Math.Sin(i * PI / 30), cy - RADIUS * Math.Cos(i * PI / 30), 2);
-  tick[i].SetOpacity(0);
+for (i = 0; i < SLICES; i++) {
+  wedge_picture[i] = Image("wedge-" + i + ".png");
+  wedge[i] = Sprite(wedge_picture[i]);
+  a = i / SLICES * 2 * PI;
+  place(wedge[i], wedge_picture[i], cx + FROM * Math.Sin(a), cy - FROM * Math.Cos(a), 1);
+  wedge[i].SetOpacity(0);
+  glow[i] = 0;
+}
+for (i = 0; i < PIECES; i++) {
+  rim_picture[i] = Image("rim-" + i + ".png");
+  rim[i] = Sprite(rim_picture[i]);
+  a = (i + 0.5) / PIECES * 2 * PI;
+  place(rim[i], rim_picture[i], cx + R * Math.Sin(a), cy - R * Math.Cos(a), 2);
+  rim[i].SetOpacity(0);
   lit[i] = 0;
 }
+for (i = 0; i < EYES; i++) eye[i] = Image("eye-" + i + ".png");
+left = Sprite();
+right = Sprite();
+flare_picture = Image("flare.png");
+flare = Sprite(flare_picture);
+flare.SetOpacity(0);
+burst_picture = Image("burst.png");
+burst = Sprite(burst_picture);
+burst.SetOpacity(0);
+spark_picture = Image("spark.png");
+spark = Sprite(spark_picture);
+spark.SetOpacity(0);
 
-for (i = 0; i < 3; i++) {
-  letter_image[i] = Image("letter-" + i + ".png");
-  letter[i] = Sprite(letter_image[i]);
-  letter[i].SetOpacity(0);
-}
-
-mote_image = Image("mote.png");
-MOTES = 22;
-for (i = 0; i < MOTES; i++) {
-  mote[i] = Sprite(mote_image);
-  mote[i].SetOpacity(0);
-  mote_angle[i] = chance() * 2 * PI;
-  mote_life[i] = chance();
-  mote_speed[i] = 0.0016 + chance() * 0.0022;
+for (i = 0; i < 3; i++) star_picture[i] = Image("star-" + i + ".png");
+for (i = 0; i < STARS; i++) {               # quiet sky, kept clear of the corona
+  star[i] = Sprite(star_picture[Math.Int(chance() * 2.99)]);
+  x = 0;
+  y = 0;
+  for (k = 0; k < 20 && x * x + y * y < 330 * 330; k++) {
+    x = (chance() - 0.5) * Window.GetWidth();
+    y = (chance() - 0.5) * Window.GetHeight();
+  }
+  star[i].SetPosition(Math.Int(cx + x), Math.Int(cy + y), 0);
+  star[i].SetOpacity(0);
+  star_beat[i] = chance() * 6.28;
+  star_pace[i] = 0.7 + 1.6 * chance();
 }
 
 time = 0;
 seen = 0;                                   # progress shown; glides toward the real one
 real = 0;
-look = 0;
-aim = 0;
-next_look = 3.0;
-next_blink = 2.4;
+gaze_x = 0;
+gaze_y = 0;
+next_blink = 3.1;
 blink = -1;
+full_at = -1;
 asking = 0;
 mode = Plymouth.GetMode();
 leaving = 0;
 if (mode == "shutdown" || mode == "reboot") leaving = 1;
 
-fun show_eyes(open, gap, shift, light) {    # open: 0 closed, 1 open, up to 1.15 for a moment
-  n = Math.Int(open * WIDE_OPEN * (FRAMES - 1) + 0.5);
+fun show_eyes(open, dx, dy, light) {        # open: 0 closed, 1 open, up to 1.1 for a moment
+  n = Math.Int(open * WIDE_OPEN * (EYES - 1) + 0.5);
   if (n < 0) n = 0;
-  if (n > FRAMES - 1) n = FRAMES - 1;
+  if (n > EYES - 1) n = EYES - 1;
   left.SetImage(eye[n]);
   right.SetImage(eye[n]);
-  place(left, eye[n], cx - gap / 2 + shift, cy, 4);
-  place(right, eye[n], cx + gap / 2 + shift, cy, 4);
+  place(left, eye[n], cx - 29 + dx, cy + dy, 4);
+  place(right, eye[n], cx + 29 + dx, cy + dy, 4);
   left.SetOpacity(light);
   right.SetOpacity(light);
 }
 
-fun show_motes(light) {                     # dust drifting out of the light
-  for (i = 0; i < MOTES; i++) {
-    mote_life[i] += mote_speed[i];
-    if (mote_life[i] > 1) {
-      mote_life[i] = 0;
-      mote_angle[i] = chance() * 2 * PI;
-    }
-    far = 60 + 240 * mote_life[i];
-    turn = mote_angle[i] + 0.5 * mote_life[i];
-    place(mote[i], mote_image, cx + far * Math.Sin(turn), cy - far * Math.Cos(turn), 1);
-    mote[i].SetOpacity(light * 0.42 * Math.Sin(PI * mote_life[i]));
+fun show_stars(light) {
+  for (i = 0; i < STARS; i++) star[i].SetOpacity(light * (0.34 + 0.26 * Math.Sin(time * star_pace[i] + star_beat[i])));
+}
+
+fun ride(sprite, picture, part, light, z) { # somewhere on the rim: part 0 is the top, 1 is once around
+  place(sprite, picture, cx + R * Math.Sin(part * 2 * PI), cy - R * Math.Cos(part * 2 * PI), z);
+  sprite.SetOpacity(light);
+}
+
+# Daylight on the rim and in the corona from the top round to `head`; `faint` is what the rest keeps.
+fun daylight(head, faint, reach, power) {
+  for (i = 0; i < PIECES; i++) {
+    at = (i + 0.5) / PIECES;
+    side = at;
+    if (at > 0.5) side = 1 - at;            # distance from the top, whichever way is shorter
+    here = smooth((reach - side) / 0.03);
+    want = faint;
+    if (at < head) want = 1;
+    lit[i] += (want - lit[i]) * 0.14;
+    edge = 1 - Math.Abs(reach - side) / 0.05;                           # the two running ends are bright
+    if (edge < 0 || reach > 0.52) edge = 0;
+    light = lit[i] * here + edge * 0.9;
+    if (light > 1) light = 1;
+    rim[i].SetOpacity(light * power);
+  }
+  for (i = 0; i < SLICES; i++) {
+    at = i / SLICES;
+    side = at;
+    if (at > 0.5) side = 1 - at;
+    here = smooth((reach - side + 0.03) / 0.10);
+    day = smooth((head - at) * SLICES * 0.8 + 0.5);
+    if (i == 0 && head > 0.96) day = 1;
+    glow[i] += (0.17 + 0.71 * day - glow[i]) * 0.07;
+    alive = 1 + 0.09 * Math.Sin(time * 1.3 + i * 2.1) + 0.05 * Math.Sin(time * 2.9 + i * 4.7);                 # never quite still
+    wedge[i].SetOpacity(glow[i] * alive * here * power);
   }
 }
 
-fun comet(i, head) {                        # brightness of mark i with the comet's head at `head`
-  behind = head - i;
-  while (behind < 0) behind += 60;
-  while (behind >= 60) behind -= 60;
-  if (behind > 14) return 0;
-  return (1 - behind / 14) * (1 - behind / 14);
-}
-
 fun wake_up() {
-  # 0.00 spark   0.40 line   0.75 split   0.95 open   1.05 ring
-  glow = smooth(time / 0.30) * (1 - smooth((time - 0.62) / 0.35));
-  spark.SetOpacity(glow);
-  apart = smooth((time - 0.40) / 0.55);
-  open = bounce((time - 0.92) / 0.62);
+  since = time - IGNITE;
+  show_stars(smooth((since - 0.2) / 1.6));
 
+  seen += (real - seen) * 0.045;
+  head = seen;
+  if (head > 1) head = 1;
+  head = head * smooth((since - 1.0) / 1.3);                            # stays at the top until the ring has closed
+  if (!asking) daylight(head, 0.24, 0.56 * smooth((since - 0.42) / 0.95), smooth(since / 0.3));
+
+  # the point of sun: ignites with a flash, then rides the rim
+  flash = 0;
+  if (since > 0) flash = smooth(since / 0.26) * (1 - smooth((since - 0.30) / 0.75));
+  finale = 0;
+  if (head > 0.985 && full_at < 0) full_at = time;
+  if (full_at > 0) finale = smooth((time - full_at) / 0.2) * (1 - smooth((time - full_at - 0.2) / 1.0));
+  best = flash;
+  if (finale > best) best = finale;
+  ride(burst, burst_picture, head, best, 6);
+  ride(flare, flare_picture, head, smooth((since - 0.10) / 0.3) * (0.86 + 0.10 * Math.Sin(time * 3.1)) * (1 - asking), 5);
+
+  # the eyes: open, blink, and keep an eye on the light
+  open = bounce((since - 1.05) / 0.60);
   if (time > next_blink) {
     blink = 0;
     next_blink = time + 2.2 + chance() * 2.6;
-    if (chance() < 0.25) next_blink = time + 0.36;                 # now and then a double blink
+    if (chance() < 0.2) next_blink = time + 0.36;                       # now and then a double blink
   }
   if (blink >= 0) {
     blink += 0.02;
@@ -145,60 +189,26 @@ fun wake_up() {
     if (shut < open) open = shut;
     if (blink > 0.28) blink = -1;
   }
-  if (time > next_look) {                   # glance somewhere, then come back
-    if (aim == 0) {
-      aim = 18;
-      if (chance() < 0.5) aim = -18;
-      next_look = time + 0.7 + chance() * 0.6;
-    } else {
-      aim = 0;
-      next_look = time + 1.2 + chance() * 1.6;
-    }
-  }
-  look += (aim - look) * 0.15;
-  show_eyes(open, GAP * apart, look, smooth((time - 0.34) / 0.22));
-
-  aura.SetOpacity(smooth((time - 0.9) / 1.2) * (0.78 + 0.22 * Math.Sin(time * 1.7)));
-  show_motes(smooth((time - 1.2) / 1.2));
-
-  seen += (real - seen) * 0.05;
-  if (!asking) {
-    head = (time - 1.05) * 25;
-    for (i = 0; i < 60; i++) {
-      here = smooth((time - 1.05 - i * 0.011) / 0.30);                  # the ring draws itself clockwise
-      want = 0.13;
-      if (i < seen * 60) want = 0.80;
-      lit[i] += (want - lit[i]) * 0.10;
-      flash = here * (1 - smooth((time - 1.25 - i * 0.011) / 0.55)) * 0.7;
-      light = lit[i] * here + flash + 0.42 * comet(i, head) * smooth((time - 1.9) / 0.6);
-      if (light > 1) light = 1;
-      tick[i].SetOpacity(light);
-    }
-    for (i = 0; i < 3; i++) {
-      up = smooth((time - 1.75 - i * 0.12) / 0.55);
-      place(letter[i], letter_image[i], cx + (i - 1) * 27, cy + RADIUS + 62 + 10 * (1 - up), 3);
-      letter[i].SetOpacity(up * 0.62);
-    }
-  }
+  follow = smooth((since - 1.5) / 0.6);
+  gaze_x += (follow * 17 * Math.Sin(head * 2 * PI) - gaze_x) * 0.07;
+  gaze_y += (follow * -11 * Math.Cos(head * 2 * PI) - gaze_y) * 0.07;
+  show_eyes(open, gaze_x, gaze_y, smooth((since - 0.95) / 0.25));
 }
 
 fun fall_asleep() {
-  # the marks go out one after another in 3 s; then the eyes slide together into one small light
-  here = smooth(time / 0.35);
-  together = smooth((time - 3.1) / 0.7);
-  gone = smooth((time - 3.7) / 0.5);
-  breath = 0.5 + 0.5 * Math.Cos(time * 2.1);
-  show_eyes(0, GAP * (1 - together), 0, here * (0.62 + 0.24 * breath) * (1 - gone));
-  aura.SetOpacity(here * (1 - smooth((time - 2.2) / 1.4)) * (0.5 + 0.2 * breath));
-  spark.SetOpacity(gone * (0.34 + 0.40 * breath));
-  show_motes(here * (1 - smooth((time - 1.8) / 1.2)));
-  head = time * 25;
-  for (i = 0; i < 60; i++) {
-    out = smooth((time - 0.35 - (59 - i) * 0.044) / 0.35);
-    light = 0.70 * here * (1 - out) + 0.35 * here * out * (1 - smooth((time - 0.70 - (59 - i) * 0.044) / 0.30));
-    if (mode == "reboot") light += 0.50 * here * comet(i, head);
-    tick[i].SetOpacity(light);
-  }
+  # 0.5 full eclipse   0.7-3.1 the light runs back to the top   3.1 one last flash, then a small breathing point
+  here = smooth(time / 0.5);
+  back = 1 - smooth((time - 0.7) / 2.4);
+  over = smooth((time - 2.7) / 0.6);
+  breath = 0.5 + 0.5 * Math.Cos((time - 3.4) * 2.0);
+  show_stars(here * (1 - smooth((time - 2.2) / 1.2)));
+  daylight(back, 0.24 * (1 - over), 0.6, here * (1 - 0.999 * over));
+  show_eyes(0, 0, 0, 0.75 * (1 - smooth((time - 1.6) / 1.0)));
+  ride(flare, flare_picture, back, 0.86 * here * (1 - smooth((time - 3.2) / 0.5)), 5);
+  ride(burst, burst_picture, 0, 0.75 * smooth((time - 2.95) / 0.16) * (1 - smooth((time - 3.12) / 0.6)), 6);
+  where = 0;
+  if (mode == "reboot" && time > 3.8) where = smooth((time - 3.8) / 0.8) * (time - 3.8) / 2.6;
+  ride(spark, spark_picture, where, smooth((time - 3.1) / 0.5) * (0.42 + 0.40 * breath), 5);
 }
 
 fun refresh() {
@@ -212,18 +222,19 @@ fun progress(duration, part) {
 }
 Plymouth.SetBootProgressFunction(progress);
 
-fun ring_off() {
-  for (i = 0; i < 60; i++) tick[i].SetOpacity(0);
-  for (i = 0; i < 3; i++) letter[i].SetOpacity(0);
+fun dark() {
+  for (i = 0; i < PIECES; i++) rim[i].SetOpacity(0);
+  for (i = 0; i < SLICES; i++) wedge[i].SetOpacity(0);
+  flare.SetOpacity(0);
+  burst.SetOpacity(0);
+  spark.SetOpacity(0);
 }
 
 fun quit() {                                # leave pure black behind for the lock screen
-  ring_off();
-  for (i = 0; i < MOTES; i++) mote[i].SetOpacity(0);
+  dark();
+  for (i = 0; i < STARS; i++) star[i].SetOpacity(0);
   left.SetOpacity(0);
   right.SetOpacity(0);
-  aura.SetOpacity(0);
-  spark.SetOpacity(0);
 }
 Plymouth.SetQuitFunction(quit);
 
@@ -231,9 +242,9 @@ Plymouth.SetQuitFunction(quit);
 note = Sprite();
 fun say(text) {
   if (text == "") { note.SetOpacity(0); return; }
-  image = Image.Text(text, 0.72, 0.72, 0.76, 1, "Inter 11");
-  note.SetImage(image);
-  place(note, image, cx, cy + RADIUS + 110, 7);
+  caption = Image.Text(text, 0.72, 0.72, 0.76, 1, "Inter 11");
+  note.SetImage(caption);
+  place(note, caption, cx, cy + R + 150, 7);
   note.SetOpacity(1);
 }
 Plymouth.SetMessageFunction(say);
@@ -250,7 +261,7 @@ Plymouth.SetDisplayNormalFunction(normal);
 
 fun password(prompt, count) {
   asking = 1;
-  ring_off();
+  dark();
   say(prompt);
   for (i = 0; i < count || bullet[i]; i++) {
     if (!bullet[i]) bullet[i] = Sprite(dot);

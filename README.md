@@ -112,8 +112,10 @@ your wallpaper, so text behind it never shows through. If it is not running, `la
 
 ## Boot animation
 
-`s10-splash` installs a Plymouth theme: a spark splits into two eyes, a ring of 60 marks fills with the real boot
-progress, and at power off it all unwinds again. The pictures are drawn during installation (`draw-frames.py`). It builds the new start-up image next to the current one, checks it, and keeps the
+`s10-splash` installs a Plymouth theme, a total eclipse: a point of sun ignites on the rim of a black disc and travels
+around it with the real boot progress, daylight fills the corona behind it, and two eyes in the dark follow the light. On
+the first lock screen after start-up the ring glides over and becomes the clock (`s10-eclipse` draws both). At power off
+the sun runs back and sets. The pictures are drawn during installation (`draw-frames.py`). It builds the new start-up image next to the current one, checks it, and keeps the
 old one. The LTS entry is never touched. `s10-splash --undo` goes back.
 
 `s10-btfix` stops the Bluetooth chip from auto-suspending and restarts it when its firmware fails to load
@@ -121,8 +123,9 @@ old one. The LTS entry is never touched. `s10-splash --undo` goes back.
 
 ## Sounds
 
-`s10-sound` makes three soft sounds from sine waves: a chime when the lock screen appears at start-up, a hum while you
-hold a power button, and the chime backwards when the laptop goes to sleep or off. They follow your volume and mute.
+`s10-sound` makes three soft sounds from sine waves: a breath that opens into a chord with the eclipse on the first lock
+screen after start-up, a hum while you
+hold a power button, and falling notes when the laptop goes to sleep or off. They follow your volume and mute.
 `s10-sound off` silences them, `s10-sound on` brings them back.
 
 ## Everyday commands

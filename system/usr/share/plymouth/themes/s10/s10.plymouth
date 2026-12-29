@@ -1,6 +1,6 @@
 [Plymouth Theme]
 Name=S10
-Description=Two eyes wake up while the laptop starts, and fall asleep when it switches off
+Description=A total eclipse: the sun travels around the rim while the laptop starts, and sets when it switches off
 ModuleName=script
 
 [script]

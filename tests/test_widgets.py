@@ -495,6 +495,39 @@ class SplashTests(unittest.TestCase):
           *) printf 'usr/lib/systemd/systemd\\nusr/bin/plymouthd\\nkernel/ext4.ko\\n';; esac"""
         self.assertEqual(self.install(lsinitcpio=no_disk_driver), (b"old", "before", False))
 
+    def test_script_avoids_plymouth_traps(self):
+        """`image` as a variable shows up in the corner; Math.Random() is stuck at 0 on some versions."""
+        import re
+        code = re.sub(r"#.*", "", (self.ROOT / "system/usr/share/plymouth/themes/s10/s10.script").read_text())
+        self.assertIsNone(re.search(r"\bimage\b", code))
+        self.assertNotIn("Math.Random", code)
+        self.assertEqual(code.count("{"), code.count("}"))
+
+    def test_arrival_is_gentle_and_lands_on_the_clock(self):
+        import cairo, re
+        from importlib.machinery import SourceFileLoader
+        from importlib.util import module_from_spec, spec_from_loader
+        loader = SourceFileLoader("s10_eclipse", str(self.ROOT / ".local/bin/s10-eclipse"))
+        art = module_from_spec(spec_from_loader(loader.name, loader))
+        loader.exec_module(art)
+        lock = (self.ROOT / ".local/bin/s10-lock-ui").read_text()
+        size = int(re.search(r"class Dial.*?SIZE = (\d+)", lock, re.S).group(1))
+        self.assertEqual(art.R, size / 2 - 8)                       # same radius as the clock's marks
+        sound = (self.ROOT / ".local/bin/s10-sound").read_text()
+        self.assertIn(f"PEAK = {art.PEAK}".replace("0.", "."), sound)
+        with tempfile.TemporaryDirectory() as tmp:
+            art.STORE = Path(tmp, "corona.png")
+            art.make()
+            scene, levels = art.Scene(960, 540, (780, 220)), []
+            for step in range(int(art.LENGTH * 25) + 2):
+                surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 960, 540)
+                scene.paint(cairo.Context(surface), step / 25)
+                surface.flush()
+                part = surface.get_data()[::404]
+                levels.append(sum(part) / len(part) / 255)
+        self.assertLess(max(abs(b - a) for a, b in zip(levels[1:40], levels[2:40])), .08)     # brightens, never flashes
+        self.assertLess(levels[-1], .001)                           # nothing is left over the lock screen
+
     def test_lts_entry_is_never_written(self):
         script = (self.ROOT / ".local/bin/s10-splash").read_text()
         self.assertNotIn("initramfs-linux-lts", script)
@@ -509,7 +542,7 @@ class SoundTests(unittest.TestCase):
         script = Path(__file__).resolve().parents[1] / ".local/bin/s10-sound"
         with tempfile.TemporaryDirectory() as tmp:
             subprocess.run([sys.executable, str(script), "--make", tmp], check=True)
-            for name, limit in (("wake", .56), ("sleep", .51), ("hold", .23)):
+            for name, limit in (("rise", .56), ("sleep", .51), ("hold", .23)):
                 with wave.open(f"{tmp}/{name}.wav") as f:
                     data = array("h", f.readframes(f.getnframes()))
                 self.assertLess(max(map(abs, data)) / 32768, limit)

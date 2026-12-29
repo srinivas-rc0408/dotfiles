@@ -1,12 +1,13 @@
 #!/usr/bin/python3
 """s10-sound — the S10 sounds: made here from sine waves, no audio files to download.
 
-  s10-sound wake | sleep | hold      play one (at your system volume; silent when muted)
+  s10-sound rise | sleep | hold      play one (at your system volume; silent when muted)
   s10-sound on | off                 switch them all on or off
   s10-sound --make [folder]          build the sounds now (otherwise on first use)
 """
 import math
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -16,11 +17,12 @@ from array import array
 from pathlib import Path
 
 RATE = 44100
-VERSION = "1"
+VERSION = "3"
+PEAK = .72                                      # when "rise" opens up: the flare in s10-eclipse is timed to it
 HOME = Path.home()
 STORE = Path(os.environ.get("XDG_DATA_HOME", HOME / ".local/share")) / "s10/sounds"
 OFF = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "s10/sound-off"
-D3, A3, D4, A4, D5, FS5, A5, D6 = 146.83, 220., 293.66, 440., 587.33, 739.99, 880., 1174.66
+D2, D3, A3, D4, A4, D5, FS5, A5, D6 = 73.42, 146.83, 220., 293.66, 440., 587.33, 739.99, 880., 1174.66
 
 
 class Mix:
@@ -46,6 +48,19 @@ class Mix:
         """Warm bed that swells and leaves; two slightly different pitches keep it alive."""
         a, b = 2 * math.pi * freq, 2 * math.pi * freq * 1.0035
         self.add(start, seconds, pan, lambda t: level * math.sin(math.pi * t / seconds) ** 1.5 * (math.sin(a * t) + math.sin(b * t)) * .5)
+
+    def air(self, peak, level):
+        """A breath: soft noise that brightens and swells up to `peak`, then lets go. Different on each side, so it feels wide."""
+        for side, seed in ((self.left, 1), (self.right, 2)):
+            rnd, a, b, c = random.Random(seed), 0., 0., 0.
+            for i in range(min(self.n, int((peak + 1.6) * RATE))):
+                t = i / RATE
+                lift = (t / peak) ** 2.4 if t < peak else math.exp(-(t - peak) * 3.4)
+                open_ = .02 + .16 * lift
+                a += (rnd.uniform(-1, 1) - a) * open_
+                b += (a - b) * open_
+                c += (b - c) * .012                  # the deep part is taken out again: air, not wind
+                side[i] += (b - c) * lift * level
 
     def room(self, amount):
         """Small smooth reverb: echoes too close together to hear one by one."""
@@ -87,13 +102,19 @@ class Mix:
 
 def make(folder):
     folder.mkdir(parents=True, exist_ok=True)
-    m = Mix(4.2)                                       # waking up: the chord opens upwards
-    m.pad(0, 3.2, D3, .30, -.2)
-    m.pad(.1, 3.2, A3, .22, .2)
-    for t, f, v, p in ((.10, D4, .50, -.35), (.26, A4, .46, .25), (.42, D5, .44, -.15), (.58, FS5, .40, .35), (.80, A5, .34, 0), (1.10, D6, .15, .5)):
-        m.bell(t, f, v, p)
-    m.room(.10)
-    m.save(folder / "wake.wav", .55)
+    m = Mix(5.0)                                       # the eclipse on the lock screen: a breath in, then the chord opens with the flare
+    m.air(PEAK, 1.5)
+    for f, v, p in ((D3, .20, -.3), (A3, .16, .3), (D4, .10, 0)):
+        w = 2 * math.pi * f
+        m.add(0, PEAK + .30, p, lambda t, w=w, v=v: v * min(1, t / PEAK) ** 2 * min(1, max(0, PEAK + .30 - t) / .30) * (math.sin(w * t) + .5 * math.sin(2.003 * w * t)))
+    m.bell(PEAK, D3, .42, 0, 3.4, .02)
+    m.bell(PEAK, D2, .30, 0, 2.6, .03)
+    m.pad(PEAK - .1, 3.6, D3, .22, -.3)
+    m.pad(PEAK, 3.6, A3, .20, .3)
+    for t, f, v, p in ((0, D4, .40, -.4), (.03, A4, .36, .4), (.07, D5, .34, -.2), (.13, FS5, .30, .25), (.48, A5, .20, -.45), (.92, D6, .11, .5), (1.44, FS5 * 2, .05, -.2)):
+        m.bell(PEAK + t, f, v, p, 2.8, .012)
+    m.room(.12)
+    m.save(folder / "rise.wav", .55, .8)
 
     m = Mix(3.0)                                       # falling asleep: the same notes, going home
     m.pad(.15, 2.4, D3, .30)
@@ -122,7 +143,7 @@ def ready():
 
 
 def main(args):
-    if not args or args[0] not in ("wake", "sleep", "hold", "on", "off", "--make"):
+    if not args or args[0] not in ("rise", "sleep", "hold", "on", "off", "--make"):
         print(__doc__.strip())
         return 2
     if args[0] == "--make":
@@ -134,7 +155,7 @@ def main(args):
     elif args[0] == "on":
         OFF.unlink(missing_ok=True)
         print("S10 sounds are on")
-        return main(["wake"])
+        return main(["rise"])
     elif not OFF.exists():
         ready()
         for _ in range(40):                            # at start-up the sound server may need a moment
