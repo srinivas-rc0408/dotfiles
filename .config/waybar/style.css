@@ -45,6 +45,30 @@ tooltip {
   border-radius: 16px;
   box-shadow: none;
 }
+/* right-click menus of tray icons: the toolkit's default is a bright white box */
+menu {
+  background: rgb(15, 15, 19);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 16px;
+  padding: 7px;
+}
+menu menuitem {
+  color: #ececf0;
+  background: transparent;
+  font-family: "Inter", sans-serif;
+  font-size: 13px;
+  font-weight: 500;
+  padding: 8px 14px;
+  border-radius: 10px;
+  text-shadow: none;
+  transition: background-color 140ms ease;
+}
+menu menuitem:hover { background: rgba(255, 255, 255, 0.13); color: #ffffff; box-shadow: none; }
+menu menuitem:disabled, menu menuitem:disabled label { color: #82828c; background: transparent; }
+menu separator { background: rgba(255, 255, 255, 0.10); min-height: 1px; margin: 6px 8px; }
+window.popup, window.popup decoration { background: transparent; border: none; box-shadow: none; }
+menu check, menu radio, menu arrow { color: #ececf0; }
+
 tooltip label {
   color: #e8e8e8;
   font-family: "JetBrainsMono Nerd Font", monospace;

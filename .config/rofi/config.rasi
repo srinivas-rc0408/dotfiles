@@ -195,7 +195,7 @@ textbox-motto {
 
 /* ---- S10 polish v3 ---- */
 * { font: "Inter Medium 10.5"; }
-window { background-color: rgba(10, 10, 12, 0.86); border: 1px; border-color: rgba(255, 255, 255, 0.09); border-radius: 28px; padding: 20px; }
+window { background-color: rgb(15, 15, 19); border: 1px; border-color: rgba(255, 255, 255, 0.09); border-radius: 28px; padding: 20px; }
 mainbox { spacing: 16px; }
 inputbar { padding: 12px 16px; spacing: 10px; background-color: rgba(255, 255, 255, 0.05); border: 1px; border-color: rgba(255, 255, 255, 0.08); border-radius: 14px; }
 entry, icon-search, num-filtered-rows, textbox, button { background-color: transparent; }
@@ -217,11 +217,11 @@ box-hero { margin: 0; padding: 110px 0; }
 box-hero { padding: 135px 0; }
 textbox-motto { enabled: false; }
 box-bottom { padding: 16px 0 0 0; spacing: 0; }
-window { background-color: rgba(10, 10, 12, 0.68); border-color: rgba(255, 255, 255, 0.12); }
+window { background-color: rgb(15, 15, 19); border-color: rgba(255, 255, 255, 0.12); }
 box-bottom { background-color: rgba(255, 255, 255, 0.025); }
 
 /* ---- match dashboard glass ---- */
-window { background-color: rgba(28, 32, 40, 0.42); border: 1px; border-color: rgba(255, 255, 255, 0.10); border-radius: 26px; }
+window { background-color: rgb(15, 15, 19); border: 1px; border-color: rgba(255, 255, 255, 0.10); border-radius: 26px; }
 inputbar, button-bolt { background-color: rgba(255, 255, 255, 0.06); border-color: rgba(255, 255, 255, 0.09); }
 element selected.normal, element selected.active { background-color: rgba(255, 255, 255, 0.10); border-color: rgba(255, 255, 255, 0.16); }
 element-text { text-color: rgba(255, 255, 255, 0.70); }
@@ -229,7 +229,7 @@ box-bottom { background-color: rgba(255, 255, 255, 0.05); border-color: rgba(255
 textbox-quote { text-color: rgba(255, 255, 255, 0.82); }
 
 /* ---- match dashboard glass ---- */
-window { background-color: rgba(28, 32, 40, 0.42); border: 1px; border-color: rgba(255, 255, 255, 0.10); border-radius: 26px; }
+window { background-color: rgb(15, 15, 19); border: 1px; border-color: rgba(255, 255, 255, 0.10); border-radius: 26px; }
 inputbar, button-bolt { background-color: rgba(255, 255, 255, 0.06); border-color: rgba(255, 255, 255, 0.09); }
 element selected.normal, element selected.active { background-color: rgba(255, 255, 255, 0.10); border-color: rgba(255, 255, 255, 0.16); }
 element-text { text-color: rgba(255, 255, 255, 0.70); }
@@ -238,14 +238,14 @@ textbox-quote { text-color: rgba(255, 255, 255, 0.82); }
 box-hero { padding: 112px 0; }
 
 /* ---- clear glass ---- */
-window { background-color: rgba(20, 24, 32, 0.14); border-color: rgba(255, 255, 255, 0.16); }
+window { background-color: rgb(15, 15, 19); border-color: rgba(255, 255, 255, 0.16); }
 inputbar, button-bolt { background-color: rgba(255, 255, 255, 0.08); border-color: rgba(255, 255, 255, 0.14); }
 element selected.normal, element selected.active { background-color: rgba(255, 255, 255, 0.14); border-color: rgba(255, 255, 255, 0.22); }
 element-text { text-color: rgba(255, 255, 255, 0.85); }
 box-bottom { background-color: rgba(255, 255, 255, 0.04); border-color: rgba(255, 255, 255, 0.12); }
 
 /* ---- clear see-through glass ---- */
-window { background-color: rgba(12, 14, 18, 0.32); border: 1px; border-color: rgba(255, 255, 255, 0.22); }
+window { background-color: rgb(15, 15, 19); border: 1px; border-color: rgba(255, 255, 255, 0.22); }
 inputbar, button-bolt { background-color: rgba(255, 255, 255, 0.10); border-color: rgba(255, 255, 255, 0.20); }
 element selected.normal, element selected.active { background-color: rgba(255, 255, 255, 0.16); border-color: rgba(255, 255, 255, 0.28); }
 element-text { text-color: #ffffff; }

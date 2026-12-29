@@ -38,7 +38,9 @@ SWATCHES = ("ffffff", "ff2020", "ff7a00", "ffd000", "20ff40", "00e5ff", "2060ff"
 EFFECTS = (("Solid", "static"), ("Breathe", "breathe"), ("Rainbow", "rainbow-cycle"))
 CSS = b"""
 window { background: transparent; }
-.panel { background-color: rgba(14,14,18,.90); border: 1px solid rgba(255,255,255,.12); border-radius: 24px; padding: 16px 20px 20px 20px; animation: drop 240ms cubic-bezier(.22,1,.36,1); }
+.panel { background-color: rgb(15,15,19); border: 1px solid rgba(255,255,255,.12); border-radius: 24px; padding: 16px 20px 20px 20px; animation: drop 240ms cubic-bezier(.22,1,.36,1); }
+@keyframes lift { from { opacity: 1; margin-top: 0; margin-bottom: 0; } to { opacity: 0; margin-top: -10px; margin-bottom: 10px; } }
+.panel.leaving { animation: lift 150ms ease-in forwards; }
 @keyframes drop { from { opacity: 0; margin-top: -14px; margin-bottom: 14px; } to { opacity: 1; margin-top: 0; margin-bottom: 0; } }
 button { background-image: none; background-color: rgba(255,255,255,.07); color: #e9e9ec; border: 1px solid rgba(255,255,255,.08);
   border-radius: 12px; box-shadow: none; text-shadow: none; padding: 8px 0; font: 600 12px "Inter", sans-serif; transition: background-color 140ms ease, color 140ms ease; }
@@ -533,7 +535,7 @@ class Panel:
             Layer.set_anchor(self.sheet, edge, True)
         Layer.set_exclusive_zone(self.sheet, -1)
         self.sheet.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
-        self.sheet.connect("button-press-event", lambda *_: app.quit())
+        self.sheet.connect("button-press-event", lambda *_: self.close())
 
         self.win = self.layer("s10-panel", Layer.Layer.OVERLAY)
         Layer.set_anchor(self.win, Layer.Edge.TOP, True)
@@ -545,6 +547,7 @@ class Panel:
 
         col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         col.get_style_context().add_class("panel")
+        self.col = col
         self.win.add(col)
         self.dial = Dial(level, warmth, self.set_level)
         col.pack_start(self.dial, False, False, 0)
@@ -594,6 +597,10 @@ class Panel:
         self.sheet.show_all()
         self.win.show_all()
         GLib.timeout_add(400, self.follow)
+
+    def close(self):
+        self.col.get_style_context().add_class("leaving")
+        GLib.timeout_add(150, self.app.quit)
 
     def layer(self, name, layer):
         win = Gtk.ApplicationWindow(application=self.app)
@@ -691,7 +698,7 @@ class Panel:
         name = Gdk.keyval_name(ev.keyval)
         step = {"Right": .05, "Up": .05, "Left": -.05, "Down": -.05}.get(name)
         if name == "Escape":
-            self.app.quit()
+            self.close()
         elif step:
             self.set_level(clamp(self.dial.level + step))
         elif name in ("1", "2", "3", "4"):
@@ -703,7 +710,7 @@ class Panel:
 
 def activate(app):
     if app.panel:                                             # second launch toggles it off
-        app.quit()
+        app.panel.close()
         return
     provider = Gtk.CssProvider()
     provider.load_from_data(CSS)

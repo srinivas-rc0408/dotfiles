@@ -395,9 +395,24 @@ class PanelTests(unittest.TestCase):
         for name in set(re.findall(r"~/[.]local/bin/([a-z0-9-]+)", bar)):
             self.assertTrue((self.ROOT / ".local/bin" / name).exists(), name)
 
+    def test_power_panel_warns_about_running_work(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for pid, comm, cmd in (("10", "python3", b"python3\0/home/x/mtkclient/mtk.py\0r\0system"), ("11", "fish", b"fish\0"), ("12", "pacman", b"pacman\0-Syu")):
+                Path(tmp, pid).mkdir()
+                Path(tmp, pid, "comm").write_text(comm)
+                Path(tmp, pid, "cmdline").write_bytes(cmd)
+            self.assertEqual(self.p.running_jobs(Path(tmp)), ["a package update", "a phone backup or flash"])
+
+    def test_dangerous_power_actions_need_holding(self):
+        import re
+        source = (self.ROOT / ".local/bin/s10-panels").read_text()
+        for command in ('"reboot"', '"poweroff"', '"quit"'):
+            self.assertRegex(source, re.escape(command) + r"[^\n]*\), True")
+
     def test_popups_are_solid(self):
         """See-through popups print their text over the text behind them (29 Dec screenshots)."""
         self.assertIn(b".card { background-color: rgb(", self.p.CSS)
+        self.assertIn("menu {\n  background: rgb(", (self.ROOT / ".config/waybar/style.css").read_text())
         self.assertIn("--noti-bg-alpha: 1;", (self.ROOT / ".config/swaync/style.css").read_text())
 
     def test_widget_manager_rule_matches_its_real_window_name(self):
@@ -495,7 +510,7 @@ class LockSafetyTests(unittest.TestCase):
         self.assertIn('/usr/bin/python3 "$BIN/s10-lock-ui"', (self.root / ".local/bin/s10-lock").read_text())
 
     def test_everything_locks_through_the_safety_net(self):
-        for f in (".config/niri/config.kdl", ".local/bin/s10-awake", ".local/bin/s10-power", ".local/bin/quick-actions",
+        for f in (".config/niri/config.kdl", ".local/bin/s10-awake", ".local/bin/s10-panels", ".local/bin/quick-actions",
                   ".config/wlogout/layout", ".local/bin/s10-session-start"):
             text = (self.root / f).read_text()
             self.assertIn("s10-lock", text, f)
