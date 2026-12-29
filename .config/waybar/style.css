@@ -78,12 +78,10 @@ tooltip label {
 
 
 
-#custom-clock {                /* always the same width: s10-eyes draws on it */
-  min-width: 110px;
-  padding: 0 16px;
-  color: #ffffff;
-  font-weight: 700;
-}
+/* the middle only keeps the place free: s10-eyes draws the pill, which fits itself to what is inside */
+.modules-center { background: transparent; border-color: transparent; }
+#custom-clock { min-width: 110px; padding: 0 16px; color: #ffffff; font-weight: 700; }
+#custom-clock.alone { background: rgba(14, 14, 18, 0.58); border-radius: 14px; }      /* s10-eyes is not running */
 
 /* subtle, consistent hover on every module */
 #custom-media, #cpu, #memory, #temperature, #backlight, #pulseaudio, #network, #battery,

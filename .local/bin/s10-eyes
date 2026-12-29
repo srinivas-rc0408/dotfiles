@@ -4,13 +4,14 @@ s10-eyes — everything you see on the clock pill: the eyes, the time and the da
 
   pointer moving         the eyes, watching it
   still for 2 seconds    the time; the date for 3 of every 10 seconds
-  one click              the date for 10 seconds       (s10-clock sends the clicks)
+  one click              the date for 10 seconds
   two clicks             the dashboard
 
-One program draws all three, one at a time: the old one leaves completely before the next one comes, so they can never
-overlap. waybar only provides the empty pill below, always the same width (s10-clockd). Clicks go through to it.
+One program draws all of it, the pill included. What is inside changes one at a time: the old one leaves completely before
+the next one comes, so they can never overlap. Meanwhile the pill stretches or shrinks to fit, like one soft piece.
+waybar only keeps the place free (s10-clockd).
 
-Tuning:  s10-eyes [--y 8] [--h 34] [--w 142]
+Tuning:  s10-eyes [--y 8] [--h 34] [--w 190]
 """
 import os, sys
 LIB = "/usr/lib/libgtk4-layer-shell.so"
@@ -31,7 +32,7 @@ def arg(name, default):
         return int(sys.argv[sys.argv.index(name) + 1])
     return default
 
-TOP, HEIGHT, WIDTH = arg("--y", 8), arg("--h", 34), arg("--w", 142)
+TOP, HEIGHT, WIDTH = arg("--y", 8), arg("--h", 34), arg("--w", 190)
 IDLE = 2.0
 
 # ---- screen (logical) --------------------------------------------------------
@@ -100,7 +101,7 @@ EW, EH, ER, GAP = 10.0, 15.0, 4.6, 9.5      # eye width/height/corner radius, ha
 BOOT = time.monotonic()
 PID = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "s10-eyes.pid")
 FONT = "JetBrainsMono Nerd Font, JetBrains Mono, monospace"
-OUT, IN = 0.13, 0.22                        # seconds to leave and to arrive
+OUT, IN = 0.12, 0.26                        # seconds to leave and to arrive
 
 
 class Turns:
@@ -128,7 +129,27 @@ class Turns:
         return False
 
 
+class Stretch:
+    """The width of the pill: a spring, so every change speeds up and settles by itself, also when interrupted."""
+    def __init__(self, width):
+        self.now, self.speed = float(width), 0.0
+
+    def step(self, goal, dt):
+        left = dt
+        while left > 0:                      # small equal steps: the same movement at 60 and at 144 Hz
+            t = min(left, 0.004); left -= t
+            self.speed += ((goal - self.now) * 300 - self.speed * 28) * t
+            self.now += self.speed * t
+        if abs(goal - self.now) < 0.15 and abs(self.speed) < 2:
+            self.now, self.speed = float(goal), 0.0
+            return False
+        return True
+
+
 turns = Turns("eye")
+FIT = {"eye": 78}                           # inner widths; the ones with text are measured
+pill = Stretch(FIT["eye"])
+hover = {"on": False, "part": 0.0, "at": (-9.0, -9.0)}
 
 def rrect(cr, x, y, w, h, r):
     r = min(r, w / 2, h / 2)
@@ -154,7 +175,7 @@ class Eyes:
         if t < 2.6:  return (0.0, 0.0), True
         return None, False
 
-    def step(self, now):
+    def step(self, now, dt):
         t = now - BOOT
         intro, in_intro = self.intro_gaze(t)
         if in_intro and t > 1.85 and self.blink_t < 0 and t < 1.95:
@@ -164,66 +185,80 @@ class Eyes:
         if intro:
             tx, ty = intro
         else:
-            cy = TOP + HEIGHT / 2
-            tx = max(-1.0, min(1.0, (px - SW / 2) / (SW * 0.38)))
-            ty = max(-1.0, min(1.0, (py - cy) / (SH * 0.55))) * 2 - 0.6
-            ty = max(-1.0, min(1.0, ty))
-        for i, tv in enumerate((tx, ty)):            # critically-damped spring
-            a = (tv - self.g[i]) * 0.22 - self.gv[i] * 0.55
-            self.gv[i] += a
-            self.g[i] += self.gv[i]
+            dx, dy = px - SW / 2, py - TOP - HEIGHT / 2        # strong near the pill, never more than all the way
+            tx = max(-1.0, min(1.0, 1.15 * dx / (abs(dx) + 130)))
+            ty = max(-1.0, min(1.0, 1.10 * dy / (abs(dy) + 240)))
+        left = dt
+        while left > 0:                      # critically damped spring in small equal steps
+            step = min(left, 0.004); left -= step
+            for i, tv in enumerate((tx, ty)):
+                self.gv[i] += ((tv - self.g[i]) * 324 - self.gv[i] * 36) * step
+                self.g[i] += self.gv[i] * step
         if self.blink_t < 0 and now >= self.blink_at and turns.part >= 1:
             self.blink_t = now
 
     def lid(self, now):
         if self.blink_t < 0: return 1.0
-        p = (now - self.blink_t) / 0.18
+        p = (now - self.blink_t) / 0.24
         if p >= 1:
             self.blink_t = -1.0
             self.blink_at = now + random.uniform(3, 6.5)
             return 1.0
-        return 1.0 - 0.88 * math.sin(math.pi * p)
+        shut = p / 0.36 if p < 0.36 else 1 - (p - 0.36) / 0.64          # quick down, slow up
+        return 1.0 - 0.88 * shut * shut * (3 - 2 * shut)
 
     def draw(self, cr, w, h, now):
         e = 1 - (1 - turns.part) ** 3
         lid = self.lid(now)
         gx, gy = self.g
-        cr.translate(w / 2 + gx * 5.5, h / 2 + gy * 2.6)
+        cr.translate(w / 2 + gx * 7, h / 2 + gy * 2.6)
         for side in (-1, 1):
-            # the eye nearer the gaze grows a touch (perspective)
-            grow = 1 + 0.14 * gx * side
-            ew = EW * (1 + 0.06 * gx * side)
-            eh = EH * grow * lid * (0.15 + 0.85 * e)
-            x = side * GAP - ew / 2 + gx * 1.2
-            y = -eh / 2
-            # soft glow
-            for k, a in ((3.0, 0.05), (1.8, 0.09), (0.8, 0.14)):
+            grow = 1 + 0.07 * gx * side      # the eye nearer the gaze grows a touch: it reads as turning
+            ew, eh = EW * (1 + 0.03 * gx * side), EH * grow * (0.10 + 0.90 * lid * e)
+            x, y = side * GAP - ew / 2, -eh / 2
+            for k, a in ((4.0, 0.030), (2.4, 0.045), (1.0, 0.07)):      # a quiet glow
                 rrect(cr, x - k, y - k, ew + 2 * k, eh + 2 * k, ER + k)
                 cr.set_source_rgba(0.85, 0.92, 1.0, a * e)
                 cr.fill()
-            # body
             rrect(cr, x, y, ew, eh, ER)
-            g = cairo.LinearGradient(0, y, 0, y + eh)
-            g.add_color_stop_rgba(0, 1, 1, 1, e)
-            g.add_color_stop_rgba(1, 0.84, 0.89, 0.96, e)
-            cr.set_source(g)
+            cr.set_source_rgba(0.97, 0.985, 1.0, e)
             cr.fill()
 
 eyes = Eyes()
 
 
-def draw_text(cr, w, h, kind):
-    """A small clock that shows the real time (or a calendar page), and the words next to it."""
-    t, a = time.localtime(), turns.part * turns.part * (3 - 2 * turns.part)
+def words(cr, kind, t):
+    """The text as a layout with its size."""
     date = kind == "date"
-    words = time.strftime("%a %-d %b", t) if date else time.strftime("%-I:%M %p", t)
     layout = PangoCairo.create_layout(cr)
     font = Pango.FontDescription(FONT)
     font.set_absolute_size(13 * Pango.SCALE)
     font.set_weight(Pango.Weight.MEDIUM if date else Pango.Weight.BOLD)
     layout.set_font_description(font)
-    layout.set_text(words, -1)
-    tw, th = layout.get_pixel_size()
+    layout.set_text(time.strftime("%a %-d %b", t) if date else time.strftime("%-I:%M %p", t), -1)
+    return layout, *layout.get_pixel_size()
+
+
+SIZES = {}
+
+
+def fit(kind):
+    """How wide the pill should be for this."""
+    if kind in FIT: return FIT[kind]
+    t = time.localtime()
+    key = kind, t.tm_yday, t.tm_hour, t.tm_min
+    if key not in SIZES:                     # measured once a minute at most
+        SIZES.clear()
+        for each in ("time", "date"):
+            probe = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
+            SIZES[(each, *key[1:])] = words(probe, each, t)[1] + 21 + 36
+    return SIZES[key]
+
+
+def draw_text(cr, w, h, kind):
+    """A small clock that shows the real time (or a calendar page), and the words next to it."""
+    t, a, date = time.localtime(), turns.part * turns.part * (3 - 2 * turns.part), kind == "date"
+    layout, tw, th = words(cr, kind, t)
     x, y, rise = (w - tw - 21) / 2, h / 2, 2.5 * (1 - a)
     shade = 0.82 if date else 1.0
     cr.translate(0, rise)
@@ -250,7 +285,17 @@ def draw_text(cr, w, h, kind):
 
 
 def draw(cr, w, h, now):
-    if turns.part <= 0: return
+    glow = hover["part"]
+    rrect(cr, (w - pill.now) / 2 + 0.5, 0.5, pill.now - 1, h - 1, 14)         # same glass as the rest of the bar
+    cr.set_source_rgba((14 + 22 * glow) / 255, (14 + 22 * glow) / 255, (18 + 24 * glow) / 255, 0.58 + 0.12 * glow)
+    cr.fill_preserve()
+    cr.set_source_rgba(1, 1, 1, 0.10 + 0.12 * glow)
+    cr.set_line_width(1)
+    cr.stroke_preserve()
+    if turns.part <= 0:
+        cr.new_path()
+        return
+    cr.clip()                               # what is inside never sticks out while the pill is still growing
     if turns.shown == "eye": eyes.draw(cr, w, h, now)
     else: draw_text(cr, w, h, turns.shown)
 
@@ -276,10 +321,35 @@ def on_activate(app):
     area.set_draw_func(lambda a, cr, w, h: draw(cr, w, h, time.monotonic()))
     win.set_child(area)
 
-    def passthrough(*_):
+    def touch():                            # only the pill itself takes the pointer; everything beside it goes through
         surf = win.get_surface()
-        if surf: surf.set_input_region(cairo.Region())
-    win.connect("realize", passthrough)
+        wide = round(fit(turns.shown))
+        if surf: surf.set_input_region(cairo.Region(cairo.RectangleInt((WIDTH - wide) // 2, 0, wide, HEIGHT)))
+    win.connect("realize", lambda *_: touch())
+
+    def at(_c, x, y):                       # over the pill the exact place is known: this also corrects any drift
+        moved, hover["at"] = math.hypot(x - hover["at"][0], y - hover["at"][1]) > 1, (x, y)
+        with lk:
+            ptr["x"], ptr["y"] = SW / 2 - WIDTH / 2 + x, TOP + y
+            if moved: ptr["t"] = time.monotonic()      # not when the pill merely grew under a resting pointer
+        point(True)
+    def point(on):
+        hover["on"] = on
+        watch()
+    motion = Gtk.EventControllerMotion()
+    motion.connect("enter", at)
+    motion.connect("motion", at)
+    motion.connect("leave", lambda *_: point(False))
+    area.add_controller(motion)
+    press = Gtk.GestureClick()
+    def pressed(_g, count, _x, _y):
+        if count == 1:
+            clicked()
+        elif count == 2:
+            subprocess.Popen([os.path.expanduser("~/.local/bin/s10-dash-toggle")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    press.connect("pressed", pressed)
+    area.add_controller(press)
+    area.set_cursor(Gdk.Cursor.new_from_name("pointer"))
 
     running = {"id": 0, "last": 0.0, "minute": -1}
     def want(now):
@@ -289,8 +359,15 @@ def on_activate(app):
     def tick(widget, clock):
         now = time.monotonic()
         dt, running["last"] = min(now - running["last"], 0.05), now
-        eyes.step(now)
-        moving = turns.step(want(now), dt)
+        goal, before = want(now), turns.shown
+        eyes.step(now, dt)
+        moving = turns.step(goal, dt)
+        moving = pill.step(fit(goal), dt) or moving
+        aim = 1.0 if hover["on"] else 0.0
+        hover["part"] += (aim - hover["part"]) * (1 - math.exp(-dt * 16))
+        if abs(aim - hover["part"]) < 0.01: hover["part"] = aim
+        moving = moving or hover["part"] != aim
+        if turns.shown != before: touch()
         area.queue_draw()
         if moving or turns.shown == "eye":
             return GLib.SOURCE_CONTINUE
@@ -298,7 +375,7 @@ def on_activate(app):
         return GLib.SOURCE_REMOVE
     def watch():                           # 10 Hz, cheap: wake the frame clock when something should change
         now, minute = time.monotonic(), time.localtime().tm_min
-        if not running["id"] and (want(now) != turns.shown or turns.part < 1):
+        if not running["id"] and (want(now) != turns.shown or turns.part < 1 or pill.now != fit(turns.shown) or hover["part"] != float(hover["on"])):
             running["last"] = now
             running["id"] = area.add_tick_callback(tick)
         if minute != running["minute"]:
@@ -317,7 +394,7 @@ def on_activate(app):
         return GLib.SOURCE_REMOVE
     GLib.timeout_add(350, begin)           # by now waybar shows the empty pill
     win.present()
-    passthrough()
+    touch()
 
 app = Gtk.Application(application_id="dev.s10.eyes")
 app.connect("activate", on_activate)

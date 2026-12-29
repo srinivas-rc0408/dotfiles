@@ -634,7 +634,22 @@ class ClockPillTests(unittest.TestCase):
         text = (self.BIN / "s10-eyes").read_text()
         space = {"IDLE": 2.0}
         exec(text[text.index("OUT, IN ="):text.index('turns = Turns(')], space)
+        self.stretch = space["Stretch"]
         return space["Turns"]
+
+    def test_pill_settles_quickly_and_the_same_at_any_frame_rate(self):
+        self.turns()
+        ends = []
+        for hz in (60, 144):
+            pill, path = self.stretch(78), []
+            for _ in range(hz):
+                pill.step(150, 1 / hz)
+                path.append(pill.now)
+            self.assertEqual(path[-1], 150)
+            self.assertLess(max(path), 153)                     # hardly any overshoot
+            self.assertGreater(path[hz // 4], 140)              # nearly there after a quarter of a second
+            ends.append(path[hz // 12 - 1])
+        self.assertAlmostEqual(*ends, delta=2.5)
 
     def test_eyes_and_time_never_overlap(self):
         """Whatever comes in, however uneven the frames: what is shown changes only while nothing is visible."""
@@ -649,7 +664,7 @@ class ClockPillTests(unittest.TestCase):
             turns.step(want, dt)
             if turns.shown != before:
                 self.assertEqual(turns.part, 0)
-                self.assertLessEqual(part, .05 / .13 + .001)
+                self.assertLessEqual(part, .05 / .12 + .001)
             seen.add(turns.shown)
         self.assertEqual(seen, {"eye", "time", "date"})
 
