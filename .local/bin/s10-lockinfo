@@ -1,37 +1,116 @@
-#!/bin/sh
-# s10-lockinfo — small text feeds for the lock screen (each must return instantly).
-#   s10-lockinfo status   battery + Wi-Fi           (default)
-#   s10-lockinfo greet    "Good evening"
-#   s10-lockinfo music    "♪  Title  ·  Artist"  (empty when nothing plays)
-case "${1:-status}" in
-  greet)
-    h=$(date +%H)
-    if   [ "$h" -lt 5 ];  then echo "Up late"
-    elif [ "$h" -lt 12 ]; then echo "Good morning"
-    elif [ "$h" -lt 17 ]; then echo "Good afternoon"
-    elif [ "$h" -lt 22 ]; then echo "Good evening"
-    else echo "Good night"; fi ;;
-  music)
-    line=$(timeout 1 playerctl -a metadata --format '{{status}}|{{title}}|{{artist}}' 2>/dev/null \
-           | awk -F'|' '$1=="Playing"{print; exit}')
-    [ -z "$line" ] && { echo ""; exit 0; }
-    title=$(printf '%s' "$line" | cut -d'|' -f2 | cut -c1-42)
-    artist=$(printf '%s' "$line" | cut -d'|' -f3 | cut -c1-28)
-    # escape pango markup characters in track names
-    esc() { printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'; }
-    if [ -n "$artist" ]; then echo "󰎈   $(esc "$title")   ·   $(esc "$artist")"; else echo "󰎈   $(esc "$title")"; fi ;;
-  *)
-    out=""
-    for b in /sys/class/power_supply/BAT*; do
-      [ -r "$b/capacity" ] || continue
-      cap=$(cat "$b/capacity"); st=$(cat "$b/status" 2>/dev/null)
-      if   [ "$cap" -ge 90 ]; then ic="󰁹"; elif [ "$cap" -ge 70 ]; then ic="󰂁"
-      elif [ "$cap" -ge 50 ]; then ic="󰁿"; elif [ "$cap" -ge 30 ]; then ic="󰁽"
-      elif [ "$cap" -ge 15 ]; then ic="󰁻"; else ic="󰂃"; fi
-      [ "$st" = Charging ] && ic="󰂄"
-      out="$ic  $cap%"; break
-    done
-    ssid=$(timeout 1 nmcli -t -f active,ssid dev wifi 2>/dev/null | awk -F: '$1=="yes"{print $2; exit}')
-    [ -n "$ssid" ] && out="$out      󰖩  $ssid"
-    printf '%s\n' "$out" ;;
-esac
+#!/usr/bin/python3
+"""s10-lockinfo weather|battery|now - one lock-screen widget each, as two lines of Pango markup.
+
+Runs while locked, so it must return fast and never show private text:
+calendar entries appear as a count, never by title.
+"""
+import datetime as dt
+import html
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / "s10-widgets/weather.json"  # shared with s10-widgets
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "s10-widgets/config.json"
+EVENTS = HOME / ".local/share/s10/events.json"
+POWER = Path("/sys/class/power_supply")
+WHITE, GREY = "#ffffff", "#a3a3ab"
+
+
+def load(path):
+    try:
+        return json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def clip(text, n):
+    return text if len(text) <= n else text[:n - 1].rstrip() + "…"
+
+
+def tile(big, small, size="21pt"):
+    return (f'<span size="{size}" weight="600" foreground="{WHITE}">{html.escape(big)}</span>\n'
+            f'<span size="11pt" foreground="{GREY}">{html.escape(small)}</span>')
+
+
+def sky(code):
+    for limit, name in ((0, "Clear"), (1, "Mostly clear"), (2, "Partly cloudy"), (3, "Overcast"), (48, "Fog"),
+                        (57, "Drizzle"), (67, "Rain"), (77, "Snow"), (82, "Showers"), (86, "Snow showers")):
+        if code <= limit:
+            return name
+    return "Thunderstorm"
+
+
+def fetch_weather():
+    cfg = load(CONFIG)
+    imperial = bool(cfg.get("fahrenheit"))
+    params = {"latitude": cfg.get("lat", 12.9716), "longitude": cfg.get("lon", 77.5946), "timezone": "auto",
+              "forecast_days": 1, "daily": "temperature_2m_max,temperature_2m_min",
+              "current": "temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day"}
+    if imperial:
+        params.update(temperature_unit="fahrenheit", wind_speed_unit="mph")
+    with urllib.request.urlopen("https://api.open-meteo.com/v1/forecast?" + urllib.parse.urlencode(params), timeout=6) as r:
+        data = json.load(r)
+    cur, day = data["current"], data["daily"]
+    out = {"temp": cur["temperature_2m"], "feels": cur["apparent_temperature"], "humidity": cur["relative_humidity_2m"],
+           "wind": cur["wind_speed_10m"], "code": cur["weather_code"], "day": cur.get("is_day", 1),
+           "hi": day["temperature_2m_max"][0], "lo": day["temperature_2m_min"][0]}
+    CACHE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CACHE.with_suffix(".lock.tmp")
+    tmp.write_text(json.dumps({"t": time.time(), "d": out}))
+    tmp.replace(CACHE)
+
+
+def weather():
+    raw = load(CACHE)
+    age = time.time() - raw.get("t", 0)
+    if age > 1800:  # refresh in the background; this call still returns at once
+        subprocess.Popen([sys.executable, __file__, "fetch"], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if "d" not in raw or age > 6 * 3600:
+        return tile("–°", "Weather")
+    return tile(f'{round(raw["d"]["temp"])}°', sky(raw["d"]["code"]))
+
+
+def battery():
+    for bat in sorted(POWER.glob("BAT*")):
+        try:
+            cap, state = int((bat / "capacity").read_text()), (bat / "status").read_text().strip()
+        except (OSError, ValueError):
+            continue
+        return tile(f"{cap}%", {"Discharging": "On battery", "Full": "Fully charged",
+                                "Not charging": "Plugged in"}.get(state, state))
+    return tile("AC", "Plugged in")
+
+
+def now():
+    try:
+        out = subprocess.run(["playerctl", "-a", "metadata", "--format", "{{status}}\t{{title}}\t{{artist}}"],
+                             capture_output=True, text=True, timeout=1).stdout
+        for line in out.splitlines():
+            state, title, artist = (line.split("\t") + ["", ""])[:3]
+            if state == "Playing" and title:
+                return tile(clip(title, 30), clip(artist or "Now playing", 42), "15pt")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    n = len(load(EVENTS).get(dt.date.today().isoformat(), []))
+    return tile(f"{n} event{'s' * (n != 1)} today" if n else "Nothing scheduled", "Calendar", "15pt")
+
+
+if __name__ == "__main__":
+    what = sys.argv[1] if len(sys.argv) > 1 else ""
+    try:
+        if what == "fetch":
+            fetch_weather()
+        else:
+            print({"weather": weather, "battery": battery, "now": now}[what]())
+    except KeyError:
+        sys.exit("usage: s10-lockinfo weather|battery|now")
+    except (OSError, ValueError):
+        sys.exit(1)
