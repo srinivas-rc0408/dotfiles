@@ -5,6 +5,8 @@
 2. The model: everything else goes to a local model (Ollama on this laptop). It gets the names of the windows and buttons
    and may answer only with one action from ACTIONS. It cannot run commands.
    Where an app does not name its buttons, s10-hand-see reads the text on the screen instead, and clicks land on that text.
+   A task that needs thinking runs on a desk of its own: a second niri without a monitor (niri-computer-use desk). You keep your
+   windows, mouse and keyboard. Only what cannot run there comes to your screen, when you say so or when you are away.
 3. The hand: niri-computer-use does the clicking and typing, with its stop key, its lock check and its log.
 4. Memory: a task that worked is repeated without the AI when you ask the same again (every button is looked up afresh, and
    the AI takes over where the screen differs). Similar tasks, facts and corrections are shown to the model.
@@ -18,12 +20,14 @@ import ast
 import ctypes
 import json
 import os
+import queue
 import re
 import socket
 import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -33,7 +37,7 @@ STORE = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share") / "s10-ha
 SERVER = os.environ.get("S10_HAND_SERVER") or str(HOME / ".local/bin/niri-computer-use")
 OLLAMA = os.environ.get("S10_HAND_OLLAMA") or "http://127.0.0.1:11434"
 MODELS = ("s10-hand:latest", "qwen3.5:4b", "qwen3:4b-instruct", "qwen3.5:2b")      # the first one that is installed; s10-hand-setup can choose better
-STEPS, SHOWN, WORDS = 40, 60, 24                    # actions per task; elements and texts shown to the model
+STEPS, SHOWN, WORDS = 40, 60, 36                    # actions per task; elements and texts shown to the model
 PATIENCE, LONGEST = 160, 6 * 3600                   # "keep going until ...": actions at most; loops: seconds at most
 TERMINALS = ("ghostty", "konsole", "alacritty", "kitty", "foot", "xterm", "terminal")
 RISKY = re.compile(r"\b(send|submit|pay|buy|purchase|order|checkout|delete|remove|erase|discard|trash|post|publish|tweet|transfer|"
@@ -48,6 +52,10 @@ class Stopped(Exception):
 
 class Trouble(Exception):
     """Something the user should read."""
+
+
+class NeedsScreen(Trouble):
+    """This cannot be done on the desk: it needs the user's own screen."""
 
 
 # ------------------------------------------------------------------ reflexes
@@ -230,12 +238,43 @@ def best_app(want, apps):
     return max(scored)[2:] if scored else None
 
 
+# ------------------------------------------------------------------ where a request belongs
+HERE = re.compile(r"\b(?:this|these|here|current|selected|my (?:own )?screen|the screen|on screen|active window|in front)\b", re.I)
+BEHIND = re.compile(r"[, ]*\b(?:in|on) (?:the |a |an )?(?:background|(?:new|other|another|second|separate|different) (?:screen|window|workspace|desktop|desk|page))\b[, ]*", re.I)
+BROWSERS = ("brave", "firefox", "chrom", "zen", "vivaldi", "opera", "edge")
+
+
+def place(text, windows, apps):
+    """"desk" for work you need not see, "screen" for what is about your own windows. windows: yours, now."""
+    if BEHIND.search(text):
+        return "desk"
+    task = (loop(text) or {"task": text})["task"]
+    if reflexes(task) or HERE.search(task):
+        return "screen"
+    said = f" {re.sub(r'[^a-z0-9]+', ' ', text.lower())} "
+    for window in windows:                            # "answer Rahul on telegram": Telegram is open here, and it runs only once
+        app = str(window.get("app_id") or "").lower()
+        names = {n.lower() for i, n, _ in apps if i.lower().removesuffix(".desktop") == app} | {app.split(".")[-1]}
+        if app and not any(b in app for b in BROWSERS) and any(len(n) > 2 and f" {re.sub(r'[^a-z0-9]+', ' ', n).strip()} " in said for n in names):
+            return "screen"
+    return "desk"
+
+
 # ------------------------------------------------------------------ the hand (niri-computer-use, over stdio)
-def start_server(command):
+DESK = "hand"                                       # the name of the second niri
+
+
+def desk_env():
+    """The desk has a policy file of its own, written by s10-hand-setup. Without it, yours counts there too."""
+    own = STORE / "desk"
+    return {**os.environ, "XDG_CONFIG_HOME": str(own)} if (own / "niri-computer-use/policy.toml").exists() else None
+
+
+def start_server(command, env=None):
     """Starts the hand and returns the line to it. Closing the line ends it."""
     mine, its = socket.socketpair()
     try:
-        subprocess.Popen(command, stdin=its, stdout=its, stderr=subprocess.DEVNULL)
+        subprocess.Popen(command, stdin=its, stdout=its, stderr=subprocess.DEVNULL, env=env)
     except OSError as error:
         mine.close()
         raise Trouble("niri-computer-use is not installed. Run: s10-hand-setup") from error
@@ -244,18 +283,48 @@ def start_server(command):
     return mine
 
 
-def helper(command):
-    """A tiny process that stays outside the lock-box. It can do one thing: start the hand, which has to talk to your apps."""
+def desk_up():
+    """Starts the desk if it is not running. "" or why it did not work."""
+    def tool(*args, wait=60):
+        return subprocess.run([SERVER, "desk", *args], capture_output=True, text=True, timeout=wait)
+    try:
+        for desk in json.loads(tool("list").stdout or "[]"):
+            if desk.get("name") == DESK:
+                if desk.get("running") and (desk.get("record") or {}).get("phase") == "ready":
+                    return ""
+                tool("stop", DESK)
+        done = tool("start", DESK)
+        lines = done.stderr.strip().splitlines()
+        return "" if done.returncode == 0 else (lines[-1] if lines else "it gave no reason")
+    except (OSError, ValueError, subprocess.SubprocessError) as why:
+        return str(why)
+
+
+def desk_down():
+    try:
+        subprocess.run([SERVER, "desk", "stop", DESK], capture_output=True, timeout=45)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def helper():
+    """A tiny process that stays outside the lock-box. It can do four things and takes no arguments: start the hand for your
+    screen, start it for the desk, and start or stop the desk. Returns do(letter)."""
     ours, theirs = socket.socketpair()
     if os.fork() == 0:
         ours.close()
-        while theirs.recv(1):
+        while letter := theirs.recv(1):
             try:
-                line = start_server(command)
-                socket.send_fds(theirs, [b"+"], [line.fileno()])
-                line.close()
-            except Trouble:
-                theirs.send(b"-")
+                if letter in b"sd":
+                    line = start_server([SERVER, "serve"] if letter == b"s" else [SERVER, "serve", "--desk", DESK], desk_env() if letter == b"d" else None)
+                    socket.send_fds(theirs, [b"+"], [line.fileno()])
+                    line.close()
+                else:
+                    why = desk_up() if letter == b"u" else desk_down()
+                    theirs.send(b"-" + why.encode()[:400] if why else b"+")
+            except Trouble as why:
+                theirs.send(b"-" + str(why).encode())
             try:
                 while os.waitpid(-1, os.WNOHANG)[0]:
                     pass
@@ -263,21 +332,23 @@ def helper(command):
                 pass
         os._exit(0)
     theirs.close()
+    one_at_a_time = threading.Lock()
 
-    def start():
-        ours.send(b"s")
-        word, lines, _, _ = socket.recv_fds(ours, 1, 1)
-        if word != b"+":
-            raise Trouble("niri-computer-use is not installed. Run: s10-hand-setup")
-        return socket.socket(fileno=lines[0])
-    return start
+    def do(letter):
+        with one_at_a_time:
+            ours.send(letter)
+            word, lines, _, _ = socket.recv_fds(ours, 500, 1)
+        if word[:1] != b"+":
+            raise Trouble(word[1:].decode(errors="replace") or "The hand did not start.")
+        return socket.socket(fileno=lines[0]) if lines else None
+    return do
 
 
 class Hand:
     def __init__(self, start=None):
         self.begin = start or (lambda: start_server([SERVER, "serve"]))
         self.line, self.out, self.next, self.waiting, self.held = None, None, 0, {}, False
-        self.lock = threading.Lock()
+        self.lock, self.on_ask = threading.Lock(), lambda: None
 
     def start(self):
         if self.line:
@@ -343,16 +414,19 @@ class Hand:
         data = data if isinstance(data, dict) else {}
         if result.get("isError") and "error" not in data:
             data["error"] = " ".join(texts)[:300] or "refused"
+        if data.get("error") and data.get("detail"):
+            data["error"] = f"{data['error']}: {str(data['detail'])[:160]}"
         why = str(data.get("error", ""))
-        if "stopped" in why:
+        if why.startswith("stopped"):
             self.held = False
             raise Stopped("Stopped. To let it work again: niri-computer-use resume")
-        if "screen_locked" in why:
+        if why.startswith("screen_locked"):
             raise Trouble("The screen is locked.")
         return data, "\n".join(texts), image
 
     def take(self):
         if not self.held or not self.line:
+            self.on_ask()
             data, _, _ = self.call("acquire_desktop", 75)
             if "error" in data:
                 raise Trouble("You did not allow it." if "declined" in str(data["error"]) else
@@ -375,7 +449,7 @@ ACTIONS = {
     "write": "number: a field from ELEMENTS, text: what it should contain (replaces what is there), enter: true to press Enter after it (search fields)",
     "type": "text: typed where the cursor is, enter: true to press Enter after it", "key": "keys: like ctrl+l, Return, Tab, Escape, ctrl+s, Page_Down",
     "click_at": "x, y: a place in the PICTURE from 0 to 1000 and text: what is there. Only when there is a PICTURE and ELEMENTS does not list it",
-    "scroll": "direction: up or down", "search_web": "text: what to search for", "read_screen": "nothing: reads all text on the screen as a picture, when what you need is not in ELEMENTS",
+    "scroll": "direction: up or down", "open_site": "text: a web address to open in the browser, like mail.google.com", "search_web": "text: what to search for on the web", "read_screen": "nothing: reads all text on the screen as a picture, when what you need is not in ELEMENTS",
     "wait": "nothing: the screen is still loading",
     "ask": "text: a question for the user, only when you cannot go on without the answer", "done": "text: one short sentence about the result"}
 SCHEMA = {"type": "object", "properties": {
@@ -392,6 +466,7 @@ RULES
 - Use only numbers that are listed now. Prefer write for a listed field, type only when no field is listed.
 - An element called seen is text read from the screen. click presses on it, write clicks it and types there.
 - WHAT THE USER WANTS ALWAYS comes from the user: follow it.
+- When no window is open yet, begin with open_site, search_web or open_app.
 - To do sums in a calculator, type the whole sum at once and press Enter. Never digit by digit.
 - When TEXT already shows what the task asks for, say done and give it. Do not start over.
 - To look for something in an app or page, write it in its search field with enter.
@@ -418,6 +493,10 @@ class Mind:
         if host not in ("127.0.0.1", "localhost", "::1"):      # your screen never leaves the laptop
             raise Trouble("The model must run on this laptop.")
         self.url, self.name, self.can = url, None, ()
+        try:                                          # found by s10-hand-setup: what is fastest on this card
+            self.tuned = {k: int(v) for k, v in json.loads((STORE / "tuned.json").read_text()).items() if k == "num_gpu"}
+        except (OSError, ValueError, AttributeError):
+            self.tuned = {}
         self.open = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
 
     def post(self, path, body, wait):
@@ -441,18 +520,27 @@ class Mind:
     def warm(self):
         """Loads the model while you are still speaking."""
         try:
-            self.post("/api/generate", {"model": self.ready(), "keep_alive": "30m", "options": {"num_ctx": CONTEXT}}, 60)
+            self.post("/api/generate", {"model": self.ready(), "keep_alive": "30m", "options": {"num_ctx": CONTEXT, **self.tuned}}, 60)
         except Trouble:
             pass
+
+    def chat(self, quiet, schema, system, message, text):
+        return self.post("/api/chat", {"model": self.name, "stream": False, **quiet, "format": schema, "keep_alive": "30m",
+                                       "options": {"temperature": 0, "num_ctx": CONTEXT, "num_predict": 300, **self.tuned},
+                                       "messages": [{"role": "system", "content": system}, {**message, "content": text}]}, 180)
 
     def ask(self, system, text, schema, image=None):
         self.ready()
         message = {"role": "user", "content": text, **({"images": [image]} if image and "vision" in self.can else {})}
         quiet = {"think": False} if "thinking" in self.can else {}
         for extra in ("", "\nAnswer with valid JSON only."):
-            answer = self.post("/api/chat", {"model": self.name, "stream": False, **quiet, "format": schema, "keep_alive": "30m",
-                                             "options": {"temperature": 0, "num_ctx": CONTEXT, "num_predict": 300},
-                                             "messages": [{"role": "system", "content": system}, {**message, "content": text + extra}]}, 180)
+            try:
+                answer = self.chat(quiet, schema, system, message, text + extra)
+            except Trouble:
+                if not self.tuned:
+                    raise
+                self.tuned = {}                       # the card is full (a game?): let Ollama decide again
+                answer = self.chat(quiet, schema, system, message, text + extra)
             try:
                 found = json.loads(answer["message"]["content"])
                 if isinstance(found, dict):
@@ -467,6 +555,7 @@ class Eyes:
     def __init__(self, command=None):
         ear = STORE / "ear/bin/python"
         self.command, self.proc = command or [str(ear), str(Path(__file__).resolve().with_name("s10-hand-see"))], None
+        self.lock = threading.Lock()
 
     def there(self):
         return Path(self.command[0]).exists()
@@ -475,6 +564,10 @@ class Eyes:
         """[[text, x, y, width, height], ...] or [] when it cannot see."""
         if not self.there():
             return []
+        with self.lock:
+            return self.read_one(png)
+
+    def read_one(self, png):
         try:
             if self.proc is None or self.proc.poll() is not None:
                 self.proc = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
@@ -489,6 +582,10 @@ class Eyes:
 class Memory:
     def __init__(self, path=None):
         self.path = path or STORE / "memory.json"
+        self.load()
+
+    def load(self):
+        """From the file: the panel and the other worker write it too."""
         try:
             self.data = json.loads(self.path.read_text())
         except (OSError, ValueError):
@@ -514,6 +611,7 @@ class Memory:
     def remember(self, fact):
         if SECRET.search(fact):
             raise Trouble("I don't keep passwords or codes.")
+        self.load()
         self.data["facts"] = ([f for f in self.data["facts"] if f.lower() != fact.lower()] + [fact])[-40:]
         self.save()
 
@@ -526,12 +624,14 @@ class Memory:
         return re.sub(r"[^\w]+", " ", clean(text).lower()).strip()
 
     def teach(self, phrase, meaning):
+        self.load()
         self.data["phrases"][self.key(phrase)] = meaning
         self.data["phrases"] = dict(list(self.data["phrases"].items())[-60:])
         self.save()
 
     def used(self, text):
         """What you asked for last, to offer it again."""
+        self.load()
         if not SECRET.search(text) and len(text) < 90:
             self.data["recent"] = [r for r in self.data["recent"] if self.key(r) != self.key(text)][-19:] + [text]
             self.save()
@@ -548,6 +648,7 @@ class Memory:
         """A finished task: what worked becomes an example, what you call wrong stops being one."""
         if SECRET.search(goal):
             return
+        self.load()
         old = [t for t in self.data["tasks"] if self.words(t["goal"]) != self.words(goal)]
         if good and steps:
             old.append({"goal": goal, "steps": steps[:STEPS], "moves": list(moves)[:STEPS]})
@@ -561,21 +662,25 @@ class Memory:
 
 
 # ------------------------------------------------------------------ the agent
-LINE = re.compile(r'^(\S+) (\S+) ("(?:[^"\\]|\\.)*")(?: \[([^\]]*)\])?(?: \(((?:"(?:[^"\\]|\\.)*" ?)+)\))?(?: (-?\d+),(-?\d+),(\d+),(\d+)| unmappable:\S+)?( unbound:\S+)?$')
-TEXTS = ("label", "text", "static", "heading", "paragraph", "status_bar", "section", "article", "caption", "notification", "alert")
-IDLE = {"clickAncestor", "showContextMenu", "clip", "doDefault"}
+FRAMES = {"window", "frame", "panel", "filler", "scroll_pane", "scroll_bar", "split_pane", "separator", "tool_bar", "menu_bar", "document_web", "document_frame",
+          "layered_pane", "viewport", "grouping", "redundant_object", "image", "icon", "unknown", "application", "landmark"}
+IDLE = {"clickAncestor", "click-ancestor", "showContextMenu", "clip", "doDefault"}
+USUAL = {"enabled", "focusable", "sensitive", "showing", "visible", "opaque", "selectable", "single_line"}
 
 
-def parse_elements(text):
-    """The compact listing of niri-computer-use as a list of dicts. can: something happens when it is pressed or written in."""
+def parse_elements(data):
+    """The listing of niri-computer-use (format json) as a list of dicts. can: something happens when it is pressed or written in."""
     found = []
-    for line in text.splitlines()[1:]:
-        hit = LINE.match(line)
-        if hit:
-            box = tuple(int(hit[i]) for i in (6, 7, 8, 9)) if hit[6] else None
-            acts = set(re.findall(r'"([^"]*)"', hit[5] or "")) - IDLE
-            found.append({"ref": hit[1], "role": hit[2], "name": json.loads(hit[3])[:90].strip(), "states": hit[4] or "", "box": box,
-                          "can": (bool(acts) or "editable" in (hit[4] or "")) and hit[1] != "-" and not hit[10]})
+    for e in data.get("elements") or ():
+        states, box = [str(x) for x in e.get("states") or ()], e.get("layout_box")
+        if "sensitive" not in states:
+            states.append("disabled")
+        ref = e.get("element_ref") if not e.get("unbound") else None      # two buttons with one name: only its place on the screen is sure
+        box = tuple(round(box[k]) for k in ("x", "y", "width", "height")) if box else None
+        name = re.sub(r"[\u200b-\u200f\u2060\ufeff\s]+", " ", str(e.get("name") or "")).strip()[:110]
+        acts = {str(x) for x in e.get("actions") or ()} - IDLE
+        found.append({"ref": ref, "role": str(e.get("role") or "thing"), "name": name, "states": ",".join(x for x in states if x not in USUAL), "box": box,
+                      "can": (bool(acts) or "editable" in states) and bool(ref or box)})
     return found
 
 
@@ -585,7 +690,7 @@ class Agent:
     def __init__(self, view, hand=None, mind=None, memory=None, run=None, apps=None, eyes=None):
         self.view, self.hand, self.mind, self.memory = view, hand or Hand(), mind or Mind(), memory or Memory()
         self.sh, self.list_apps, self.halt = run or self.shell, apps or (lambda: []), threading.Event()
-        self.eyes, self.read_all, self.panel, self.shot = eyes or Eyes(), False, (0, 0, 0, 0), None
+        self.eyes, self.read_all, self.panel, self.shot, self.away = eyes or Eyes(), False, (0, 0, 0, 0), None, False
         self.wrote = ""                               # the last thing it wrote: shown when it asks to send
 
     @staticmethod
@@ -629,11 +734,11 @@ class Agent:
             return f"{kind.capitalize()} {value if value in ('up', 'down') else value + '%'}."
         if kind == "search":
             site, words = value.split("\n", 1)
-            self.must("niri", "msg", "action", "spawn", "--", "xdg-open", SITES[site] + urllib.parse.quote_plus(words))
+            self.go_to(SITES[site] + urllib.parse.quote_plus(words))
             name = {"youtube": "YouTube", "github": "GitHub", "linkedin": "LinkedIn"}.get(site, site.capitalize())
             return f"Searching {name} for {words}."
         if kind == "url":
-            self.must("niri", "msg", "action", "spawn", "--", "xdg-open", value)
+            self.go_to(value)
             return f"Opening {value.split('://')[1]}."
         if kind in ("focus", "quit"):
             window = self.window(value)
@@ -657,6 +762,18 @@ class Agent:
         return {"mute": "Muted." if value == "1" else "Sound is on.", "screenshot": "Screenshot saved.", "lock": "Locked.", "media": "Done.",
                 "fullscreen": "Done.", "workspace": f"Workspace {value}.", "close": "Closed."}[kind]
 
+    def go_to(self, url):
+        self.must("niri", "msg", "action", "spawn", "--", "xdg-open", url)
+
+    def settle(self, most=4000):
+        """Waits until the screen has stopped changing, not longer than it needs."""
+        self.halt.wait(.15)
+        try:
+            self.hand.call("wait_for", most / 1000 + 6, until="screen_stable", timeout_ms=most)
+        except Trouble:
+            pass
+        self.check()
+
     def windows(self):
         try:
             return json.loads(subprocess.run(["niri", "msg", "-j", "windows"], capture_output=True, text=True, timeout=3).stdout)
@@ -672,27 +789,41 @@ class Agent:
 
     # ---- looking
     def look(self, goal=""):
-        state, _, _ = self.hand.call("desktop_state")
-        windows = [w for w in state.get("windows", []) if w.get("app_id") or w.get("title")]
-        here = next((w for w in windows if w["id"] == state.get("focused_window")), None)
+        for turn in range(6):
+            state, _, _ = self.hand.call("desktop_state")
+            windows = [w for w in state.get("windows", []) if w.get("app_id") or w.get("title")]
+            here = next((w for w in windows if w["id"] == state.get("focused_window")), None)
+            if here or not windows:
+                break
+            if turn == 3:                             # a panel or a closed dialog took the keyboard: back to the window it was in
+                self.hand.call("focus", window_id=max(windows, key=lambda w: (w.get("focus_timestamp") or {}).get("secs", 0) if isinstance(w.get("focus_timestamp"), dict) else w["id"])["id"])
+            self.halt.wait(.15)
         elements, texts = [], []
         if here:
-            for _ in range(2):
-                _, listing, _ = self.hand.call("elements", window_id=here["id"], limit=400, interactive_only=False)
-                if "built its tree just now" not in listing.split("\n", 1)[0]:
+            for _ in range(3):
+                listing, _, _ = self.hand.call("elements", window_id=here["id"], limit=500, interactive_only=False, format="json")
+                if not listing.get("building"):
                     break
-                self.halt.wait(1.1)                   # a browser starts describing its page only when asked
+                self.halt.wait(1.0)                   # a browser starts describing its page only when asked
             everything = parse_elements(listing)
             elements = [e for e in everything if e["can"] and (e["name"] or "editable" in e["states"]) and "disabled" not in e["states"]]
             names, texts = {e["name"] for e in elements}, []
             for e in everything:
-                if not e["can"] and e["name"] and e["role"] in TEXTS and e["name"] not in names:
+                if not e["can"] and len(e["name"]) > 1 and e["role"] not in FRAMES and e["name"] not in names:
                     names.add(e["name"])
                     texts.append(e["name"])
             if (len(elements) < 5 or self.read_all) and self.eyes.there():
                 elements += [e for e in self.see() if e["name"] not in names]
-            elements = self.nearest(goal, elements)
+            elements, texts = self.nearest(goal, elements), self.telling(goal, texts)
         return windows, here, elements, texts
+
+    def telling(self, goal, texts):
+        """The texts that help most with this task, in the order of the screen."""
+        if len(texts) <= WORDS:
+            return texts
+        want = self.memory.words(goal)
+        ranked = sorted(range(len(texts)), key=lambda i: (-len(want & self.memory.words(texts[i])), i))
+        return [texts[i] for i in sorted(ranked[:WORDS])]
 
     def see(self):
         """The text on the screen as things that can be clicked."""
@@ -718,6 +849,15 @@ class Agent:
 
     def press_seen(self, e):
         """A real click on text that was read from the screen."""
+        if "shot" not in e:                           # an element whose name is there twice: its place is what counts
+            shot = self.hand.call("screenshot", target="focused_output", max_width=1920)[0]
+            if not shot.get("screenshot_ref"):
+                return {"error": shot.get("error") or "no picture of the screen"}
+            (left, top), scale = self.origin(shot), shot.get("scale") or 1
+            x, y = round((e["box"][0] + e["box"][2] / 2 - left) * scale), round((e["box"][1] + e["box"][3] / 2 - top) * scale)
+            if not (0 <= x < shot.get("width", 1920) and 0 <= y < shot.get("height", 1080)):
+                return {"error": "it is outside the screen: scroll first"}
+            e = {**e, "at": (x, y), "shot": {**shot, "taken": time.monotonic()}}
         shot = e["shot"]
         if time.monotonic() - shot["taken"] > 45:     # screenshots are good for a minute
             fresh = next((s for s in self.see() if s["name"] == e["name"] and abs(s["box"][0] - e["box"][0]) + abs(s["box"][1] - e["box"][1]) < 12), None)
@@ -736,7 +876,7 @@ class Agent:
         lines += ["", "ELEMENTS of the window in front"]
         lines += [f"{i}. {e['role']} \"{e['name']}\"{' [' + e['states'] + ']' if e['states'] else ''}" for i, e in enumerate(elements, 1)]
         if not elements:
-            lines.append("(none are readable: use key and type)")
+            lines.append("(none are readable: use key and type)" if here else "(no window is open yet: use open_site, search_web or open_app)")
         if texts:
             lines += ["", "TEXT in the window in front"] + [f"- {t}" for t in list(texts)[:WORDS]]
         return "\n".join(lines)
@@ -757,6 +897,7 @@ class Agent:
     def run(self, request):
         """Does the request and returns one sentence for the user."""
         self.halt.clear()
+        self.trail = []
         request = self.memory.meant(" ".join(request.split()))
         plan = loop(request)
         return self.rounds(**plan) if plan else self.once(request)
@@ -833,6 +974,7 @@ class Agent:
     def think(self, goal, patient=False):
         self.read_all, ways = False, 0
         done, steps, doubts, same, self.wrote = [], [], 0, {}, ""
+        self.trail = done
         examples, moves = self.memory.like(goal), []
         for move in self.memory.same(goal) or ():
             self.check()
@@ -941,6 +1083,8 @@ class Agent:
         expect = {"window_id": here["id"]} if here else "none"
 
         def result(line, data):
+            if self.away and (data.get("observed") == "interrupted" or "focus_mismatch" in str(data.get("error"))):
+                raise NeedsScreen("you came back")    # your keyboard is yours: it waits until you are away again
             if "error" in data:
                 return line, f"failed: {str(data['error'])[:120]}"
             return line, ("no visible effect" if data.get("effect") == "none_seen" and not data.get("changes") else "")
@@ -958,14 +1102,24 @@ class Agent:
             self.view.say(f"Opening {a.get('app') or text}")
             try:
                 self.open_app(str(a.get("app") or text))
+            except NeedsScreen:
+                raise
             except Trouble as error:
                 return f"open {a.get('app')}", str(error)
-            self.halt.wait(2.0)
+            self.settle(5000)
             return f"open {a.get('app') or text}", ""
         if action == "search_web":
             self.view.say(self.do("search", "google\n" + text))
-            self.halt.wait(2.5)
+            self.settle(6000)
             return f"searched the web for {text}", ""
+        if action == "open_site":
+            url = text if "://" in text else "https://" + text
+            if not re.fullmatch(r"https?://[^\s/]+\.[a-z]{2,}(?:[:/?#]\S*)?", url, re.I):
+                return f"open {text[:60]}", "that is not a web address: use search_web"
+            self.view.say(f"Opening {url.split('://')[1][:50]}")
+            self.go_to(url)
+            self.settle(8000)
+            return f"open {url}", ""
         if action == "focus_window":
             if not 1 <= index <= len(windows):
                 return f"focus window {index}", "there is no such window"
@@ -989,26 +1143,34 @@ class Agent:
             self.check()
             self.view.say(f"Writing in {e['name'] or 'the field'}" if action == "write" else f"Pressing {e['name']}")
             self.view.tap()
-            if e["ref"] is None:                      # text that was read, not named by the app
+
+            def by_hand():
+                """With the pointer, and the keyboard if there is something to write."""
                 data = self.press_seen(e)
                 if action == "write" and "error" not in data:
                     self.wrote = text
                     self.halt.wait(.15)
                     self.hand.call("key", keys=["ctrl+a"], expect=expect)
                     data = self.hand.call("type_text", text=text[:1000], expect=expect)[0]
+                return data
+            if e["ref"] is None:                      # text that was read, not named by the app
+                data = by_hand()
                 line, note = result(line, data)
-                return self.enter_after(a, line, note, windows, here, elements, goal) if action == "write" else (line, note)
+                if action == "write":
+                    return self.enter_after(a, line, note, windows, here, elements, goal)
+                self.settle(3000)
+                return line, note
             if action == "write":
                 self.wrote = text
-                line, note = result(line, self.hand.call("set_element_text", element=e["ref"], text=text, expect=expect)[0])
-                return (line, note + ". Click it, then type") if note.startswith("failed") else self.enter_after(a, line, note, windows, here, elements, goal)
-            data = self.hand.call("activate_element", element=e["ref"], expect=expect, element_changes=True)[0]
+                data = self.hand.call("set_element_text", element=e["ref"], text=text, expect=expect)[0]
+                if "error" in data and "secret_field" not in str(data["error"]) and e["box"]:      # fields of web pages often want real keys
+                    data = by_hand()
+                line, note = result(line, data)
+                return self.enter_after(a, line, note, windows, here, elements, goal)
+            data = self.hand.call("activate_element", element=e["ref"], expect=expect)[0]
             if "error" in data and e["box"]:          # some buttons only react to a real click
-                shot = self.hand.call("screenshot", target="focused_output")[0]
-                if shot.get("screenshot_ref"):
-                    self.view.ghost(True)             # my own panel must not catch the click
-                    data = self.hand.call("click", screenshot_ref=shot["screenshot_ref"], element=e["ref"])[0]
-                    self.view.ghost(False)
+                data = by_hand()
+            self.settle(3000)
             return result(line, data)
         if action == "click_at":
             shot, x, y = getattr(self, "shot", None) or {}, a.get("x"), a.get("y")
@@ -1051,6 +1213,8 @@ class Agent:
         if not a.get("enter") or note.startswith("failed"):
             return line, note
         _, note = self.act("key", {"keys": "Return"}, windows, here, elements, goal)      # asks first in a chat
+        if not note:
+            self.settle(5000)
         return line + " and press Enter", note
 
     @staticmethod
@@ -1064,37 +1228,99 @@ class Agent:
             self.memory.learn(self.last[0], [], False)
 
 
+class DeskAgent(Agent):
+    """The same agent on the desk: a second niri without a monitor. Everything goes through the hand's own gate; it has no other way there."""
+    PLAIN = ("app", "url", "search", "type", "keys", "scroll", "volume", "brightness", "mute", "media", "sum", "remember", "teach", "read", "focus")
+
+    def possible(self, kind, value):
+        return kind in self.PLAIN and super().possible(kind, value)
+
+    def windows(self):
+        return self.hand.call("desktop_state")[0].get("windows", [])
+
+    def once(self, request, patient=False):
+        self.hand.take()
+        return super().once(BEHIND.sub(" ", request).strip(" ,") or request, patient)
+
+    def start_app(self, name, called):
+        data = self.hand.call("launch", 15, preset=name, reuse=True)[0]
+        if "error" in data:
+            raise (Trouble if "unknown_preset" in str(data["error"]) else NeedsScreen)(f"{called} can't start in the background ({str(data['error'])[:80]}).")
+        if data.get("observed") in ("none", "timeout"):      # it handed over to the one that is already open on your screen
+            raise NeedsScreen(f"{called} did not open in the background. It probably runs on your screen already.")
+
+    def open_app(self, name):
+        found = best_app(name, self.list_apps())
+        if not found:
+            raise Trouble(f"I can't find an app called {name}.")
+        browser = any(b in f"{found[0]} {found[1]}".lower() for b in BROWSERS)
+        self.start_app("browser" if browser else found[0].removesuffix(".desktop"), found[1])
+        return f"Opening {found[1]}."
+
+    def go_to(self, url):
+        self.start_app("browser", "The browser")
+        for _ in range(20):
+            state = self.hand.call("desktop_state")[0]
+            here = next((w for w in state.get("windows", []) if w["id"] == state.get("focused_window")), {})
+            if any(b in str(here.get("app_id")).lower() for b in BROWSERS):
+                break
+            self.halt.wait(.2)
+            self.check()
+        expect = {"window_id": here["id"]} if here else "none"
+        self.hand.call("key", keys=["ctrl+l"], expect=expect)
+        data = self.hand.call("type_text", text=url[:1000], submit=True, expect=expect)[0]
+        if "error" in data:
+            raise Trouble(f"I could not open the page ({str(data['error'])[:80]}).")
+
+    def address(self):
+        """The page it ended on, so that you can open it yourself."""
+        try:
+            state = self.hand.call("desktop_state")[0]
+            here = next((w for w in state.get("windows", []) if w["id"] == state.get("focused_window")), {})
+            if not any(b in str(here.get("app_id")).lower() for b in BROWSERS):
+                return ""
+            self.hand.call("key", keys=["ctrl+l", "ctrl+c", "Escape"], expect={"window_id": here["id"]})
+            text = str(self.hand.call("clipboard_read")[0].get("text") or "").strip()
+            return text if re.fullmatch(r"https?://\S{4,900}", text) else ""
+        except (Trouble, Stopped):
+            return ""
+
+
 # ------------------------------------------------------------------ the line to the panel
+OUT = threading.Lock()
+
+
+def tell(**what):
+    with OUT:
+        print(json.dumps(what), flush=True)
+
+
 class Line:
-    """The view of the agent, over stdout: one JSON per line. Answers come back through serve()."""
+    """The view of the agent on your screen, over stdout: one JSON per line. Answers come back through serve()."""
 
     def __init__(self):
-        self.lock, self.answer = threading.Lock(), [threading.Event(), None]
-
-    def tell(self, **what):
-        with self.lock:
-            print(json.dumps(what), flush=True)
+        self.answer = [threading.Event(), None]
 
     def say(self, text):
-        self.tell(say=text)
+        tell(say=text)
 
     def round(self, n, times):
-        self.tell(round=n, times=times)
+        tell(round=n, times=times)
 
     def hand(self, x, y, w=0, h=0):
-        self.tell(hand=[x, y, w, h])
+        tell(hand=[x, y, w, h])
         time.sleep(.26)                               # you see where it goes before it presses
 
     def tap(self):
-        self.tell(tap=True)
+        tell(tap=True)
 
     def ghost(self, on):
-        self.tell(ghost=on)
-        time.sleep(.08)
+        tell(ghost=on)
+        time.sleep(.06)
 
     def question(self, text, choice):
         self.answer = slot = [threading.Event(), None]
-        self.tell(question=text, choice=choice)
+        tell(question=text, choice=choice)
         slot[0].wait()
         return slot[1]
 
@@ -1105,57 +1331,296 @@ class Line:
         answer = self.question(text, False)
         return answer if isinstance(answer, str) else ""
 
+    def reply(self, value):
+        self.answer[1] = value
+        self.answer[0].set()
+
+
+class JobLine(Line):
+    """The view of a job in the background: a line in the panel, and a notification when it needs you."""
+    job = 0
+
+    def say(self, text):
+        tell(job=self.job, state="running", step=text)
+
+    def round(self, n, times):
+        self.say(f"Round {n}" + (f" of {times}" if times else ""))
+
+    def hand(self, *_):
+        pass
+    tap = ghost = hand
+
+    def question(self, text, choice):
+        self.answer = slot = [threading.Event(), None]
+        tell(job=self.job, state="asks", question=text, choice=choice)
+        slot[0].wait()
+        if slot[1] is not None:
+            self.say("Going on")
+        return slot[1]
+
+
+class Jobs:
+    """What it does in the background, one after the other. A job that needs your screen waits until you say now, or are away."""
+    REST = 600                                        # seconds without work after which the desk is closed and its memory is free
+
+    def __init__(self, desk, screen, control):
+        self.desk, self.screen, self.control = desk, screen, control      # two agents; control(letter): the helper
+        self.next, self.todo, self.waiting, self.now, self.away = 0, queue.Queue(), {}, None, False
+        self.ready = set()                            # waiting jobs you said yes to: "when I'm away"
+        self.busy = threading.Lock()                  # your screen: one worker at a time
+        threading.Thread(target=self.work, daemon=True).start()
+
+    def add(self, text):
+        self.next += 1
+        tell(job=self.next, state="queued", text=text)
+        self.todo.put((self.next, text))
+        return self.next
+
+    def work(self):
+        up = False
+        while True:
+            try:
+                job, text = self.todo.get(timeout=self.REST if up else None)
+            except queue.Empty:
+                self.desk.hand.release()
+                self.control(b"x")
+                up = False
+                continue
+            if job < 0:
+                continue
+            self.now, self.desk.view.job = job, job
+            self.desk.halt.clear()
+            tell(job=job, state="running", text=text, step="Getting ready")
+            try:
+                self.control(b"u")
+                up = True
+            except Trouble as why:
+                self.wait_for_you(job, text, f"The background desk did not start ({why}).")
+                continue
+            self.run(self.desk, job, text)
+            self.now = None
+
+    def run(self, agent, job, text):
+        agent.last, agent.memory = None, Memory()
+        said, state, began = "", "done", time.monotonic()
+        try:
+            said = agent.run(text)
+            agent.memory.used(text)
+        except NeedsScreen as why:
+            if agent.away:                            # interrupted by your hands: it goes on when you are away again
+                self.ready.add(job)
+            self.wait_for_you(job, text, str(why))
+            return
+        except Stopped as why:
+            said, state = str(why), "stopped"
+        except Trouble as why:
+            said, state = str(why), "failed"
+        except Exception as why:  # noqa: BLE001 — a job must never take the others with it
+            said, state = f"Something went wrong ({type(why).__name__}).", "failed"
+            log(why)
+        note(text, "desk" if agent is self.desk else "screen", state, said, getattr(agent, "trail", []), time.monotonic() - began)
+        tell(job=job, state=state, text=text, said=said, learned=bool(state == "done" and agent.last),
+             url=agent.address() if state == "done" and agent is self.desk else "")
+
+    def wait_for_you(self, job, text, why):
+        self.now, self.waiting[job] = None, text
+        tell(job=job, state="waits", text=text, why=why, later=job in self.ready)
+
+    def later(self, job):
+        """"When I'm away". The permission for your screen is asked now, while you are here to give it."""
+        try:
+            self.screen.hand.take()
+        except (Trouble, Stopped) as why:
+            tell(job=job, state="waits", text=self.waiting.get(job, ""), why=str(why))
+            return
+        self.ready.add(job)
+        tell(job=job, state="waits", text=self.waiting.get(job, ""), why="It starts when you have not touched anything for a minute.", later=True)
+
+    def set_away(self, away):
+        self.away = away
+        for job in sorted(self.ready) if away else ():
+            self.take_screen(job)
+
+    def take_screen(self, job, asked=False):
+        """On your own screen: because you said now, or because you are away. asked: you are there and allowed it."""
+        text = self.waiting.pop(job, None)
+        if text is None:
+            return
+
+        def go():
+            with self.busy:
+                if not asked and not self.away:       # you came back while it waited for its turn
+                    self.waiting[job] = text
+                    return
+                self.ready.discard(job)
+                tell(job=job, state="running", text=text, step="On your screen", screen=True)
+                self.screen.away, before = not asked, self.screen.view
+                self.screen.view = Borrowed(before, job)
+                try:
+                    self.run(self.screen, job, text)
+                finally:
+                    self.screen.view, self.screen.away = before, False
+                    tell(mine=False)
+        tell(mine=True)
+        threading.Thread(target=go, daemon=True).start()
+
+    def stop(self, job):
+        if job in self.waiting:
+            self.ready.discard(job)
+            text = self.waiting.pop(job)
+            tell(job=job, state="stopped", text=text, said="Stopped.")
+        elif job == self.now:
+            self.desk.halt.set()
+            self.desk.view.reply(None)
+        else:
+            kept = []
+            while not self.todo.empty():
+                kept.append(self.todo.get())
+            for item in kept:
+                if item[0] == job:
+                    tell(job=job, state="stopped", text=item[1], said="Stopped.")
+                else:
+                    self.todo.put(item)
+            if isinstance(self.screen.view, Borrowed) and self.screen.view.job == job:
+                self.screen.halt.set()
+                self.screen.view.reply(None)
+
+    def peek(self):
+        """A small live picture of the desk for the panel."""
+        if self.now and self.desk.hand.held:
+            try:
+                shot, _, picture = self.desk.hand.call("screenshot", 6, target="focused_output", max_width=720)
+                if picture:
+                    tell(peek=picture, kind=shot.get("mime_type", "image/jpeg"))
+            except (Trouble, Stopped):
+                pass
+
+
+class Borrowed(JobLine):
+    """A background job on your screen: its words go to the job, its hand is the one you see."""
+
+    def __init__(self, line, job):
+        super().__init__()
+        self.job, self.hand, self.tap, self.ghost = job, line.hand, line.tap, line.ghost
+
+
+def log(why):
+    print(time.strftime("%F %T"), "brain:", type(why).__name__, why, file=sys.stderr, flush=True)
+    for part in traceback.extract_tb(why.__traceback__)[-3:]:
+        print("   ", part.name, part.lineno, file=sys.stderr, flush=True)
+
+
+def note(text, where, state, said, trail, seconds):
+    """The last 60 tasks step by step, in your folder only: to see what went wrong."""
+    if SECRET.search(text):
+        return
+    path = STORE / "history.jsonl"
+    try:
+        old = path.read_text().splitlines()[-59:]
+    except OSError:
+        old = []
+    old.append(json.dumps({"when": time.strftime("%F %T"), "task": text, "where": where, "state": state, "said": said, "steps": trail[-40:], "seconds": round(seconds, 1)},
+                          ensure_ascii=False))
+    try:
+        path.write_text("\n".join(old) + "\n")
+        path.chmod(0o600)
+    except OSError:
+        pass
+
 
 def serve():
-    start, boxed = helper([SERVER, "serve"]), box()      # the helper first: this process is still small and has one thread
-    view, apps = Line(), []
-    agent = Agent(view, hand=Hand(start), apps=lambda: apps)
-    view.tell(ready=True, boxed=boxed)
+    control, boxed = helper(), box()                  # the helper first: this process is still small and has one thread
+    view, apps, mind, eyes = Line(), [], Mind(), Eyes()
+    agent = Agent(view, hand=Hand(lambda: control(b"s")), mind=mind, apps=lambda: apps, eyes=eyes)
+    agent.hand.on_ask = lambda: tell(allow=True)
+    desk = DeskAgent(JobLine(), hand=Hand(lambda: control(b"d")), mind=mind, apps=lambda: apps, eyes=eyes)
+    jobs, rest = Jobs(desk, agent, control), None
+    tell(ready=True, boxed=boxed)
 
     def work(text):
-        agent.last = None
-        agent.memory = Memory()                       # the panel may have changed it
-        try:
-            said, good = agent.run(text), True
-            agent.memory.used(text)
-        except Stopped as why:
-            said, good = str(why), None
-        except Trouble as why:
-            said, good = str(why), False
-        except Exception as why:  # noqa: BLE001 — whatever it is, you get the panel back
-            said, good = f"Something went wrong ({type(why).__name__}).", False
-            print(time.strftime("%F %T"), "brain:", type(why).__name__, why, file=sys.stderr, flush=True)
-        view.tell(done=said, good=good, learned=bool(good and agent.last), goal=text)
+        with jobs.busy:
+            agent.last, agent.memory, began = None, Memory(), time.monotonic()      # the panel may have changed the file
+            try:
+                said, good = agent.run(text), True
+                agent.memory.used(text)
+            except Stopped as why:
+                said, good = str(why), None
+            except Trouble as why:
+                said, good = str(why), False
+            except Exception as why:  # noqa: BLE001 — whatever it is, you get the panel back
+                said, good = f"Something went wrong ({type(why).__name__}).", False
+                log(why)
+            note(text, "screen", {True: "done", None: "stopped"}.get(good, "failed"), said, getattr(agent, "trail", []), time.monotonic() - began)
+        tell(done=said, good=good, learned=bool(good and agent.last), goal=text)
 
     def warm():
-        agent.mind.warm()
-        view.tell(model=agent.mind.name)
+        mind.warm()
+        tell(model=mind.name)
+
+    def new(text):
+        meant = Memory().meant(" ".join(text.split()))
+        if place(meant, agent.windows(), apps) == "desk":
+            first = jobs.now is None and jobs.todo.empty()
+            jobs.add(meant)
+            tell(done="On it, in the background. Keep working." if first else "Noted. It starts when the task before it is done.", good=True, learned=False, goal=text)
+        elif jobs.busy.locked():
+            tell(done="A task is using your screen right now. Try again in a moment.", good=False, learned=False, goal=text)
+        else:
+            work(text)
+
+    def start(what, *args):
+        thread = threading.Thread(target=what, args=args, daemon=True)
+        thread.start()
+        return thread
     worker = None
     for text in sys.stdin:
         order = json.loads(text)
-        busy = worker is not None and worker.is_alive()
+        busy, job = worker is not None and worker.is_alive(), order.get("job")
         if "apps" in order:
             apps[:] = [tuple(a) for a in order["apps"]]
         elif "panel" in order:
             agent.panel = tuple(order["panel"])
         elif "run" in order and not busy:
-            worker = threading.Thread(target=work, args=(order["run"],), daemon=True)
-            worker.start()
+            if rest:
+                rest.cancel()
+            worker = start(new, order["run"])
         elif "answer" in order:
-            view.answer[1] = order["answer"]
-            view.answer[0].set()
+            (agent.view if not job or isinstance(agent.view, Borrowed) and agent.view.job == job else desk.view).reply(order["answer"])
+        elif "halt" in order and job:
+            jobs.stop(job)
         elif "halt" in order:
             agent.halt.set()
-            view.answer[0].set()
+            view.reply(None)
+        elif "now" in order:
+            jobs.take_screen(order["now"], asked=True)
+        elif "later" in order:
+            start(jobs.later, order["later"])
+        elif "away" in order:
+            jobs.set_away(order["away"])
+        elif "peek" in order:
+            start(jobs.peek)
+        elif "close_desk" in order:                   # you are going to sign in: the browser profile can be open only once
+            desk.hand.release()
+            start(control, b"x")
         elif "warm" in order:
-            threading.Thread(target=warm, daemon=True).start()
+            start(warm)
         elif "wrong" in order:
-            agent.memory = Memory()
-            agent.wrong()
-        elif "release" in order and not busy:
-            agent.hand.release()
+            for one in (agent, desk):
+                if getattr(one, "last", None) and one.last[0] == order.get("goal", one.last[0]):
+                    one.memory = Memory()
+                    one.wrong()
+        elif "release" in order and not busy:         # it keeps your permission for ten minutes: one Allow, not one per command
+            if rest:
+                rest.cancel()
+            rest = threading.Timer(600, lambda: jobs.busy.locked() or jobs.ready or agent.hand.release())
+            rest.daemon = True
+            rest.start()
     agent.hand.release()
+    desk.hand.release()
+    if desk.hand.next:
+        control(b"x")
     return 0
+
 
 # ------------------------------------------------------------------ the exam
 def screen(app, *lines, texts=()):
@@ -1277,7 +1742,59 @@ def lighten(source="qwen3.5:4b", name="s10-hand"):
     mind.post("/api/create", body, 300)
 
 
+def desk_policy(ask):
+    """The rules for the desk, next to yours: your blocked apps, a browser profile of its own, and whether it asks there."""
+    import tomllib
+    try:
+        yours = tomllib.loads((HOME / ".config/niri-computer-use/policy.toml").read_text())
+    except (OSError, ValueError):
+        yours = {}
+    argv = ["brave", f"--user-data-dir={STORE / 'browser'}", "--password-store=basic", "--ozone-platform=wayland", "--no-first-run",
+            "--no-default-browser-check", "--force-renderer-accessibility", "about:blank"]
+    lines = ["# written by s10-hand-setup: only for the desk of the hand (niri-computer-use desk). Yours is in ~/.config/niri-computer-use.",
+             f"deny_input_app_ids = {json.dumps(yours.get('deny_input_app_ids', []))}", "launch_desktop_entries = true",
+             f"confirm_lease = {'true' if ask else 'false'}", "notify_on_lease = false", "", "[[preset]]", 'name = "browser"',
+             f"argv = {json.dumps(argv)}", 'app_id = "brave-browser"', ""]
+    path = STORE / "desk/niri-computer-use/policy.toml"
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    (STORE / "browser").mkdir(exist_ok=True, mode=0o700)
+    path.write_text("\n".join(lines))
+
+
+def tune():
+    """Is it faster with the whole model on the graphics card than with what Ollama chooses? Measured, not guessed."""
+    page = Agent.describe(*screen("brave", *MAIL))
+
+    def timed(options):
+        mind = Mind()
+        mind.tuned = dict(options)
+        mind.warm()
+        mind.ask(RULES, page + "\n\nTASK: write a new mail", SCHEMA)
+        began = time.monotonic()
+        for goal in ("reply to this mail", "open my sent mails", "find the mail from the bank"):
+            mind.ask(RULES, page + f"\n\nTASK: {goal}", SCHEMA)
+        return (time.monotonic() - began) / 3 if mind.tuned == options else 1e9
+    (STORE / "tuned.json").unlink(missing_ok=True)
+    plain, times = timed({}), {}
+    try:
+        times[99] = timed({"num_gpu": 99})
+    except Trouble:
+        times[99] = 1e9
+    if times[99] < plain * .93:
+        (STORE / "tuned.json").write_text(json.dumps({"num_gpu": 99}))
+        return plain, times[99]
+    Mind().warm()
+    return plain, plain
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--desk-policy"]:
+        desk_policy(sys.argv[2:3] == ["ask"])
+        sys.exit(0)
+    if sys.argv[1:2] == ["--tune"]:
+        before, after = tune()
+        print(f"{before:.1f} {after:.1f}")
+        sys.exit(0)
     if sys.argv[1:2] == ["--lighten"]:
         try:
             lighten()

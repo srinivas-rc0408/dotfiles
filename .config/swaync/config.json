@@ -33,9 +33,20 @@
   "text-empty": "You're all caught up",
   "script-fail-notify": true,
   "notification-visibility": {
+    "long-lists": {
+      "state": "ignored",
+      "body": "(?:[^\\n]*\\n){5}"
+    },
     "screenshots": {
       "state": "transient",
       "app-name": "niri"
+    }
+  },
+  "scripts": {
+    "long-lists": {
+      "exec": "$HOME/.local/bin/s10-notify-short",
+      "run-on": "receive",
+      "body": "(?:[^\\n]*\\n){5}"
     }
   },
   "widgets": [

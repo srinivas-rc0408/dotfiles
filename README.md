@@ -12,7 +12,8 @@ A minimal black and white glass desktop on Arch Linux, tuned for an ASUS TUF F15
 | Terminal | Ghostty + fish + starship + fastfetch |
 | Notifications | swaync |
 | Volume and brightness slider | `s10-osd` (drag, scroll, click to mute) |
-| The hand: say it or type it (`Win+H`) | `s10-hand`, `s10-hand-brain`, `s10-hand-ear`, `s10-hand-setup` |
+| The hand: say it or type it (`Win+H`) | `s10-hand`, `s10-hand-brain`, `s10-hand-ear`, `s10-hand-see`, `s10-hand-setup` |
+| Long notifications (60 new mails) cut to three lines | `s10-notify-short`, swaync `config.json` |
 | Lock screen | s10-lock (GTK4, animated) with hyprlock as automatic fallback |
 | Power menu | rofi (s10-power) |
 | Cursor | S10-Pointer (custom, drawn from scratch) |
@@ -134,6 +135,10 @@ the screen, and `niri-computer-use` presses them. You see the hand go there firs
 
 - **Private**: speech and thinking run on the laptop. A kernel lock-box (Landlock) shuts the parts that think and hear out of Documents, Downloads and
   the internet; it can only talk to the model on port 11434. What the opened apps do online is up to them.
+- **It works beside you**: a task that needs thinking runs on a desk of its own, a second niri without a monitor
+  (`niri-computer-use desk`), with its own browser profile. The panel shows it live. You keep your windows, mouse and keyboard, and
+  can give it more tasks: they queue. When it needs your own screen (an app that runs only once) it asks: now, or when you are away.
+  Sign in once with gear, "Sign in to websites". Say "in the background" or "on my screen" to choose yourself.
 - **It sees**: buttons by the names the app gives them, and where an app gives none (Telegram, games, pictures) `s10-hand-see` reads
   the text on the screen. "What is on my screen?" or "summarise this page" answers in words.
 - **It keeps going**: "press refresh 3 times", "check my mail every 5 minutes until Asha answers", "keep looking for a phone under
@@ -143,6 +148,7 @@ the screen, and `niri-computer-use` presses them. You see the hand go there firs
 - **It learns**: ask the same again and it repeats what worked, without the AI choosing the steps. "That was wrong" removes a task and
   asks what you wanted instead. "Remember that ..." adds a fact; "when I say study mode, open code and set volume to 20" makes a command.
   Your standing instructions are behind the gear. All of it is in `~/.local/share/s10-hand`, as plain files.
+- What it did, step by step, is in `history.jsonl` there (the last 60 tasks).
 - `s10-hand-setup` installs the speech model and lets every installed model do an exam; the best one is used.
   `s10-hand-setup --exam qwen3.5:4b` tries one more. Names it hears wrong go into `my-words.txt`, one per line.
 

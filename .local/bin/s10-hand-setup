@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # s10-hand-setup — installs what the hand (Win+H) needs, once. Safe to run again: it does only what is missing.
-#   s10-hand-setup             ears, the choice of the model, a check
+#   s10-hand-setup             ears, eyes, the model, the background desk, a check
 #   s10-hand-setup --exam      let every installed Ollama model do the hand's exam, and use the best
 #   s10-hand-setup --exam X    try one more: X is a name for "ollama pull", for example qwen3.5:4b or hf.co/user/model
 # The internet is used here, for the downloads, and never by the hand itself.
@@ -35,7 +35,9 @@ exam() {
   one=$(printf '%s\n' "$results" | awk 'NR==1{print $3}')
   printf '%s\n' "$one" >"$STORE/model"
   ok "the hand now thinks with $one"
-  ollama run "$one" "" >/dev/null 2>&1 || true
+  if speeds=$(/usr/bin/python3 "$BIN/s10-hand-brain" --tune 2>/dev/null); then
+    printf '  speed: %s s per answer, now %s s\n' "${speeds% *}" "${speeds#* }"
+  fi
   ollama ps | awk 'NR==2 {for (i=1; i<=NF; i++) if ($i ~ /PU/) print "  it runs on: " $(i-1), $i}'
 }
 
@@ -121,8 +123,32 @@ if ! models | grep -q '^qwen3.5:4b' && ask "Also download qwen3.5:4b (3.4 GB)? I
 fi
 exam
 
-say "5. Start"
+say "5. The background desk (it works there while you work here)"
+missing=""
+command -v cage >/dev/null || missing="cage"
+[ -e /usr/lib/at-spi2-registryd ] || [ -e /usr/lib/at-spi2-core/at-spi2-registryd ] || missing="$missing at-spi2-core"
+if [ -n "$missing" ]; then
+  # shellcheck disable=SC2086
+  sudo pacman -S --needed $missing || echo "  not installed: tasks will ask for your screen instead"
+fi
+policy="$STORE/desk/niri-computer-use/policy.toml"
+if [ ! -e "$policy" ]; then
+  echo "  You chose that an AI asks you (Allow) before it takes the desktop. On the background desk it cannot reach your windows."
+  if ask "Let it start there without asking? Your own screen still asks."; then rule=; else rule=ask; fi
+  /usr/bin/python3 "$BIN/s10-hand-brain" --desk-policy $rule
+fi
+"$BIN/niri-computer-use" desk stop hand >/dev/null 2>&1 || true
+if why=$("$BIN/niri-computer-use" desk start hand 2>&1 >/dev/null); then
+  ok "the desk works"
+  "$BIN/niri-computer-use" desk stop hand >/dev/null 2>&1 || true
+else
+  echo "  ✗ the desk does not start. Tasks will ask for your screen instead. Send me this:"
+  printf '%s\n' "$why" | tail -4 | sed 's/^/    /'
+fi
+
+say "6. Start"
 pkill -f "^/usr/bin/python3 .*/s10-hand( --warm)?$" 2>/dev/null || true
 /usr/bin/python3 "$BIN/s10-hand" --check || die "see above"
 setsid -f /usr/bin/python3 "$BIN/s10-hand" --warm >/dev/null 2>&1
 say "Ready. Press Win+H and talk, or type."
+echo "  One thing for tasks on websites: gear, then \"Sign in to websites\". Once."

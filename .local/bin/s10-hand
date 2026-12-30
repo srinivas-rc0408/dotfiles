@@ -21,6 +21,7 @@ from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 from types import SimpleNamespace
+from base64 import b64decode
 
 
 def load(name):
@@ -47,7 +48,7 @@ import gi  # noqa: E402
 gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
 gi.require_version("GtkLayerShell", "0.1")
-from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell as Layer, Pango  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, GtkLayerShell as Layer, Pango  # noqa: E402
 
 kit = load("s10-panels")
 WIDTH, FACE, KEPT = 560, 64, 5                       # KEPT: lines of the log on screen
@@ -62,12 +63,17 @@ CSS = b"""
 .hand label.new { color: #ececf0; }
 .hand label.asks { font-size: 15px; font-weight: 600; }
 .hand textview, .hand textview text { background-color: transparent; color: #ececf0; caret-color: #ffffff; font: 500 13px "Inter", sans-serif; }
+.hand .paper entry { font: 500 13px "Inter", sans-serif; min-height: 22px; padding: 0; }
 .hand .paper { background-color: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.10); border-radius: 14px; padding: 10px 12px; }
 .hand button.live { background-color: rgba(255,255,255,.26); box-shadow: 0 0 0 2px rgba(255,255,255,.75); }
 .hand button.chip { background-color: rgba(255,255,255,.055); padding: 6px 12px; border-radius: 99px; }
 .hand button.chip label { font-weight: 500; color: #b9b9c4; }
 .hand button.chip:hover { background-color: rgba(255,255,255,.14); }
 .hand button.chip:hover label { color: #ffffff; }
+.hand .job { background-color: rgba(255,255,255,.045); border: 1px solid rgba(255,255,255,.07); border-radius: 18px; padding: 11px 12px; }
+.hand label.task { font-size: 13.5px; font-weight: 600; }
+.hand label.step { font-size: 12.5px; color: #9a9aa6; }
+.hand .job button { padding: 5px 11px; min-height: 22px; }
 .hand button.hear { min-width: 40px; min-height: 40px; padding: 0; border-radius: 20px; }
 """
 
@@ -324,6 +330,165 @@ class Pointer:
         cr.fill()
 
 
+# ------------------------------------------------------------------ work in the background
+class View(kit.Canvas):
+    """What it is doing on its own screen, live. A click makes it large."""
+    SMALL, LARGE = (176, 99), (WIDTH - 84, (WIDTH - 84) * 9 // 16)
+
+    def __init__(self):
+        super().__init__(*self.SMALL)
+        self.size, self.picture, self.old, self.mix, self.t = self.SMALL, None, None, 1., 0.
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        self.connect("button-press-event", self.grow)
+        self.set_valign(Gtk.Align.START)
+
+    def grow(self, *_):
+        self.size = self.LARGE if self.size == self.SMALL else self.SMALL
+        self.set_size_request(*self.size)
+        self.get_parent().get_parent().set_orientation(Gtk.Orientation.VERTICAL if self.size == self.LARGE else Gtk.Orientation.HORIZONTAL)
+        return True
+
+    def show_picture(self, data):
+        loader = GdkPixbuf.PixbufLoader()
+        try:
+            loader.write(b64decode(data))
+            loader.close()
+        except GLib.Error:
+            return
+        self.old, self.picture, self.mix = self.picture, loader.get_pixbuf(), 0.
+        self.wake()
+
+    def step(self, dt):
+        self.t += dt
+        self.mix = follow(self.mix, 1., dt, 9)
+        return self.mix < 1 or self.picture is None
+
+    def paint(self, cr):
+        w, h = self.size
+        cr.new_path()
+        for x, y, turn in ((w - 11, 11, -.5), (w - 11, h - 11, 0), (11, h - 11, .5), (11, 11, 1)):
+            cr.arc(x, y, 11, turn * math.pi, (turn + .5) * math.pi)
+        cr.close_path()
+        cr.clip_preserve()
+        cr.set_source_rgb(.035, .035, .045)
+        cr.paint()
+        for picture, alpha in ((self.old, 1.), (self.picture, self.mix)):
+            if picture:
+                cr.save()
+                cr.scale(w / picture.get_width(), h / picture.get_height())
+                Gdk.cairo_set_source_pixbuf(cr, picture, 0, 0)
+                cr.paint_with_alpha(alpha)
+                cr.restore()
+        if not self.picture:                           # it is still opening: three dots that breathe
+            for i in range(3):
+                cr.save()
+                cr.new_path()
+                cr.arc(w / 2 + (i - 1) * 12, h / 2, 2.6, 0, 2 * math.pi)
+                cr.set_source_rgba(1, 1, 1, .25 + .45 * max(0, math.sin(self.t * 4 - i * .8)))
+                cr.fill()
+                cr.restore()
+        cr.new_path()
+        kit.rounded(cr, .5, .5, w - 1, h - 1, 10.5)
+        cr.set_source_rgba(1, 1, 1, .14)
+        cr.set_line_width(1)
+        cr.stroke()
+
+
+class Job(Gtk.Box):
+    """One task in the background: what it does, and the buttons that make sense now."""
+    ENDED = ("done", "failed", "stopped")
+
+    def __init__(self, number, text, panel):
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        kit.add_class(self, "job")
+        self.number, self.panel, self.state, self.url, self.text = number, panel, "queued", "", text
+        self.view = View()
+        self.frame = kit.box(True, 0, self.view)
+        self.frame.set_no_show_all(True)
+        self.task, self.now = kit.label(text[:1].upper() + text[1:], "task"), kit.label("Waiting for its turn", "step", wrap=True)
+        self.task.set_ellipsize(Pango.EllipsizeMode.END)
+        self.now.set_max_width_chars(44)
+        self.now.set_selectable(True)
+        self.now.set_can_focus(False)
+        self.buttons = kit.box(False, 8)
+        self.buttons.set_margin_top(5)
+        words = kit.box(True, 3, self.task, self.now, self.buttons)
+        words.set_valign(Gtk.Align.CENTER)
+        self.pack_start(self.frame, False, False, 0)
+        self.pack_start(words, True, True, 0)
+        self.offer(("Stop", self.stop))
+
+    def offer(self, *pairs):
+        for old in self.buttons.get_children():
+            old.destroy()
+        for i, (name, what) in enumerate(pairs):
+            button = kit.button(name, lambda w=what: w(), "go" if name in ("Yes, do it", "Now", "Open on my screen", "Answer") else "")
+            button.set_can_focus(False)
+            self.buttons.pack_start(button, False, False, 0)
+        self.buttons.show_all()
+
+    def stop(self):
+        self.now.set_text("Stopping")
+        self.panel.brain.order(halt=True, job=self.number)
+
+    def reply(self, value):
+        self.panel.brain.order(answer=value, job=self.number)
+        self.offer(("Stop", self.stop))
+
+    def away(self):
+        self.panel.brain.order(later=self.number)
+        self.panel.watch_idle()
+
+    def drop(self):
+        self.panel.drop(self)
+
+    def open_url(self):
+        subprocess.Popen(["xdg-open", self.url])
+        self.panel.close()
+
+    def wrong(self):
+        self.panel.wrong_goal(self.text)
+        self.drop()
+
+    def tell(self, m):
+        """A message of the brain about this job."""
+        before, self.state = self.state, m["state"]
+        if self.state == "running":
+            self.now.set_text(m.get("step") or "Working")
+            if before != "running":
+                self.offer(("Stop", self.stop))
+            self.frame.set_visible(not m.get("screen"))
+            self.view.set_visible(True)
+            if m.get("screen"):
+                self.panel.note("Using your screen for a moment", f"{self.text}\nWin+Shift+Esc stops it at once.")
+        elif self.state == "asks":
+            self.now.set_text(m["question"])
+            if m["choice"]:
+                self.offer(("Yes, do it", lambda: self.reply(True)), ("No", lambda: self.reply(False)))
+                self.panel.note(m["question"], self.text, {"yes": ("Yes, do it", lambda: self.reply(True)), "no": ("No", lambda: self.reply(False))}, stay=True)
+            else:
+                self.offer(("Answer", lambda: self.panel.answer_job(self)), ("Stop", self.stop))
+                self.panel.note(m["question"], self.text, {"answer": ("Answer", lambda: self.panel.answer_job(self))}, stay=True)
+        elif self.state == "waits":
+            self.frame.hide()
+            self.now.set_text(m["why"])
+            now = ("Now", lambda: self.panel.brain.order(now=self.number))
+            if m.get("later"):
+                self.offer(now, ("Cancel", self.stop))
+            else:
+                self.offer(now, ("When I'm away", self.away), ("Cancel", self.stop))
+                self.panel.note("I need your screen for this", f"{self.text}\n{m['why']}", {"now": ("Now", now[1]), "away": ("When I'm away", self.away)}, stay=True)
+        elif self.state in self.ENDED:
+            self.frame.hide()
+            self.url = m.get("url") or ""
+            self.now.set_text(m.get("said") or "Done")
+            pairs = [("Open on my screen", self.open_url)] if self.url else []
+            self.offer(*pairs, *([("That was wrong", self.wrong)] if m.get("learned") else []), ("Clear", self.drop))
+            if self.state != "stopped":
+                self.panel.note({"done": "Done", "failed": "That did not work"}[self.state] + ": " + self.text, m.get("said") or "",
+                                {"open": ("Open", self.open_url)} if self.url else {})
+
+
 # ------------------------------------------------------------------ the ear (its own process)
 class Ear:
     def __init__(self, on):
@@ -446,6 +611,7 @@ class Panel:
         self.pointer = Pointer(self.stage)
         self.ear = Ear(self.heard)
         self.brain, self.spot, self.past, self.back = Brain(self.told), None, [], 0
+        self.jobs, self.idle, self.asked_job, self.peeking = {}, None, None, 0
         self.card.connect("size-allocate", self.sized)
         self.sheet = None
         self.brain.start()
@@ -488,6 +654,8 @@ class Panel:
         row.reorder_child(self.wave, 2)
         self.chips = kit.box(False, 8)
         self.chip_fold = kit.Slide(self.chips)
+        self.job_list = kit.box(True, 8)
+        self.job_fold = kit.Slide(self.job_list)
         self.log = kit.box(True, 5)
         self.log_fold = kit.Slide(self.log)
         self.asks = kit.label("", "asks", wrap=True)
@@ -511,11 +679,11 @@ class Panel:
         end.pack_start(self.bad, False, False, 0)
         self.end_fold = kit.Slide(end)
         self.more = kit.Slide(self.make_settings())
-        for fold in (self.chip_fold, self.log_fold, self.ask_fold, self.end_fold):
+        for fold in (self.chip_fold, self.job_fold, self.log_fold, self.ask_fold, self.end_fold):
             fold.get_child().set_margin_top(10)
             fold.get_child().set_margin_start(10)
             fold.get_child().set_margin_end(6)
-        page = kit.add_class(kit.box(True, 0, row, self.chip_fold, self.log_fold, self.ask_fold, self.end_fold, self.more), "page")
+        page = kit.add_class(kit.box(True, 0, row, self.chip_fold, self.log_fold, self.ask_fold, self.end_fold, self.job_fold, self.more), "page")
         page.set_size_request(WIDTH, -1)
         frame = kit.add_class(kit.add_class(kit.box(True, 0, page), "card"), "hand")
         page.get_style_context().add_class("hand-page")
@@ -547,10 +715,11 @@ class Panel:
         self.facts = kit.box(True, 2)
         self.about = kit.label("", "dim", wrap=True)
         keep, folder = kit.button("Save", self.save_settings, "go"), kit.button("Forget what worked", self.forget)
-        buttons = kit.box(False, 10, folder)
+        buttons = kit.box(False, 10, folder, kit.button("Sign in to websites", self.sign_in))
         buttons.pack_end(keep, False, False, 0)
         self.names = Gtk.Entry(placeholder_text="Rahul, REVA University, ...")
-        inside = kit.box(True, 8, kit.label("What it should always do"), paper, kit.label("Names it should hear right"), self.names, kit.label("What you told it (say: remember that ...)"), self.facts, buttons, self.about)
+        inside = kit.box(True, 8, kit.label("What it should always do"), paper, kit.label("Names it should hear right"),
+                         kit.add_class(kit.box(True, 0, self.names), "paper"), kit.label("What you told it (say: remember that ...)"), self.facts, buttons, self.about)
         inside.set_margin_top(14)
         inside.set_margin_start(6)
         inside.set_margin_end(6)
@@ -572,7 +741,7 @@ class Panel:
             count = len(self.memory.data["tasks"])
             model = self.model or "not started yet"
             self.about.set_text(f"Model: {model}. Knows {count} task{'s' * (count != 1)} that worked. "
-                                + ("Locked in: it cannot open your Documents or Downloads, or reach the internet." if self.brain.boxed else "The lock-box is not on."))
+                                + ("Its mind and ears are locked in: they cannot open your Documents or Downloads, or reach the internet." if self.brain.boxed else "The lock-box is not on."))
         else:
             self.entry.grab_focus()
         self.more.reveal(on)
@@ -626,7 +795,12 @@ class Panel:
         self.goal, self.over, self.lesson = 1., False, ""
         self.more.reveal(False)
         self.clear()
+        for job in [j for j in self.jobs.values() if j.state in Job.ENDED][:-2]:      # the last two results stay until you clear them
+            self.drop(job)
+        self.job_fold.reveal(bool(self.jobs))
+        self.asked_job = None
         self.win.show_all()
+        self.peek()
         self.stop.hide()
         self.bad.hide()
         self.wave.hide()
@@ -803,6 +977,11 @@ class Panel:
         if not text:
             return
         self.hush()
+        if self.asked_job:
+            self.asked_job.reply(text)
+            self.asked_job = None
+            self.close()
+            return
         if self.answer:
             self.reply(text)
             return
@@ -829,7 +1008,15 @@ class Panel:
 
     def told(self, message):
         """What the brain says."""
-        if "say" in message:
+        if "job" in message:
+            self.job(message)
+        elif "peek" in message:
+            for job in self.jobs.values():
+                if job.state == "running" or job.state == "asks":
+                    job.view.show_picture(message["peek"])
+        elif "allow" in message:
+            self.add_line("Click Allow on the notification: once, for this session")
+        elif "say" in message:
             self.add_line(message["say"])
         elif "hand" in message:
             self.pointer.go(*message["hand"])
@@ -848,13 +1035,105 @@ class Panel:
             self.model = message["model"]
         elif "ready" in message:
             self.brain.boxed = message["boxed"]
-        elif "gone" in message and self.state == "work":
-            self.finish("My brain stopped. Try again: it starts fresh.", False, False)
+        elif "gone" in message:
+            for job in list(self.jobs.values()):
+                if job.state not in Job.ENDED:
+                    job.tell({"state": "failed", "said": "My brain stopped. Ask again: it starts fresh."})
+            if self.state == "work":
+                self.finish("My brain stopped. Try again: it starts fresh.", False, False)
         return False
+
+    # ---- the background
+    def job(self, m):
+        job = self.jobs.get(m["job"])
+        if not job:
+            job = self.jobs[m["job"]] = Job(m["job"], m.get("text", ""), self)
+            self.job_list.pack_start(job, False, False, 0)
+            job.show_all()
+        job.tell(m)
+        self.job_fold.reveal(bool(self.goal))
+        self.peek()
+        if self.idle and not any(j.state == "waits" for j in self.jobs.values()):
+            self.idle.terminate()
+            self.idle = None
+
+    def drop(self, job):
+        self.jobs.pop(job.number, None)
+        job.destroy()
+        self.job_fold.reveal(bool(self.jobs))
+
+    def peek(self):
+        """Asks for a new picture about once a second, only while you are looking."""
+        if not self.peeking and self.goal and any(j.state in ("running", "asks") for j in self.jobs.values()):
+            self.brain.order(peek=True)
+            self.peeking = GLib.timeout_add(1100, self.peek_again)
+
+    def peek_again(self):
+        self.peeking = 0
+        self.peek()
+        return False
+
+    def answer_job(self, job):
+        if not self.goal:
+            self.open()
+        self.hush()
+        self.asked_job = job
+        self.entry.set_placeholder_text("Your answer")
+        self.focus(True)
+        self.entry.grab_focus()
+
+    def wrong_goal(self, goal):
+        self.brain.order(wrong=True, goal=goal)
+        if not self.goal:
+            self.open()
+        self.hush()
+        self.lesson, self.over = goal, False
+        self.said.set_text("Forgotten. What should I have done instead?")
+        self.end_fold.reveal(True)
+        self.entry.set_placeholder_text("Tell me, or press Esc")
+
+    def note(self, title, body, actions=None, stay=False):
+        """A notification. actions: {key: (words, what happens)}."""
+        call = ["notify-send", "-a", "The hand", "-i", "input-mouse", "-h", "boolean:SWAYNC_NO_SCRIPT:true", "-t", "0" if stay else "7000"]
+        for key, (words, _) in (actions or {}).items():
+            call += ["-A", f"{key}={words}"]
+
+        def wait():
+            try:
+                chosen = subprocess.run([*call, "--", title[:120], GLib.markup_escape_text(body[:300])], capture_output=True, text=True).stdout.strip()
+            except OSError:
+                return
+            if actions and chosen in actions:
+                GLib.idle_add(lambda: actions[chosen][1]() and False)
+        threading.Thread(target=wait, daemon=True).start()
+
+    def watch_idle(self):
+        """Tells the brain when you have not touched anything for a minute. Runs only while a task waits for that."""
+        if self.idle and self.idle.poll() is None:
+            return
+        try:
+            self.idle = subprocess.Popen(["swayidle", "-w", "timeout", "60", "echo away", "resume", "echo back"], stdout=subprocess.PIPE, text=True)
+        except OSError:
+            return
+
+        def read(proc):
+            for line in proc.stdout:
+                GLib.idle_add(lambda away=line.strip() == "away": self.brain.order(away=away) and False)
+        threading.Thread(target=read, args=(self.idle,), daemon=True).start()
+
+    def sign_in(self, *_):
+        """The background browser has a profile of its own. You sign in once, in a window you can see."""
+        self.close()
+        self.brain.order(close_desk=True)
+        GLib.timeout_add(1500, lambda: subprocess.Popen([
+            "niri", "msg", "action", "spawn", "--", "brave", f"--user-data-dir={brain.STORE / 'browser'}", "--password-store=basic", "--no-first-run",
+            "https://accounts.google.com"]) and False)
+        self.note("Sign in where the hand should work for you", "This browser belongs to the hand. Sign in, then close the window. It stays signed in.")
 
     def finish(self, said, good, learned):
         self.answer = False
         self.ask_fold.reveal(False)
+        self.ghost(False)
         self.focus(False)
         self.set_state("happy" if good else "sorry" if good is False else "idle")
         self.entry.set_text("")
@@ -873,7 +1152,7 @@ class Panel:
         pointer = self.win.get_display().get_default_seat().get_pointer()
         window = self.win.get_window()
         inside = window and window.get_device_position(pointer)[0] is not None
-        if inside or self.entry.get_text() or self.state in ("listen", "work") or self.more.get_reveal_child():
+        if inside or self.entry.get_text() or self.state in ("listen", "work") or self.more.get_reveal_child() or self.asked_job:
             self.timer = GLib.timeout_add(2500, self.leave)      # you are still looking at it
         else:
             self.close()
@@ -938,7 +1217,8 @@ class Panel:
         """Lets a click pass through the panel to what is behind it."""
         window = self.win.get_window()
         if window:
-            window.input_shape_combine_region(cairo.Region() if on else None, 0, 0)
+            everything = cairo.Region(cairo.RectangleInt(0, 0, 9999, 9999))      # larger than the panel ever gets: it grows and shrinks
+            window.input_shape_combine_region(cairo.Region() if on else everything, 0, 0)
             self.win.queue_draw()
 
     def show_question(self, text, choice):

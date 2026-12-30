@@ -1,0 +1,37 @@
+#!/usr/bin/python3
+"""s10-notify-short — a notification with a long list (60 new mails) becomes three lines and "and 57 more".
+
+swaync hides the long one (notification-visibility "long-lists") and starts this for it ("scripts"). A click opens the app it came from.
+"""
+import json
+import os
+import subprocess
+
+SHOWN = 3
+
+
+def shorten(body):
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    rest = len(lines) - SHOWN
+    return "\n".join(lines[:SHOWN] + ([f"and {rest} more"] if rest > 0 else []))
+
+
+def main():
+    get = os.environ.get
+    app, entry = get("SWAYNC_APP_NAME") or "Notification", get("SWAYNC_DESKTOP_ENTRY") or ""
+    chosen = subprocess.run(["notify-send", "-a", app, "-i", entry or app.lower(), "-h", "boolean:SWAYNC_NO_SCRIPT:true",
+                             "-u", {"2": "critical", "0": "low"}.get(get("SWAYNC_URGENCY", ""), "normal"),
+                             "-A", "default=Open", "--", get("SWAYNC_SUMMARY") or app, shorten(get("SWAYNC_BODY") or "")],
+                            capture_output=True, text=True).stdout.strip()
+    if chosen != "default":
+        return
+    windows = json.loads(subprocess.run(["niri", "msg", "-j", "windows"], capture_output=True, text=True).stdout or "[]")
+    names = [n.lower() for n in (entry.removesuffix(".desktop"), app) if n]
+    for window in windows:
+        if any(n in (window.get("app_id") or "").lower() for n in names):
+            subprocess.run(["niri", "msg", "action", "focus-window", "--id", str(window["id"])])
+            return
+
+
+if __name__ == "__main__":
+    main()

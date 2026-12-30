@@ -687,9 +687,20 @@ class HandTests(unittest.TestCase):
         cls.b = module_from_spec(spec_from_loader(loader.name, loader))
         loader.exec_module(cls.b)
 
+    @staticmethod
+    def row(line):
+        """'e1 button "Send" [editable] ("click") 10,10,80,30 unbound:repeated' as niri-computer-use gives it in JSON."""
+        import re
+        ref, role, name, states, actions, place, unbound = re.fullmatch(
+            r'(\S+) (\S+) "(.*?)"(?: \[(.*?)\])?(?: \((.*?)\))?(?: ([\d,]+))?(?: unbound:(\S+))?', line).groups()
+        box = dict(zip(("x", "y", "width", "height"), map(float, place.split(",")))) if place else None
+        found = {"element_ref": None if ref == "-" else ref, "role": role, "name": name, "actions": re.findall(r'"(.*?)"', actions or ""),
+                 "states": ["enabled", "sensitive", "showing", "visible", *filter(None, (states or "").split(","))], "layout_box": box, "unmappable": None}
+        return {**found, "unbound": unbound} if unbound else found
+
     def agent(self, answers, elements=(), app="brave", yes=True, title="Page"):
         b, test = self.b, self
-        listing = "window 1: 9 elements\n" + "\n".join(elements)
+        listing = {"window_id": 1, "elements": [self.row(line) for line in elements]}
 
         class View:
             asked = []
@@ -715,7 +726,10 @@ class HandTests(unittest.TestCase):
                 self.calls.append((tool, args))
                 if tool == "desktop_state":
                     return {"windows": [{"id": 1, "app_id": app, "title": title}], "focused_window": 1}, "", None
-                return {"accepted": True}, listing if tool == "elements" else "", None
+                if tool == "elements":
+                    test.assertEqual(args["format"], "json")
+                    return listing, "", None
+                return {"accepted": True}, "", None
 
         class Mind:
             can, name, prompts = (), "fake", []
@@ -757,12 +771,99 @@ class HandTests(unittest.TestCase):
         self.assertFalse(self.agent([]).possible("app", "second result"))
 
     def test_listing_is_read_exactly(self):
-        found = self.b.parse_elements("window 12: 5 elements\n"
-                                      'e1 button "Say \\"hi\\" [now]" [focused] ("click" "press") 1210,84,80,32\n'
-                                      'e2 entry "Name" [editable] ("activate") unmappable:not_showing\n- label "Total: 42"\n'
-                                      'e4 button "Delete" ("click") 1,2,3,4 unbound:repeated\ne5 section "Row" ("clickAncestor" "showContextMenu") 0,0,9,9')
-        self.assertEqual([(e["name"], e["can"]) for e in found], [('Say "hi" [now]', True), ("Name", True), ("Total: 42", False), ("Delete", False), ("Row", False)])
-        self.assertEqual(found[0]["box"], (1210, 84, 80, 32))
+        found = self.b.parse_elements({"elements": [
+            {**self.row('e1 button "x" [focused] ("click" "press") 1210,84,80,32'), "name": 'Say "hi"\u200b\n [now]'},
+            self.row('e2 entry "Name" [editable]'), self.row('- label "Total: 42" 5,5,60,20'), self.row('e4 button "Delete" ("click") 1,2,3,4 unbound:repeated'),
+            self.row('e5 button "Hidden twin" ("click") unbound:repeated'), self.row('e6 section "Row" ("clickAncestor" "showContextMenu") 0,0,9,9'),
+            {**self.row('e7 button "Grey" ("click") 1,1,1,1'), "states": ["enabled", "showing"]}]})
+        self.assertEqual([(e["name"], e["can"]) for e in found], [('Say "hi" [now]', True), ("Name", True), ("Total: 42", False), ("Delete", True),
+                                                                  ("Hidden twin", False), ("Row", False), ("Grey", True)])
+        self.assertEqual((found[0]["box"], found[0]["states"], found[3]["ref"], found[6]["states"]), ((1210, 84, 80, 32), "focused", None, "disabled"))
+
+    def test_twins_are_clicked_where_they_are(self):
+        """Two buttons called Reply: the tool refuses the name, so the place counts."""
+        agent = self.agent([{"action": "click", "number": 1}, {"action": "done", "text": "ok"}], ('e1 button "Reply" ("click") 100,200,80,40 unbound:repeated',))
+        call = agent.hand.call
+        agent.hand.call = lambda tool, wait=0, **a: ({"screenshot_ref": "s", "scale": .5, "width": 960, "height": 540}, "", "x") if tool == "screenshot" else call(tool, wait, **a)
+        agent.run("answer the second mail there")
+        self.assertIn(("click", {"screenshot_ref": "s", "x": 70, "y": 110}), agent.hand.calls)
+
+    def test_what_belongs_where(self):
+        apps, mine = [("org.telegram.desktop.desktop", "Telegram", ""), ("brave-browser.desktop", "Brave", "")], [{"app_id": "org.telegram.desktop"}, {"app_id": "brave-browser"}]
+        for text, want in {"open brave": "screen", "volume 40": "screen", "summarise this page": "screen", "press page down 3 times": "screen", "scroll down until you see the price": "screen",
+                           "find the cheapest usb cable on amazon": "desk", "check my mail every 5 minutes until Asha answers": "desk", "reply to this mail": "screen",
+                           "send Rahul a message on Telegram": "screen", "compare the prices of two phones in brave": "desk", "summarise the news in the background": "desk",
+                           "open youtube.com in another window": "desk"}.items():
+            self.assertEqual(self.b.place(text, mine, apps), want, text)
+        self.assertEqual(self.b.place("send Rahul a message on Telegram", [], apps), "desk")
+
+    def test_the_desk_has_no_way_to_your_screen(self):
+        b, base = self.b, self.agent([{"action": "open_site", "text": "example.com"}, {"action": "done", "text": "Read it."}], app="brave-browser")
+        desk = b.DeskAgent(base.view, base.hand, base.mind, base.memory, run=base.sh, apps=base.list_apps, eyes=base.eyes)
+        desk.halt.wait = lambda *_: False
+        self.assertEqual(desk.run("read example.com in the background"), "Read it.")
+        self.assertEqual(self.ran, [])                     # nothing was started on your niri
+        calls = dict(base.hand.calls)
+        self.assertEqual(calls["launch"], {"preset": "browser", "reuse": True})
+        self.assertEqual((calls["type_text"]["text"], calls["type_text"]["submit"]), ("https://example.com", True))
+        for kind in ("workspace", "close", "lock", "fullscreen", "screenshot"):
+            self.assertFalse(desk.possible(kind, "1"))
+        call = base.hand.call
+        base.hand.call = lambda tool, wait=0, **a: ({"observed": "none"}, "", None) if tool == "launch" else call(tool, wait, **a)
+        with self.assertRaises(b.NeedsScreen):
+            desk.open_app("code")
+
+    def test_a_job_waits_for_your_screen(self):
+        b, said = self.b, []
+        old, b.tell = b.tell, lambda **m: said.append(m)
+        self.addCleanup(setattr, b, "tell", old)
+        self.addCleanup(setattr, b, "note", b.note)
+        b.note = lambda *_: None
+
+        class Fake:
+            last, away, address = None, False, lambda _: ""
+
+            def __init__(self, run):
+                self.hand, self.halt, self.view = type("H", (), {"take": lambda _: None, "release": lambda _: None, "held": False})(), b.threading.Event(), b.JobLine()
+                self.run = run
+
+        def busy(_text):
+            raise b.NeedsScreen("Telegram is already open on your screen.")
+        jobs = b.Jobs(Fake(busy), Fake(lambda text: "Sent."), lambda letter: None)
+
+        def until(test):
+            for _ in range(200):
+                if test():
+                    return
+                b.time.sleep(.01)
+            self.fail(said)
+        self.addCleanup(setattr, b, "Memory", b.Memory)
+        b.Memory = lambda: type("M", (), {"used": lambda *_: None})()
+        number = jobs.add("write to Rahul")
+        until(lambda: number in jobs.waiting)
+        jobs.set_away(True)                                # you are away, but you never said yes: it does not touch your screen
+        b.time.sleep(.05)
+        self.assertIn(number, jobs.waiting)
+        jobs.set_away(False)
+        jobs.later(number)
+        self.assertIn(number, jobs.waiting)
+        jobs.set_away(True)
+        until(lambda: any(m.get("state") == "done" for m in said))
+        self.assertEqual([m["said"] for m in said if m.get("state") == "done"], ["Sent."])
+
+    def test_long_notifications_are_cut(self):
+        import json
+        import re
+        import runpy
+        root = Path(__file__).resolve().parents[1]
+        rules = json.loads((root / ".config/swaync/config.json").read_text())
+        long, short = "\n".join(f"mail {i}" for i in range(60)), "Hello\nhow are you?\nBye"
+        for rule in (rules["notification-visibility"]["long-lists"], rules["scripts"]["long-lists"]):
+            self.assertTrue(re.search(rule["body"], long))
+            self.assertFalse(re.search(rule["body"], short))
+        cut = runpy.run_path(str(root / ".local/bin/s10-notify-short"))["shorten"](long)
+        self.assertEqual(cut, "mail 0\nmail 1\nmail 2\nand 57 more")
+        self.assertFalse(re.search(rule["body"], cut))      # so it does not go round in circles
 
     def test_it_asks_before_it_sends(self):
         rows = ('e1 button "Send" ("click") 10,10,80,30',)
