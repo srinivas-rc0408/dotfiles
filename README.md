@@ -12,6 +12,7 @@ A minimal black and white glass desktop on Arch Linux, tuned for an ASUS TUF F15
 | Terminal | Ghostty + fish + starship + fastfetch |
 | Notifications | swaync |
 | Volume and brightness slider | `s10-osd` (drag, scroll, click to mute) |
+| The hand: say it or type it (`Win+H`) | `s10-hand`, `s10-hand-brain`, `s10-hand-ear`, `s10-hand-setup` |
 | Lock screen | s10-lock (GTK4, animated) with hyprlock as automatic fallback |
 | Power menu | rofi (s10-power) |
 | Cursor | S10-Pointer (custom, drawn from scratch) |
@@ -124,6 +125,21 @@ old one. The LTS entry is never touched. `s10-splash --undo` goes back.
 
 `s10-quiet` keeps the firmware's "ACPI BIOS Error" lines and service messages off the screen while starting and switching
 off. They stay in the log. It changes only the main entry, keeps a copy, and `--undo` puts everything back.
+
+### The hand
+
+`Win+H`, then talk or type. Simple things ("open brave", "volume 40", "search GitHub for ...", "type hello") happen at once, without
+the AI. For the rest a local model (Ollama) picks one step at a time from a short list of moves, using the names of the buttons on
+the screen, and `niri-computer-use` presses them. You see the hand go there first.
+
+- **Private**: speech and thinking run on the laptop. A kernel lock-box (Landlock) shuts the program out of Documents, Downloads and
+  the internet; it can only talk to the model on port 11434. What the opened apps do online is up to them.
+- **It asks** before it sends, deletes, buys or posts. It never types passwords or into terminals. `Win+Shift+Esc` stops it at once
+  (`niri-computer-use resume` allows it again), `Win+H` or Esc stops the task.
+- **It learns**: tasks that worked become examples for the next time; "That was wrong" removes one; "remember that ..." adds a fact.
+  Your standing instructions are behind the gear. All of it is in `~/.local/share/s10-hand`, as plain files.
+- `s10-hand-setup` installs the speech model and lets every installed model do an exam; the best one is used.
+  `s10-hand-setup --exam qwen3.5:4b` tries one more. Names it hears wrong go into `my-words.txt`, one per line.
 
 ## Volume, music, disk space
 

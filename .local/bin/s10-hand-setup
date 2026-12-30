@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# s10-hand-setup — installs what the hand (Win+H) needs, once. Safe to run again: it does only what is missing.
+#   s10-hand-setup             ears, the choice of the model, a check
+#   s10-hand-setup --exam      let every installed Ollama model do the hand's exam, and use the best
+#   s10-hand-setup --exam X    try one more: X is a name for "ollama pull", for example qwen3.5:4b or hf.co/user/model
+# The internet is used here, for the downloads, and never by the hand itself.
+set -euo pipefail
+STORE="${XDG_DATA_HOME:-$HOME/.local/share}/s10-hand"; EAR="$STORE/ear"; BIN="$HOME/.local/bin"
+FROM=https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models
+SPEECH=sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25
+SPEECH_SUM=393f8a14e2f5fb96746aaab342997a40641001fbd5bf9592a080a8329178ee96
+VAD_SUM=9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6
+ok()   { printf '  \e[32m✓\e[0m %s\n' "$*"; }
+say()  { printf '\n\e[1m%s\e[0m\n' "$*"; }
+die()  { printf '  \e[31m✗\e[0m %s\n' "$*"; exit 1; }
+ask()  { local a; read -rp "  $1 [y/N] " a </dev/tty && [[ $a == [yY]* ]]; }
+mkdir -p "$STORE"; chmod 700 "$STORE"
+
+models() { ollama list 2>/dev/null | awk 'NR>1 && !/embed/ {print $1}'; }
+exam() {
+  say "The exam: 20 screens, one right move each. Nothing is clicked."
+  local results="" one line
+  for one in $(models); do
+    echo "  $one"
+    line=$(/usr/bin/python3 "$BIN/s10-hand-brain" --exam "$one" | tail -1) || { echo "  $one could not take part"; continue; }
+    results+="$line"$'\n'
+  done
+  results=$(printf '%s' "$results" | sort -k1,1nr -k2,2n)
+  [ -n "$results" ] || die "no model could answer. Is Ollama running?  systemctl status ollama"
+  echo; printf '%s\n' "$results" | awk '{printf "  %2d of 20 right, %4s s per answer   %s\n", $1, $2, $3}'
+  one=$(printf '%s\n' "$results" | awk 'NR==1{print $3}')
+  printf '%s\n' "$one" >"$STORE/model"
+  ok "the hand now thinks with $one"
+}
+
+command -v ollama >/dev/null || die "Ollama is not installed:  sudo pacman -S ollama"
+if [ "${1:-}" = --exam ]; then
+  [ -z "${2:-}" ] || ollama pull "$2"
+  exam
+  pkill -f "[s]10-hand( --warm)?$" 2>/dev/null || true
+  setsid -f /usr/bin/python3 "$BIN/s10-hand" --warm >/dev/null 2>&1      # with the new model
+  exit
+fi
+
+say "1. What has to be there"
+[ -x "$BIN/niri-computer-use" ] || die "niri-computer-use is missing"
+for need in "uv uv" "parec libpulse" "curl curl"; do
+  command -v "${need% *}" >/dev/null || die "${need% *} is missing:  sudo pacman -S ${need#* }"
+done
+ollama list >/dev/null 2>&1 || die "Ollama does not answer:  sudo systemctl enable --now ollama"
+ok "everything"
+
+say "2. Ears (speech to text, 880 MB, once)"
+if [ -x "$EAR/bin/python" ] && [ -e "$EAR/model/decoder.int8.onnx" ]; then
+  ok "already there"
+else
+  new=$(mktemp -d "$STORE/ear-new.XXXX"); trap 'rm -rf "$new"' EXIT
+  curl -fL --retry 3 -# -o "$new/speech.tar.bz2" "$FROM/$SPEECH.tar.bz2"
+  curl -fL --retry 3 -# -o "$new/silero_vad.onnx" "$FROM/silero_vad.onnx"
+  printf '%s  %s\n' "$SPEECH_SUM" "$new/speech.tar.bz2" "$VAD_SUM" "$new/silero_vad.onnx" | sha256sum --quiet -c || die "a download is damaged: run this again"
+  uv venv -q --seed -p 3.12 --relocatable "$new/env"
+  uv pip install -q -p "$new/env/bin/python" sherpa-onnx==2.0.4 numpy==2.6.0
+  tar -xjf "$new/speech.tar.bz2" -C "$new"
+  mv "$new/$SPEECH" "$new/env/model"; mv "$new/silero_vad.onnx" "$new/env/"
+  rm -rf "$EAR"; mv "$new/env" "$EAR"
+  ok "installed"
+fi
+"$EAR/bin/python" "$BIN/s10-hand-ear" "$EAR" --check >/dev/null 2>&1 || die "the ears do not work:  $EAR/bin/python $BIN/s10-hand-ear $EAR --check"
+ok "it understands speech"
+
+say "3. The mind"
+models | sed 's/^/  you have: /'
+if ! models | grep -q '^qwen3.5:4b' && ask "Also download qwen3.5:4b (3.4 GB)? It can see pictures of the screen too."; then
+  ollama pull qwen3.5:4b || echo "  not downloaded; going on with what you have (an old Ollama cannot load it)"
+fi
+exam
+
+say "4. Start"
+pkill -f "[s]10-hand( --warm)?$" 2>/dev/null || true
+/usr/bin/python3 "$BIN/s10-hand" --check || die "see above"
+setsid -f /usr/bin/python3 "$BIN/s10-hand" --warm >/dev/null 2>&1
+say "Ready. Press Win+H and talk, or type."

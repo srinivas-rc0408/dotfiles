@@ -1,5 +1,6 @@
 """Headless state, metrics and static regression tests for the widget daemon."""
 import datetime as dt
+import os
 import runpy
 import tempfile
 import unittest
@@ -673,6 +674,184 @@ class ClockPillTests(unittest.TestCase):
         self.assertEqual([t.wanted(10, 9, 0), t.wanted(10, 7, 0), t.wanted(10, 7, 8)], ["eye", "time", "date"])
         t.click(10)
         self.assertEqual([t.wanted(10.1, 10.05, 0), t.wanted(19, 18.9, 0), t.wanted(21, 9.9, 0), t.wanted(21, 20.9, 0)], ["date", "date", "time", "eye"])
+
+
+class HandTests(unittest.TestCase):
+    """The hand (s10-hand-brain): what it does by itself, what it asks first, what it never does."""
+
+    @classmethod
+    def setUpClass(cls):
+        from importlib.machinery import SourceFileLoader
+        from importlib.util import module_from_spec, spec_from_loader
+        loader = SourceFileLoader("s10_hand_brain", str(Path(__file__).resolve().parents[1] / ".local/bin/s10-hand-brain"))
+        cls.b = module_from_spec(spec_from_loader(loader.name, loader))
+        loader.exec_module(cls.b)
+
+    def agent(self, answers, elements=(), app="brave", yes=True, title="Page"):
+        b, test = self.b, self
+        listing = "window 1: 9 elements\n" + "\n".join(elements)
+
+        class View:
+            asked = []
+
+            def confirm(self, text):
+                self.asked.append(text)
+                return yes
+
+            def ask(self, _text):
+                return ""
+
+            def say(self, *_):
+                pass
+            hand = tap = ghost = say
+
+        class Hand:
+            calls = []
+
+            def take(self):
+                pass
+
+            def call(self, tool, wait=0, **args):
+                self.calls.append((tool, args))
+                if tool == "desktop_state":
+                    return {"windows": [{"id": 1, "app_id": app, "title": title}], "focused_window": 1}, "", None
+                return {"accepted": True}, listing if tool == "elements" else "", None
+
+        class Mind:
+            can, name, prompts = (), "fake", []
+
+            def ready(self):
+                return "fake"
+
+            def ask(self, _system, text, schema, _image=None):
+                self.prompts.append(text)
+                return {"finished": True, "missing": ""} if schema is b.JUDGE else answers.pop(0)
+        View.asked, Hand.calls, Mind.prompts = [], [], []
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.ran = []
+        made = b.Agent(View(), Hand(), Mind(), b.Memory(Path(folder.name) / "memory.json"), run=lambda *a: test.ran.append(a) or True,
+                       apps=lambda: [("brave-browser.desktop", "Brave Web Browser", "internet"), ("code-oss.desktop", "Code - OSS", ""), ("org.kde.kcalc.desktop", "KCalc", "math")])
+        made.halt.wait = lambda *_: False
+        made.memory.wishes = lambda: ""
+        made.windows = lambda: []
+        return made
+
+    def test_plain_commands_need_no_ai(self):
+        r = self.b.reflexes
+        for text, want in {
+            "Set the volume to forty percent.": [("volume", "40")], "volume 35%": [("volume", "35")], "please turn the brightness down": [("brightness", "down")],
+            "open brave and search for lofi on youtube": [("app", "brave"), ("search", "youtube\nlofi")], "go to workspace 3": [("workspace", "3")],
+            "type hello world and press enter": [("type", "hello world\n")], "press control shift t": [("keys", "ctrl+shift+t")], "close this window": [("close", "")],
+            "remember that my college is REVA University": [("remember", "my college is REVA University")], "take a screenshot": [("screenshot", "")],
+            "open github.com": [("url", "https://github.com")], "play the next song": [("media", "next")], "reply to this mail and say thank you": None,
+        }.items():
+            self.assertEqual(r(text), want, text)
+        self.assertEqual([self.b.number(w) for w in ("7", "forty five", "one hundred", "loud")], [7, 45, 100, None])
+
+    def test_it_finds_the_app_you_mean(self):
+        apps = self.agent([]).list_apps()
+        self.assertEqual([self.b.best_app(w, apps)[1] for w in ("browser", "calculator", "code")], ["Brave Web Browser", "KCalc", "Code - OSS"])
+        self.assertIsNone(self.b.best_app("the second result", apps))
+        self.assertFalse(self.agent([]).possible("app", "second result"))
+
+    def test_listing_is_read_exactly(self):
+        found = self.b.parse_elements("window 12: 5 elements\n"
+                                      'e1 button "Say \\"hi\\" [now]" [focused] ("click" "press") 1210,84,80,32\n'
+                                      'e2 entry "Name" [editable] ("activate") unmappable:not_showing\n- label "Total: 42"\n'
+                                      'e4 button "Delete" ("click") 1,2,3,4 unbound:repeated\ne5 section "Row" ("clickAncestor" "showContextMenu") 0,0,9,9')
+        self.assertEqual([(e["name"], e["can"]) for e in found], [('Say "hi" [now]', True), ("Name", True), ("Total: 42", False), ("Delete", False), ("Row", False)])
+        self.assertEqual(found[0]["box"], (1210, 84, 80, 32))
+
+    def test_it_asks_before_it_sends(self):
+        rows = ('e1 button "Send" ("click") 10,10,80,30',)
+        go = [{"action": "click", "number": 1}, {"action": "done", "text": "Sent."}]
+        agent = self.agent(list(go), rows)
+        self.assertEqual(agent.run("answer Asha"), "Sent.")
+        self.assertEqual(len(agent.view.asked), 1)
+        self.assertEqual(agent.memory.data["tasks"][0]["steps"], ['click button "Send"'])
+        agent.wrong()                                      # "That was wrong": it stops being an example
+        self.assertEqual(agent.memory.data["tasks"], [])
+        agent = self.agent(list(go), rows, yes=False)
+        with self.assertRaises(self.b.Stopped):
+            agent.run("answer Asha")
+        self.assertNotIn("activate_element", [c[0] for c in agent.hand.calls])
+
+    def test_enter_in_a_chat_is_sending(self):
+        for step in ({"action": "type", "text": "hi", "enter": True}, {"action": "key", "keys": "Return"}):
+            agent = self.agent([step], app="org.telegram.desktop", yes=False)
+            with self.assertRaises(self.b.Stopped):
+                agent.run("say hi to Rahul")
+            self.assertFalse({"type_text", "key"} & {c[0] for c in agent.hand.calls})
+
+    def test_never_passwords_never_terminals(self):
+        agent = self.agent([{"action": "write", "number": 1, "text": "x"}], ('e1 password_text "Password" [editable] ("activate") 1,1,9,9',))
+        with self.assertRaises(self.b.Trouble):
+            agent.run("log me in")
+        agent = self.agent([{"action": "type", "text": "rm -rf x", "enter": True}, {"action": "done", "text": "ok"}], app="com.mitchellh.ghostty")
+        agent.run("clean up my files")
+        self.assertNotIn("type_text", [c[0] for c in agent.hand.calls])
+        for fact in ("my password is x", "my card number is 1"):
+            with self.assertRaises(self.b.Trouble):
+                agent.memory.remember(fact)
+
+    def test_the_screen_never_leaves_the_laptop(self):
+        for url in ("http://example.com:11434", "https://api.example.com"):
+            with self.assertRaises(self.b.Trouble):
+                self.b.Mind(url)
+
+    def test_what_you_said_reaches_the_model(self):
+        agent = self.agent([{"action": "done", "text": "ok"}], ('- label "Inbox"',))
+        agent.memory.remember("Asha is my sister")
+        agent.memory.wishes = lambda: "Write short mails."
+        agent.run("reply to this mail and say thank you")
+        for part in ("Asha is my sister", "Write short mails.", "TASK: reply to this mail and say thank you", "- Inbox"):
+            self.assertIn(part, agent.mind.prompts[0])
+
+    def test_the_exam_can_tell_good_from_bad(self):
+        class Lazy:
+            def warm(self):
+                pass
+
+            def ask(self, *_):
+                return {"action": "click", "number": 1}
+        self.assertLess(self.b.exam(Lazy())[0], 6)
+        for goal, _done, (_w, _h, elements, texts), good in self.b.EXAM:      # every right answer exists on its screen
+            for action, word in good:
+                if action in ("click", "write") and word not in ("usb", "srinivas", "s@example.com"):
+                    self.assertTrue(any(word in e["name"].lower() for e in elements), goal)
+
+    def test_the_lock_box(self):
+        """In its own process, because the box cannot be opened again."""
+        import subprocess
+        import sys
+        code = """
+import os, socket, sys
+import types
+from pathlib import Path
+sys.dont_write_bytecode = True
+b = types.ModuleType("b")
+b.__file__ = sys.argv[1]
+exec(Path(sys.argv[1]).read_text(), b.__dict__)
+secret = Path.home() / "Downloads/id.txt"
+secret.parent.mkdir(); secret.write_text("x")
+if not b.box():
+    print("no landlock"); sys.exit()
+out = []
+for what in (secret.read_text, lambda: (Path.home() / "Documents").mkdir(), lambda: socket.create_connection(("127.0.0.1", 80), 1)):
+    try:
+        what(); out.append("open")
+    except PermissionError:
+        out.append("shut")
+(b.STORE / "memory.json").write_text("{}")
+print(*out)
+"""
+        with tempfile.TemporaryDirectory(dir=Path.home()) as home:
+            env = {**os.environ, "HOME": home}
+            env.pop("XDG_DATA_HOME", None)
+            env.pop("XDG_RUNTIME_DIR", None)
+            done = subprocess.run([sys.executable, "-W", "ignore", "-c", code, str(Path(self.b.__file__))], capture_output=True, text=True, env=env)
+        self.assertIn(done.stdout.strip(), ("shut shut shut", "no landlock"), done.stderr)
 
 
 class QuietBootTests(unittest.TestCase):

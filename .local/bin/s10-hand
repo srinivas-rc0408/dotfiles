@@ -1,0 +1,827 @@
+#!/usr/bin/python3
+"""s10-hand — say it or type it, and it happens (Win+H). Everything runs on this laptop.
+
+  s10-hand             open and listen; again: close, or stop what it is doing
+  s10-hand --warm      start hidden, so the first Win+H is instant
+  s10-hand --check     what is installed, what is missing, and whether the lock-box is closed
+
+s10-hand-brain decides and acts, s10-hand-ear hears, this file is what you see: the panel under the clock and the hand that
+shows where it presses. Your instructions, facts and examples are plain files in ~/.local/share/s10-hand.
+"""
+import json
+import math
+import os
+import subprocess
+import sys
+import threading
+import time
+import zipfile
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
+from types import SimpleNamespace
+
+
+def load(name):
+    loader = SourceFileLoader(name.replace("-", "_"), str(Path(__file__).resolve().with_name(name)))
+    sys.dont_write_bytecode = True
+    module = module_from_spec(spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+brain = load("s10-hand-brain")
+EAR = brain.STORE / "ear"
+start_hand, BOXED = None, False
+if __name__ == "__main__" and os.environ.get("S10_HAND_BOX") != "off":
+    start_hand = brain.helper([brain.SERVER, "serve"])      # before anything else: this process is still small and single
+    BOXED = brain.box()
+
+import cairo  # noqa: E402
+import gi  # noqa: E402
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+from gi.repository import Gdk, Gio, GLib, Gtk, GtkLayerShell as Layer, Pango  # noqa: E402
+
+kit = load("s10-panels")
+WIDTH, FACE, KEPT = 560, 64, 5                       # KEPT: lines of the log on screen
+PACK = Path(__file__).resolve().parents[2] / "system/usr/share/plymouth/themes/s10/frames.zip"
+CSS = b"""
+.hand entry { background: transparent; border: none; box-shadow: none; padding: 4px 0; font: 500 18px "Inter", sans-serif; min-height: 34px; }
+.hand entry:focus { border: none; }
+.hand entry placeholder { color: #8b8b96; }
+.hand label.now { font-size: 16px; font-weight: 600; }
+.hand label.said { font-size: 15px; font-weight: 500; }
+.hand label.log { color: #8b8b96; font-size: 12.5px; }
+.hand label.new { color: #ececf0; }
+.hand label.asks { font-size: 15px; font-weight: 600; }
+.hand textview, .hand textview text { background-color: transparent; color: #ececf0; caret-color: #ffffff; font: 500 13px "Inter", sans-serif; }
+.hand .paper { background-color: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.10); border-radius: 14px; padding: 10px 12px; }
+.hand button.live { background-color: rgba(255,255,255,.26); box-shadow: 0 0 0 2px rgba(255,255,255,.75); }
+.hand button.hear { min-width: 40px; min-height: 40px; padding: 0; border-radius: 20px; }
+"""
+
+
+def follow(value, goal, dt, speed):
+    value += (goal - value) * (1 - math.exp(-dt * speed))
+    return goal if abs(goal - value) < .002 else value
+
+
+# ------------------------------------------------------------------ the drop with the eyes
+class Face(kit.Canvas):
+    """The same drop as in the power menu. It listens, thinks, waits for you, and is pleased when it worked."""
+    fps = 60
+    MOOD = {"idle": 1., "listen": 1.08, "think": .62, "act": .82, "ask": 1.12, "happy": .30, "sorry": .55}
+
+    def __init__(self):
+        super().__init__(FACE, FACE)
+        self.mood, self.t, self.level, self.loud, self.open_, self.busy, self.ring = "idle", 0., 0., 0., 0., 0., 0.
+        self.look, self.gaze, self.blink = [0., 0.], [0., 0.], 2.
+        data = bytearray(zipfile.ZipFile(PACK).read("power/pearl-0.raw"))
+        side = math.isqrt(len(data))
+        big = cairo.ImageSurface.create_for_data(data, cairo.FORMAT_A8, side, side, side)
+        scale, size = 2 * .27, int(FACE * 2)           # drawn once at twice the size: sharp on any screen
+        self.pearl = cairo.ImageSurface(cairo.FORMAT_A8, size, size)
+        cr = cairo.Context(self.pearl)
+        cr.translate(size / 2, size / 2)
+        cr.scale(scale, scale)
+        cr.set_source_surface(big, -side / 2, -side / 2)
+        cr.paint()
+
+    def feel(self, mood):
+        if mood != self.mood:
+            self.mood, self.t = mood, 0.
+        self.wake()
+
+    def hear(self, level):
+        self.level = level
+        self.wake()
+
+    def step(self, dt):
+        self.t += dt
+        self.blink -= dt
+        if self.blink < -.24:
+            self.blink = 2.4 + 2.2 * abs(math.sin(self.t * 7.1))
+        self.look = {"think": [math.sin(self.t * 2.1) * .8, -.55], "act": [math.sin(self.t * 1.3) * .5, .5], "ask": [0., .15],
+                     "listen": [0., .1], "sorry": [0., .7]}.get(self.mood, [0., 0.])
+        self.gaze = [follow(g, w, dt, 9) for g, w in zip(self.gaze, self.look)]
+        self.loud = follow(self.loud, self.level if self.mood == "listen" else 0., dt, 16)
+        self.ring = follow(self.ring, float(self.mood == "listen"), dt, 10)
+        self.busy = follow(self.busy, float(self.mood in ("think", "act")), dt, 8)
+        self.open_ = follow(self.open_, self.MOOD[self.mood], dt, 13)
+        return True                                    # it is only on screen while you use it; Canvas sleeps when hidden
+
+    def paint(self, cr):
+        cr.translate(FACE / 2, FACE / 2)
+        if self.ring > .01:                            # your voice, as a soft ring around it
+            for i in range(3):
+                cr.arc(0, 0, 25.5 + self.loud * (3 + 2.0 * i), 0, 2 * math.pi)
+                cr.set_line_width(1.5)
+                cr.set_source_rgba(1, 1, 1, self.ring * (.50 - .15 * i) * (.35 + .65 * min(1, self.loud * 2)))
+                cr.stroke()
+        if self.busy > .01:
+            a = self.t * 4.4
+            for i in range(14):                        # a light that runs around while it works
+                cr.arc(0, 0, 27.5, a - .16 * (i + 1), a - .16 * i + .02)
+                cr.set_line_width(2)
+                cr.set_source_rgba(1, 1, 1, self.busy * .75 * (1 - i / 14) ** 1.6)
+                cr.stroke()
+        grow = 1 + .05 * self.loud + (.10 * math.exp(-5 * self.t) * math.sin(13 * self.t) if self.mood == "happy" else 0)
+        cr.scale(grow, grow)
+        cr.arc(0, 0, 24.6, 0, 2 * math.pi)
+        cr.set_source_rgba(.02, .02, .025, 1)
+        cr.fill()
+        cr.save()
+        cr.scale(.5, .5)
+        cr.set_source_rgba(.965, .985, 1, 1)
+        cr.mask_surface(self.pearl, -FACE, -FACE)
+        cr.restore()
+        lid = max(0., abs(self.blink + .12) / .12) if -.24 < self.blink < 0 else 1.
+        for side in (-1, 1):
+            cr.save()
+            cr.translate(side * 7.2 + self.gaze[0] * 3.6, self.gaze[1] * 3.2)
+            if self.mood == "happy":                   # smiling eyes
+                cr.arc(0, 2.5, 4.2, math.pi * 1.12, math.pi * 1.88)
+                cr.set_line_width(2.6)
+                cr.set_line_cap(cairo.LINE_CAP_ROUND)
+                cr.set_source_rgba(1, 1, 1, 1)
+                cr.stroke()
+            else:
+                high = max(1.1, 6.6 * self.open_ * min(1., lid))
+                kit.rounded(cr, -2.7, -high, 5.4, high * 2, 2.7 if high > 2.7 else high)
+                cr.set_source_rgba(1, 1, 1, 1)
+                cr.fill()
+            cr.restore()
+
+
+# ------------------------------------------------------------------ the hand on the screen
+class Pointer:
+    """Glides to what it is going to press, so you always see it before it happens. Clicks go through it."""
+
+    def __init__(self, stage):
+        edge = Layer.Edge
+        self.win = kit.Stage.layer(stage, edge.TOP, edge.BOTTOM, edge.LEFT, edge.RIGHT)
+        Layer.set_exclusive_zone(self.win, -1)
+        Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.NONE)
+        self.x = self.y = self.gx = self.gy = self.vx = self.vy = None
+        self.shown, self.goal, self.press, self.tick, self.last, self.timer = 0., 0., 9., 0, 0., 0
+        self.win.connect("draw", lambda _w, cr: self.paint(cr))
+        self.win.connect("size-allocate", lambda *_: self.through())
+
+    def through(self):
+        if self.win.get_window():
+            self.win.get_window().input_shape_combine_region(cairo.Region(), 0, 0)
+
+    def go(self, x, y):
+        if self.x is None or not self.goal:
+            screen = Gdk.Display.get_default().get_monitor(0).get_geometry()
+            self.x, self.y, self.vx, self.vy = screen.width / 2, 120., 0., 0.       # it comes out of the panel
+        self.gx, self.gy, self.goal = x, y, 1.
+        self.win.show_all()
+        self.through()
+        self.run()
+
+    def tap(self):
+        self.press = 0.
+        self.run()
+
+    def run(self):
+        if self.timer:
+            GLib.source_remove(self.timer)
+        self.timer = GLib.timeout_add(2600, self.leave)
+        if not self.tick:
+            self.last = time.monotonic()
+            self.tick = self.win.add_tick_callback(self.frame)
+
+    def leave(self):
+        self.timer, self.goal = 0, 0.
+        if not self.tick:
+            self.last = time.monotonic()
+            self.tick = self.win.add_tick_callback(self.frame)
+        return False
+
+    def frame(self, *_):
+        now = time.monotonic()
+        if now - self.last < .0125:
+            return True
+        dt, self.last = min(now - self.last, .034), now
+        self.dirty()
+        for _ in range(4):                             # a spring that arrives without swinging
+            h = dt / 4
+            self.vx += ((self.gx - self.x) * 170 - self.vx * 25) * h
+            self.vy += ((self.gy - self.y) * 170 - self.vy * 25) * h
+            self.x, self.y = self.x + self.vx * h, self.y + self.vy * h
+        self.shown = follow(self.shown, self.goal, dt, 12)
+        self.press += dt
+        self.dirty()
+        if self.shown == 0 and not self.goal:
+            self.win.hide()
+            self.tick = 0
+            return False
+        if self.shown == 1 and self.goal and self.press > .7 and math.hypot(self.gx - self.x, self.gy - self.y) < .3 and abs(self.vx) + abs(self.vy) < 2:
+            self.tick = 0                              # arrived: nothing is drawn until it moves again
+            return False
+        return True
+
+    def dirty(self):
+        self.win.queue_draw_area(int(self.x) - 60, int(self.y) - 60, 120, 120)
+
+    def paint(self, cr):
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        if self.x is None or not self.shown:
+            return
+        cr.translate(self.x, self.y)
+        t = self.press / .6
+        if t < 1:                                      # the press: a ring that opens
+            cr.arc(0, 0, 10 + 34 * (1 - (1 - t) ** 3), 0, 2 * math.pi)
+            cr.set_line_width(3 * (1 - t) + .2)
+            cr.set_source_rgba(1, 1, 1, .9 * (1 - t) * self.shown)
+            cr.stroke()
+        glow = cairo.RadialGradient(0, 0, 4, 0, 0, 40)
+        glow.add_color_stop_rgba(0, 1, 1, 1, .34 * self.shown)
+        glow.add_color_stop_rgba(1, 1, 1, 1, 0)
+        cr.set_source(glow)
+        cr.arc(0, 0, 40, 0, 2 * math.pi)
+        cr.fill()
+        speed = min(.38, math.hypot(self.vx, self.vy) / 4200)
+        cr.rotate(math.atan2(self.vy, self.vx))
+        cr.scale(1 + speed, 1 / (1 + speed))
+        size = 11 - 3.2 * math.exp(-((self.press - .09) / .07) ** 2)
+        cr.arc(0, 0, size + 1.6, 0, 2 * math.pi)
+        cr.set_source_rgba(.05, .05, .07, .85 * self.shown)
+        cr.fill()
+        cr.arc(0, 0, size, 0, 2 * math.pi)
+        cr.set_source_rgba(1, 1, 1, self.shown)
+        cr.fill()
+
+
+# ------------------------------------------------------------------ the ear (its own process)
+class Ear:
+    def __init__(self, on):
+        self.on, self.proc, self.ready, self.want = on, None, False, False
+
+    @staticmethod
+    def there():
+        return (EAR / "bin/python").exists() and (EAR / "model/decoder.int8.onnx").exists()
+
+    def start(self):
+        if self.proc and self.proc.poll() is None or not self.there():
+            return
+        self.ready = False
+        words = brain.STORE / "words.txt"              # it hears names better when it knows them
+        apps = sorted({i.get_display_name().split(" (")[0] for i in Gio.AppInfo.get_all() if i.should_show()}, key=len)[:40]
+        mine = brain.STORE / "my-words.txt"
+        names = mine.read_text().splitlines() if mine.exists() else []
+        words.write_text("\n".join(names + ["YouTube", "GitHub", "Google", "WhatsApp", "LinkedIn"] + apps) + "\n")
+        self.proc = subprocess.Popen([str(EAR / "bin/python"), str(Path(__file__).resolve().with_name("s10-hand-ear")), str(EAR), *(["--now"] if self.want else [])],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+        threading.Thread(target=self.read, args=(self.proc,), daemon=True).start()
+
+    def read(self, proc):
+        for line in proc.stdout:
+            try:
+                GLib.idle_add(self.got, json.loads(line))
+            except ValueError:
+                pass
+        proc.wait()
+
+    def got(self, message):
+        if "ready" in message:
+            self.ready = True
+            if self.want:
+                self.order("listen")
+        if self.want:
+            self.want = not ("heard" in message or "error" in message)
+            self.on(message)
+        return False
+
+    def order(self, word):
+        try:
+            self.proc.stdin.write(word + "\n")
+            self.proc.stdin.flush()
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    def listen(self):
+        self.want = True
+        self.start()
+        if self.ready:
+            self.order("listen")
+
+    def stop(self, word="cancel"):
+        if self.want and self.ready:
+            self.order(word)
+        if word == "cancel":
+            self.want = False
+
+
+# ------------------------------------------------------------------ the panel
+class Panel:
+    def __init__(self, app):
+        self.app, self.stage = app, SimpleNamespace(app=app)
+        self.goal, self.tick, self.last, self.state, self.timer, self.answer = 0., 0, 0., "idle", 0, None
+        self.win = kit.Stage.layer(self.stage, Layer.Edge.TOP)
+        Layer.set_namespace(self.win, "s10-hand")
+        self.win.set_size_request(WIDTH + 2, -1)
+        self.win.connect("key-press-event", self.key)
+        self.card = kit.Card()
+        self.card.set_margin_top(8)
+        self.card.set_margin_bottom(8)
+        self.win.add(self.card)
+        self.build()
+        self.pointer = Pointer(self.stage)
+        self.ear = Ear(self.heard)
+        self.agent = brain.Agent(self, hand=brain.Hand(start_hand), apps=self.apps)
+        self.talk = self.over = False                  # over: the last task is done and your window has the keyboard
+
+    @staticmethod
+    def apps():
+        return [(i.get_id() or "", i.get_display_name() or "", ";".join(i.get_keywords() or ()) if hasattr(i, "get_keywords") else "")
+                for i in Gio.AppInfo.get_all() if i.should_show()]
+
+    def build(self):
+        self.face = Face()
+        self.entry = Gtk.Entry(placeholder_text="Say it, or type it", has_frame=False, hexpand=True)
+        kit.on_enter(self.entry, lambda: self.go(self.entry.get_text()))
+        self.entry.connect("changed", self.typed)
+        self.now = kit.label("", "now")
+        self.now.set_ellipsize(Pango.EllipsizeMode.END)
+        self.now.set_xalign(0)
+        self.top = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE, transition_duration=200, hexpand=True, valign=Gtk.Align.CENTER)
+        self.top.add_named(self.entry, "write")
+        self.top.add_named(self.now, "work")
+        self.mic = kit.button("", self.mic_click, "hear")
+        self.stop = kit.button("Stop", lambda *_: self.halt())
+        self.gear = kit.button("", lambda *_: self.settings(), "quiet")
+        for b, names in ((self.mic, ("audio-input-microphone",)), (self.gear, ("emblem-system", "preferences-system"))):
+            b.set_image(kit.icon(*names, size=18))
+            b.set_always_show_image(True)
+        self.mic.set_tooltip_text("Talk")
+        self.gear.set_tooltip_text("Your instructions and what it remembers")
+        for b in (self.mic, self.stop, self.gear):
+            b.set_valign(Gtk.Align.CENTER)
+            b.set_can_focus(False)
+        self.stop.set_no_show_all(True)
+        row = kit.box(False, 12, self.face)
+        row.pack_start(self.top, True, True, 0)
+        for b in (self.stop, self.mic, self.gear):
+            row.pack_start(b, False, False, 0)
+        self.log = kit.box(True, 5)
+        self.log_fold = kit.Slide(self.log)
+        self.asks = kit.label("", "asks", wrap=True)
+        self.yes, self.no = kit.button("Yes, do it", lambda *_: self.reply(True), "go"), kit.button("No", lambda *_: self.reply(False))
+        ask = kit.box(False, 10, self.asks)
+        ask.set_child_packing(self.asks, True, True, 0, Gtk.PackType.START)
+        for b in (self.no, self.yes):
+            b.set_valign(Gtk.Align.CENTER)
+            ask.pack_start(b, False, False, 0)
+        self.asks.set_max_width_chars(52)
+        self.ask_fold = kit.Slide(ask)
+        self.said = kit.label("", "said", wrap=True)
+        self.said.set_max_width_chars(56)
+        self.said.set_selectable(True)
+        self.said.set_can_focus(False)
+        self.bad = kit.button("That was wrong", self.was_wrong, "quiet")
+        self.bad.set_no_show_all(True)
+        self.bad.set_valign(Gtk.Align.CENTER)
+        end = kit.box(False, 10, self.said)
+        end.set_child_packing(self.said, True, True, 0, Gtk.PackType.START)
+        end.pack_start(self.bad, False, False, 0)
+        self.end_fold = kit.Slide(end)
+        self.more = kit.Slide(self.make_settings())
+        for fold in (self.log_fold, self.ask_fold, self.end_fold):
+            fold.get_child().set_margin_top(10)
+            fold.get_child().set_margin_start(10)
+            fold.get_child().set_margin_end(6)
+        page = kit.add_class(kit.box(True, 0, row, self.log_fold, self.ask_fold, self.end_fold, self.more), "page")
+        page.set_size_request(WIDTH, -1)
+        frame = kit.add_class(kit.add_class(kit.box(True, 0, page), "card"), "hand")
+        page.get_style_context().add_class("hand-page")
+        self.card.add(frame)
+
+    # ---- settings: your words, in your files
+    def make_settings(self):
+        self.wishes = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False)
+        self.wishes.set_size_request(-1, 84)
+        paper = kit.add_class(kit.box(True, 0, self.wishes), "paper")
+        self.facts = kit.box(True, 2)
+        self.about = kit.label("", "dim", wrap=True)
+        keep, folder = kit.button("Save", self.save_settings, "go"), kit.button("Forget what worked", self.forget)
+        buttons = kit.box(False, 10, folder)
+        buttons.pack_end(keep, False, False, 0)
+        inside = kit.box(True, 8, kit.label("What it should always do"), paper, kit.label("What you told it (say: remember that ...)"), self.facts, buttons, self.about)
+        inside.set_margin_top(14)
+        inside.set_margin_start(6)
+        inside.set_margin_end(6)
+        return inside
+
+    def settings(self, on=None):
+        on = not self.more.get_reveal_child() if on is None else on
+        self.over = False
+        self.focus(True)
+        if on:
+            self.hush()
+            self.quiet_timer()
+            for fold in (self.log_fold, self.end_fold):
+                fold.reveal(False)
+            self.wishes.get_buffer().set_text(self.agent.memory.wishes())
+            self.list_facts()
+            count = len(self.agent.memory.data["tasks"])
+            model = self.agent.mind.name or "not started yet"
+            self.about.set_text(f"Model: {model}. Knows {count} task{'s' * (count != 1)} that worked. "
+                                + ("Locked in: it cannot open your Documents or Downloads, or reach the internet." if BOXED else "The lock-box is not on."))
+        else:
+            self.entry.grab_focus()
+        self.more.reveal(on)
+
+    def list_facts(self):
+        for child in self.facts.get_children():
+            child.destroy()
+        for fact in self.agent.memory.data["facts"] or ["Nothing yet"]:
+            line = kit.label(fact, "" if self.agent.memory.data["facts"] else "dim", wrap=True)
+            row = kit.box(False, 8, line)
+            row.set_child_packing(line, True, True, 0, Gtk.PackType.START)
+            if self.agent.memory.data["facts"]:
+                row.pack_end(kit.button("Forget", lambda *_, f=fact: self.drop_fact(f), "quiet"), False, False, 0)
+            self.facts.pack_start(row, False, False, 0)
+        self.facts.show_all()
+
+    def drop_fact(self, fact):
+        self.agent.memory.data["facts"] = [f for f in self.agent.memory.data["facts"] if f != fact]
+        self.agent.memory.save()
+        self.list_facts()
+
+    def forget(self, *_):
+        self.agent.memory.data["tasks"] = []
+        self.agent.memory.save()
+        self.about.set_text("Forgotten. It starts learning again from zero.")
+
+    def save_settings(self, *_):
+        text = self.wishes.get_buffer()
+        words = text.get_text(text.get_start_iter(), text.get_end_iter(), False).strip()
+        path = brain.STORE / "instructions.txt"
+        path.write_text(words + "\n" if words else "")
+        path.chmod(0o600)
+        self.settings(False)
+
+    # ---- open and close
+    def toggle(self):
+        if self.state == "work":
+            self.halt()
+        elif self.goal and not self.over:
+            self.close()
+        else:
+            self.open()
+
+    def open(self):
+        self.quiet_timer()
+        self.goal, self.over = 1., False
+        self.more.reveal(False)
+        self.clear()
+        self.win.show_all()
+        self.stop.hide()
+        self.bad.hide()
+        self.focus(True)
+        self.entry.set_text("")
+        self.entry.grab_focus()
+        self.animate()
+        threading.Thread(target=self.agent.mind.warm, daemon=True).start()      # loads the model while you are still speaking
+        if self.ear.there():
+            self.listen()
+        else:
+            self.set_state("idle")
+            self.entry.set_placeholder_text("Type what to do")
+
+    def close(self):
+        if self.goal:
+            self.hush()
+            self.goal = 0.
+            self.focus(False)
+            self.animate()
+            if self.state != "work":
+                threading.Thread(target=self.agent.hand.release, daemon=True).start()      # closed: it lets go of the desktop
+
+    def focus(self, on):
+        Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.EXCLUSIVE if on else Layer.KeyboardMode.NONE)
+
+    def animate(self):
+        if not self.tick:
+            self.last = time.monotonic()
+            self.tick = self.win.add_tick_callback(self.frame)
+
+    def frame(self, *_):
+        now = time.monotonic()
+        dt, self.last = min(now - self.last, .034), now
+        self.card.shown = follow(self.card.shown, self.goal, dt, 15 if self.goal else 22)
+        self.card.queue_draw()
+        if self.card.shown == self.goal:
+            self.tick = 0
+            if not self.goal:
+                self.win.hide()
+            return False
+        return True
+
+    def key(self, _w, ev):
+        if Gdk.keyval_name(ev.keyval) == "Escape":
+            if self.answer:
+                self.reply(False)
+            elif self.state == "work":
+                self.halt()
+            elif self.more.get_reveal_child():
+                self.settings(False)
+            else:
+                self.close()
+            return True
+        return False
+
+    def quiet_timer(self):
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = 0
+
+    # ---- listening and typing
+    def listen(self):
+        self.set_state("listen")
+        self.entry.set_placeholder_text("Listening, or type it")
+        self.ear.listen()
+
+    def hush(self):
+        if self.state == "listen":
+            self.ear.stop()
+            self.set_state("ask" if self.answer else "idle")
+            self.entry.set_placeholder_text("Your answer" if self.answer else "Say it, or type it")
+
+    def mic_click(self, *_):
+        if self.state == "listen":
+            self.ear.stop("done")
+        else:
+            self.quiet_timer()
+            self.over = False
+            self.focus(True)
+            self.listen()
+
+    def typed(self, *_):
+        if self.entry.get_text() and self.state == "listen":
+            self.hush()
+
+    def heard(self, message):
+        if "end" in message:
+            self.entry.set_placeholder_text("Got it")
+            self.face.feel("think")
+        if "level" in message:
+            self.face.hear(message["level"])
+        if "error" in message:
+            self.set_state("ask" if self.answer else "idle")
+            self.entry.set_placeholder_text(message["error"])
+        if "heard" in message:
+            self.set_state("ask" if self.answer else "idle")
+            if message["heard"]:
+                self.entry.set_text(message["heard"])
+                self.go(message["heard"], spoken=True)
+            else:
+                self.entry.set_placeholder_text("I heard nothing. Press the microphone, or type it")
+
+    # ---- working
+    def go(self, text, spoken=False):
+        text = text.strip()
+        if not text:
+            return
+        self.hush()
+        if self.answer:
+            self.reply(text)
+            return
+        if self.state == "work":
+            return
+        self.talk = spoken
+        self.clear()
+        self.now.set_text(text[:1].upper() + text[1:])
+        self.set_state("work")
+        self.more.reveal(False)
+        self.focus(False)                              # your windows get the keyboard back: that is where it types
+        threading.Thread(target=self.work, args=(text,), daemon=True).start()
+
+    def work(self, text):
+        time.sleep(.12)
+        try:
+            said, good = self.agent.run(text), True
+        except brain.Stopped as why:
+            said, good = str(why), None
+        except brain.Trouble as why:
+            said, good = str(why), False
+        except Exception as why:  # noqa: BLE001 — whatever it is, you get the panel back
+            said, good = f"Something went wrong: {type(why).__name__}: {why}", False
+            print(said, file=sys.stderr)
+        GLib.idle_add(self.finish, said, good)
+
+    def finish(self, said, good):
+        self.answer = None
+        self.ask_fold.reveal(False)
+        learned = good and getattr(self.agent, "last", None)
+        self.set_state("happy" if good else "sorry" if good is False else "idle")
+        self.entry.set_text("")
+        self.entry.set_placeholder_text("Win+H for the next one")
+        self.over = True
+        Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.ON_DEMAND)      # a click in here and you can type
+        self.said.set_text(said)
+        self.log_fold.reveal(bool(self.log.get_children()) and bool(learned))
+        self.end_fold.reveal(True)
+        self.bad.set_visible(bool(learned))
+        self.quiet_timer()
+        stay = 2200 if good and not learned else 9000
+        self.timer = GLib.timeout_add(stay, self.leave)
+        return False
+
+    def leave(self):
+        self.timer = 0
+        pointer = self.win.get_display().get_default_seat().get_pointer()
+        window = self.win.get_window()
+        inside = window and window.get_device_position(pointer)[0] is not None
+        if inside or self.entry.get_text() or self.state in ("listen", "work") or self.more.get_reveal_child():
+            self.timer = GLib.timeout_add(2500, self.leave)      # you are still looking at it
+        else:
+            self.close()
+        return False
+
+    def halt(self):
+        self.now.set_text("Stopping")
+        self.agent.halt.set()
+        if self.answer:
+            self.reply(None)
+
+    def was_wrong(self, *_):
+        self.agent.wrong()
+        self.agent.last = None
+        self.bad.hide()
+        self.said.set_text("Forgotten. Tell me how to do it right, or say: remember that ...")
+        self.quiet_timer()
+        self.focus(True)
+        self.entry.grab_focus()
+        self.face.feel("sorry")
+
+    def set_state(self, state):
+        self.state = "work" if state == "work" else "listen" if state == "listen" else "idle"
+        self.face.feel({"work": "think"}.get(state, state))
+        self.top.set_visible_child_name("work" if state == "work" else "write")
+        self.stop.set_visible(state == "work")
+        self.mic.set_visible(state != "work" and self.ear_there())
+        self.gear.set_visible(state != "work" and not self.answer)
+        kit.add_class(self.mic, "live", state == "listen")
+
+    @staticmethod
+    def ear_there():
+        return Ear.there()
+
+    def clear(self):
+        for child in self.log.get_children():
+            child.destroy()
+        self.agent.last = None
+        for fold in (self.log_fold, self.ask_fold, self.end_fold):
+            fold.reveal(False)
+        self.bad.hide()
+
+    # ---- what the brain calls, from its own thread
+    def say(self, text):
+        GLib.idle_add(self.add_line, text)
+
+    def add_line(self, text):
+        for old in self.log.get_children():
+            old.get_style_context().remove_class("new")
+        line = kit.label(text, "log")
+        line.set_xalign(0)
+        line.set_ellipsize(Pango.EllipsizeMode.END)
+        kit.add_class(line, "new")
+        self.log.pack_start(line, False, False, 0)
+        for old in self.log.get_children()[:-KEPT]:
+            old.destroy()
+        self.log.show_all()
+        self.log_fold.reveal(True)
+        if self.state == "work":
+            self.face.feel("act")
+        return False
+
+    def hand(self, x, y):
+        GLib.idle_add(lambda: self.pointer.go(x, y) and False)
+        time.sleep(.42)                                # you see where it goes before it presses
+
+    def tap(self):
+        GLib.idle_add(lambda: self.pointer.tap() and False)
+
+    def ghost(self, on):
+        """Lets a click pass through the panel to what is behind it."""
+        done = threading.Event()
+
+        def set_it():
+            window = self.win.get_window()
+            if window:
+                window.input_shape_combine_region(cairo.Region() if on else None, 0, 0)
+                self.win.queue_draw()
+            GLib.timeout_add(40, lambda: done.set() and False)
+            return False
+        GLib.idle_add(set_it)
+        done.wait(1)
+
+    def confirm(self, text):
+        return self.question(text, True) is True
+
+    def ask(self, text):
+        answer = self.question(text, False)
+        return answer if isinstance(answer, str) else ""
+
+    def question(self, text, choice):
+        slot = [threading.Event(), None]
+        GLib.idle_add(self.show_question, text, choice, slot)
+        slot[0].wait()
+        return slot[1]
+
+    def show_question(self, text, choice, slot):
+        if self.agent.halt.is_set():
+            slot[0].set()
+            return False
+        self.answer = slot
+        self.asks.set_text(text)
+        for b in (self.yes, self.no):
+            b.set_visible(choice)
+        self.ask_fold.reveal(True)
+        self.focus(True)
+        if choice:
+            self.now.set_text("Waiting for your yes")
+            self.no.grab_focus()                       # Enter by accident means no
+        else:
+            self.set_state("ask")
+            self.stop.show()
+            self.entry.set_text("")
+            self.entry.set_placeholder_text("Your answer")
+            self.entry.grab_focus()
+            if self.talk and Ear.there():
+                self.listen()
+        self.face.feel("ask" if self.state != "listen" else "listen")
+        return False
+
+    def reply(self, value):
+        slot, self.answer = self.answer, None
+        if not slot:
+            return
+        self.hush()
+        self.ask_fold.reveal(False)
+        self.focus(False)
+        if isinstance(value, str):
+            self.now.set_text(value)
+        elif value:
+            self.now.set_text("Doing it")
+        self.set_state("work")
+
+        def go():                                      # the window has the keyboard again before anything is pressed
+            slot[1] = value
+            slot[0].set()
+            return False
+        GLib.timeout_add(150, go)
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="dev.s10.hand", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.panel = None
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        for css in (kit.CSS, CSS):
+            provider = Gtk.CssProvider()
+            provider.load_from_data(css)
+            Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        action = Gio.SimpleAction.new("toggle", None)
+        action.connect("activate", lambda *_: self.toggle())
+        self.add_action(action)
+        self.hold()
+
+    def do_command_line(self, line):
+        self.panel = self.panel or Panel(self)
+        if "--warm" not in line.get_arguments():
+            self.panel.toggle()
+        return 0
+
+    def toggle(self):
+        self.panel = self.panel or Panel(self)
+        self.panel.toggle()
+
+
+def check():
+    def line(ok, good, bad):
+        print(f"  {'✓' if ok else '✗'} {good if ok else bad}")
+        return ok
+    fine = [line(BOXED, "locked in: no Documents, no Downloads, no internet", "the lock-box did not close (needs Linux 6.7 or newer)"),
+            line(Path(brain.SERVER).exists(), "the hand is installed", "niri-computer-use is missing"),
+            line(Ear.there(), "the ears are installed", "no ears yet: s10-hand-setup")]
+    try:
+        fine.append(line(True, f"the local AI answers: {brain.Mind().ready()}", ""))
+    except brain.Trouble as why:
+        fine.append(line(False, "", str(why)))
+    return 0 if all(fine) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(check() if "--check" in sys.argv else App().run(sys.argv))

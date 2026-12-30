@@ -281,6 +281,7 @@ spawn-sh-at-startup "sh ~/.local/bin/s10-session-start"   // via sh: locks even 
 spawn-at-startup "/usr/lib/polkit-kde-authentication-agent-1"
 spawn-at-startup "sh" "-c" "wl-paste --watch cliphist -max-items 300 store"  // wiped at every boot by s10-session-start
 spawn-at-startup "swayidle" "-w" "timeout" "600" "sh ~/.local/bin/s10-lock -f" "timeout" "660" "niri msg action power-off-monitors" "before-sleep" "sh ~/.local/bin/s10-lock -f"  // s10-awake pauses this
+spawn-at-startup "sh" "-c" "exec ~/.local/bin/s10-hand --warm"  // the hand (Win+H), hidden until you call it
 // To run a shell command (with variables, pipes, etc.), use spawn-sh-at-startup:
 // spawn-sh-at-startup "qs -c ~/source/qs/MyAwesomeShell"
 
@@ -423,6 +424,8 @@ window-rule {
 }
 
 binds {
+    // Emergency stop for the AI that can use the screen. It can't press this itself. Allow it again: niri-computer-use resume
+    Mod+Shift+Escape allow-inhibiting=false allow-when-locked=true hotkey-overlay-title="Stop the AI" { spawn "~/.local/bin/niri-computer-use" "stop"; }
     XF86Launch5 hotkey-overlay-title=null { spawn "~/.local/bin/s10-dash-close"; }
     Alt+Space repeat=false hotkey-overlay-title="Dashboard" { spawn "~/.local/bin/s10-dash-toggle"; }
     Mod+Ctrl+Space repeat=false hotkey-overlay-title="Desktop widgets" { spawn "~/.local/bin/s10-widgets" "--catalog"; }
@@ -433,6 +436,7 @@ binds {
     XF86Tools repeat=false hotkey-overlay-title="App launcher (tap Win)" { spawn "~/.local/bin/launcher"; }
     Mod+Return hotkey-overlay-title="Terminal" { spawn "ghostty"; }
     Mod+T hotkey-overlay-title=null { spawn "ghostty"; }
+    Mod+H repeat=false hotkey-overlay-title="The hand: say it or type it" { spawn-sh "gapplication action dev.s10.hand toggle 2>/dev/null || exec ~/.local/bin/s10-hand"; }
     Mod+J hotkey-overlay-title="Brave" { spawn "brave"; }
     Mod+K hotkey-overlay-title="Firefox" { spawn "firefox"; }
     Mod+L hotkey-overlay-title="Claude Code" { spawn "ghostty" "-e" "fish" "-lc" "claude"; }
