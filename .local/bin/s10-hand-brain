@@ -67,6 +67,8 @@ class NeedsScreen(Trouble):
 SITES = {"youtube": "https://www.youtube.com/results?search_query=", "github": "https://github.com/search?q=",
          "google": "https://www.google.com/search?q=", "maps": "https://www.google.com/maps/search/", "amazon": "https://www.amazon.in/s?k=",
          "linkedin": "https://www.linkedin.com/jobs/search/?keywords=", "wikipedia": "https://en.wikipedia.org/w/index.php?search="}
+HOMES = {"youtube": "www.youtube.com", "gmail": "mail.google.com", "github": "github.com", "google": "www.google.com", "linkedin": "www.linkedin.com", "amazon": "www.amazon.in",
+         "maps": "www.google.com/maps", "wikipedia": "en.wikipedia.org", "whatsapp": "web.whatsapp.com", "claude": "claude.ai", "chatgpt": "chatgpt.com", "chat gpt": "chatgpt.com"}
 NUMBERS = {w: i for i, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
                                       "seventeen eighteen nineteen".split())}
 NUMBERS |= {w: 20 + 10 * i for i, w in enumerate("twenty thirty forty fifty sixty seventy eighty ninety hundred".split())} | {"half": 50, "full": 100, "max": 100}
@@ -75,6 +77,7 @@ END = re.compile(r"(?:[, ]+(?:please|for me|now)|, ?(?:thanks|thank you))+$", re
 
 
 def clean(text):
+    text = re.sub(r"[\"“”]", "", text) if not re.search(r"\btype\b", text, re.I) else text      # speech recognition puts names in quotes
     text = END.sub("", FILLER.sub("", re.sub(r"\s+", " ", text).strip(" .!?,"))).strip(" .!?,")
     return text
 
@@ -122,15 +125,66 @@ SHORTCUTS = {r"(?:open )?(?:a )?new tab": "ctrl+t", r"close (?:the |this )?tab":
              r"paste(?: (?:this|that|it))?(?: here)?": "ctrl+v", r"cut(?: (?:this|that|it))?": "ctrl+x", r"undo(?: (?:this|that|it))?": "ctrl+z", r"redo(?: (?:this|that|it))?": "ctrl+shift+z",
              r"select (?:all|everything)": "ctrl+a", r"save(?: (?:this|it|the file|this file))?": "ctrl+s", r"zoom in": "ctrl+plus", r"zoom out": "ctrl+minus",
              r"(?:reset|normal) zoom": "ctrl+0", r"(?:open )?(?:a )?new window": "ctrl+n"}
-TERMINAL = re.compile(r"\b(?:terminal|console|shell|ghostty|konsole|command(?: line)?|output)\b", re.I)
-INTO = r"(?:paste|put|drop) (?:it |that |this |them )?(?:back )?(?:in|into|to|on|inside)(?: to)? (?:the |my )?(.+)"
+TERMINAL = re.compile(r"\b(?:terminal|console|shell|ghostty|konsole|commands?(?: line)?|outputs?)\b", re.I)
+INTO = r"(?:paste|put|drop|send|give) (?:it |that |this |them |everything )?(?:back )?(?:in|into|to|on|inside)(?: to)? (?:the |my )?(.+)"
 FROM = r"(?:copy|grab) (.+?)(?: (?:from|out of|in|on|of) (?:the |my )?(.+?))?"
 
 
 def carry(t):
     """"copy the output from terminal and paste it in claude chat" as two plain steps, or None."""
-    if hit := re.fullmatch(FROM + r"(?:,? and then|,? then|,? and|,) " + INTO, t, re.I):
+    t = commands(t)
+    if hit := re.fullmatch(FROM + r"(?:[,.]? and then|[,.]? then|[,.]? and|[,.]) " + INTO, t, re.I):
         return [("copy", f"{hit[1]}\n{hit[2] or ''}"), ("paste", hit[3])]
+    if (hit := re.fullmatch(r"(?:copy|grab|take|send|give) (.+?) (?:to|into|in) (?:the |my )?((?:claude|cloud|clod|chat ?gpt|telegram|whatsapp|obsidian|kate)\b.*)", t, re.I)) and TERMINAL.search(hit[1]):
+        return [("copy", hit[1] + "\n"), ("paste", hit[2])]
+    return None
+
+
+def commands(t):
+    """Speech recognition writes "comments" for "commands". Next to a terminal word it is always the second."""
+    t = re.sub(r"\b(comments?|commands?)[.,] (outputs?)\b(?: (?:n|in|an|and)[.,])?", r"\1 \2,", t, flags=re.I).strip(" ,").replace(",,", ",")      # a pause in the middle becomes a full stop
+    t = re.sub(r"\b(?:haste|waste|pasted|based) (?=(?:it|that|them) (?:to|in|into|on)\b)", "paste ", t, flags=re.I)
+    if TERMINAL.search(t) or re.search(r"\b(?:last|past|previous) (?:\w+ ){1,4}comments?\b", t, re.I):
+        return re.sub(r"\bcomment(s?)\b", r"command\1", t, flags=re.I)
+    return t
+
+
+def amount(words):
+    """How much of the terminal: {"last": 3} commands, {"lines": 20} or {"whole": True}. "the last two or three commands": 3."""
+    if hit := re.search(r"\b(?:last|past|previous|recent|latest) ((?:[\w-]+ ){0,5}?)(commands?|outputs?|lines?|results?)\b", commands(words), re.I):
+        said = [n for w in re.split(r"[ -]", hit[1].lower()) if (n := {"couple": 2, "few": 3, "some": 3, "several": 5}.get(w) or number(w))]
+        many = max(said) if said else 20 if hit[2].lower() == "lines" else 3 if hit[2].lower() == "commands" else 1
+        return {"lines": many} if hit[2].lower().startswith("line") else {"last": min(many, 50)}
+    if re.search(r"\b(?:all|everything|whole|entire|full|history)\b", words, re.I):
+        return {"whole": True}
+    return {"last": 1}
+
+
+ORDER = {w: i for i, w in enumerate("first second third fourth fifth sixth".split(), 1)} | {"top": 1, "1st": 1, "2nd": 2, "3rd": 3}
+NTH = r"(?:the |its |that )?(?:(first|second|third|fourth|fifth|sixth|top|1st|2nd|3rd)(?: (?:video|result|one|song|link|clip))?|it|that|video|song)"
+THEN = r"(?:[,.]? and then|[,.]? then|[,.]? and|[,.])"
+
+
+def watch(t):
+    """"open brave, on the existing YouTube tab search Brawlhalla and play the first video" as ("watch", "Brawlhalla\\n1\\ntab"), or None."""
+    lead = re.match(rf"(?:(?:open|go to|use|switch to|in|on)(?: up)? (?:the |my )?(?:brave|browser|google chrome|chrome)(?: browser)?{THEN}* *)?", t, re.I)
+    rest = t[lead.end():]
+    tab = re.match(rf"(?:(?:open|go to|use|switch to|in|on|from|and) )*(?:up )?(?:the |my |an? )?(existing |opened |already open |open |current |same )?youtube(?:\.com)?( tab| page| window)?"
+                   rf"(?: (?:which|that)(?: is|'s) (?:already )?open(?:ed)?)?(?:{THEN}+ *| +|$)", rest, re.I)
+    if tab:
+        rest = re.sub(r"^(?:and|then) ", "", rest[tab.end():], flags=re.I)
+        if not rest:
+            return ("tab", "youtube") if tab[1] or tab[2] else None
+    hit = re.fullmatch(rf"(?:search(?: for)?|find|look up|look for|type) (.+?)(?: (?:on|in) (?:the |my )?(existing |open |current |same )?youtube( tab)?)?{THEN} (?:then )?(?:play|open|click(?: on)?|start|watch|put on) (?:on )?{NTH}", rest, re.I)
+    if hit and (tab or hit[4] or "youtube" in t.lower()) and not re.search(r" (?:on|in) (?:google|amazon|github|linkedin|wikipedia|maps|the web)$", hit[1], re.I):
+        there = tab and (tab[1] or tab[2]) or hit[2] or hit[3]
+        return "watch", f"{hit[1]}\n{ORDER.get((hit[4] or 'first').lower(), 1)}\n{'tab' if there else ''}"
+    if hit := re.fullmatch(r"(?:play|watch|put on) (.+?)(?: videos?| songs?)? (?:on|in|from) (?:the |my )?(existing |open |current )?youtube( tab)?", rest, re.I):
+        return "watch", f"{hit[1]}\n1\n{'tab' if hit[2] or hit[3] else ''}"
+    if tab and (hit := re.fullmatch(r"(?:play|watch|put on) (?!the |it$|that$)(.+)", rest, re.I)):
+        return "watch", f"{hit[1]}\n1\n{'tab' if tab[1] or tab[2] else ''}"
+    if tab and (hit := re.fullmatch(r"(?:search(?: for)?|find|look up|look for|type) (.+?)", rest, re.I)):
+        return ("watch", f"{hit[1]}\n0\ntab") if tab[1] or tab[2] else ("search", f"youtube\n{hit[1]}")
     return None
 
 
@@ -143,9 +197,19 @@ def reflex(text):
         return re.fullmatch(pattern, t, re.I)
     if hit := m(r"(?:when|if|whenever) i say ['\"]?(.+?)['\"]?(?:, ?| )(?:then |you should |i mean |do |please )+(.+)|(?:when|if|whenever) i say ['\"]?([^,]+?)['\"]?, (.+)"):
         return "teach", clean(hit[1] or hit[3]) + "\n" + clean(hit[2] or hit[4])
+    if found := watch(t):
+        return found
+    if hit := m(r"(?:play|open|click(?: on)?|start|watch) (?:the )?(first|second|third|fourth|fifth|sixth|top|1st|2nd|3rd) (?:video|song|clip)"):
+        return "pick", str(ORDER[hit[1].lower()])
+    if hit := m(r"(?:open|go to|switch to|show)(?: me)? (?:the |my )?(?:existing |already open |open(?:ed)? )?([\w .-]{2,30}?) tab(?: (?:in|on) (?:the |my )?(?:brave|browser|chrome))?"):
+        if hit[1].lower() not in ("a", "new", "a new", "next", "the next", "previous", "last", "closed"):
+            return "tab", hit[1]
     for pattern, keys in SHORTCUTS.items():
         if m(pattern):
             return "keys", keys
+    if m(r"send(?: (?:it|this|that|the message|the mail|the prompt))?(?: now)?"):
+        return "click", "send"
+    t = commands(t)
     if hit := m(INTO):
         return "paste", hit[1]
     if hit := m(FROM):
@@ -220,18 +284,50 @@ def reflexes(text):
     whole = reflex(text)
     if whole and whole[0] in ("teach", "remember"):
         return [whole]
+    if whole and whole[0] in ("watch", "tab", "sum", "search") and " and " not in f"{whole[1]} ":
+        return [whole]
+    if whole and whole[0] == "type" and whole[1].endswith("\n"):
+        return [whole]
     if both := carry(clean(text)):
         return both
-    parts = re.split(r"(?:,? and then |,? then |; |, and (?=(?:open|search|set|turn|play|mute|close|go|copy|paste|click|scroll|refresh|reload)\b)"
-                     r"| and (?=(?:open|search|set|turn|play|mute|close|go to|copy|paste|click|scroll|refresh|reload)\b))",
-                     clean(text), flags=re.I)
-    done = [reflex(p) for p in parts]
+    done = [reflex(p) for p in pieces(commands(text))]
     if not done or not all(done):
         return None
     for i in range(len(done) - 1, 0, -1):             # "go to claude and paste it": paste knows how to get there and where to write
         if done[i] == ("keys", "ctrl+v") and done[i - 1][0] in ("app", "focus"):
             done[i - 1:i + 1] = [("paste", done[i - 1][1])]
     return done
+
+
+VERBS = r"(?:answer|reply|show|check|fill|start|watch|put|download|add|open|search|set|turn|play|mute|close|go|copy|paste|click|press|scroll|refresh|reload|type|write|switch|select|send|find|take|lock|pause|make|tell|read)"
+
+
+def pieces(text):
+    """The sentences and steps of a request: "open brave, search for x. Then close it"."""
+    return [p for p in re.split(rf"(?:[,.;]? and then |[,.;]? then |; |[.!?] +(?=[A-Z])|[.!?] +(?={VERBS}\b)|, and (?={VERBS}\b)|, (?={VERBS}\b)| and (?={VERBS}\b))",
+                                clean(text), flags=re.I) if p.strip()]
+
+
+ASKS = re.compile(rf"(?:{VERBS[3:-1]}|create|make|book|order|buy|call|message|mail|email|post|apply|delete|remove|move|rename|increase|decrease|keep|repeat|continue|use|draw|explain|summari[sz]e|"
+                  r"translate|compare|calculate|remember|note|remind|look|visit|launch|run|save|undo|redo|zoom|sort|solve|fix|clean|sign|log|join|start|try|help|get|bring|what|which|who|where|when|how|why|"
+                  r"tell|please|can you|could you|i want|i need|in|on|from|then|and|after|also|next|again|first|if|whenever|louder|quieter|brighter|darker)\b", re.I)
+
+
+def wanted(text):
+    """Sounds like something for me, not like talk with somebody next to you. Only asked while the microphone stays on."""
+    text = clean(text) or text
+    return bool(reflexes(text)) or bool(ASKS.match(text)) and len(text.split()) > 1 or Memory.key(text) in Memory().data["phrases"]
+
+
+def begin(text):
+    """The first steps of a longer task that need no AI, so that something happens at once: "open brave and answer Asha" opens Brave first."""
+    first = []
+    for piece in pieces(text)[:-1]:
+        step = reflex(piece)
+        if not step or step[0] not in ("app", "url", "search", "tab", "copy", "volume", "brightness", "mute"):
+            break
+        first.append(step)
+    return first
 
 
 UNITS = {"second": 1, "sec": 1, "minute": 60, "min": 60, "hour": 3600}
@@ -281,7 +377,7 @@ def best_app(want, apps):
 
 
 # ------------------------------------------------------------------ where a request belongs
-HERE = re.compile(r"\b(?:this|these|here|current|selected|my (?:own )?screen|the screen|on screen|active window|in front)\b", re.I)
+HERE = re.compile(r"\b(?:this|these|here|current|selected|existing|already open|open(?:ed)? tab|play|watch|my (?:own )?screen|the screen|on screen|active window|in front)\b", re.I)
 BEHIND = re.compile(r"[, ]*\b(?:in|on) (?:the |a |an )?(?:background|(?:new|other|another|second|separate|different) (?:screen|window|workspace|desktop|desk|page))\b[, ]*", re.I)
 BROWSERS = ("brave", "firefox", "chrom", "zen", "vivaldi", "opera", "edge")
 
@@ -510,7 +606,7 @@ ACTIONS = {
     "click_at": "x, y: a place in the PICTURE from 0 to 1000 and text: what is there. Only when there is a PICTURE and ELEMENTS does not list it",
     "scroll": "direction: up or down", "open_site": "text: a web address to open in the browser, like mail.google.com", "search_web": "text: what to search for on the web", "read_screen": "nothing: reads all text on the screen as a picture, when what you need is not in ELEMENTS",
     "wait": "nothing: the screen is still loading",
-    "copy": "text: terminal (the output of its last command), selection, link or page. Puts it on the clipboard", "paste": "app: the app to paste the clipboard in",
+    "copy": "text: terminal (or: last 3 commands of the terminal), selection, link or page. Puts it on the clipboard", "paste": "app: the app to paste the clipboard in",
     "ask": "text: a question for the user, only when you cannot go on without the answer", "done": "text: one short sentence about the result"}
 SCHEMA = {"type": "object", "properties": {
     "thought": {"type": "string", "maxLength": 90}, "action": {"type": "string", "enum": list(ACTIONS)}, "number": {"type": "integer"},
@@ -762,6 +858,9 @@ class Agent:
         self.eyes, self.read_all, self.panel, self.shot, self.away = eyes or Eyes(), False, (0, 0, 0, 0), None, False
         self.quick, self.calm, self.told = True, False, False           # quick: on your screen; calm: Enter in a search field sends nothing
         self.wrote = ""                               # the last thing it wrote: shown when it asks to send
+        self.before, self.hints = [], []              # what you asked just before; what you say while it works
+
+    hold = threading.Event()                          # set while you are talking: nothing is pressed until you have finished
 
     @staticmethod
     def shell(*args):
@@ -775,6 +874,9 @@ class Agent:
             raise Trouble(f"That did not work ({os.path.basename(args[0])}).")
 
     def check(self):
+        end = time.monotonic() + 25
+        while self.hold.is_set() and not self.halt.is_set() and time.monotonic() < end:
+            time.sleep(.04)
         if self.halt.is_set():
             raise Stopped("Stopped.")
 
@@ -816,7 +918,7 @@ class Agent:
                 self.must("niri", "msg", "action", "focus-window" if kind == "focus" else "close-window", "--id", str(window["id"]))
                 return f"Here is {value}." if kind == "focus" else f"Closed {value}."
             return self.open_app(value)
-        if kind in ("copy", "paste", "click", "fill"):
+        if kind in ("copy", "paste", "click", "fill", "watch", "pick", "tab"):
             self.hand.take()
             return getattr(self, kind)(*value.split("\n"))
         if kind in ("type", "keys", "scroll"):
@@ -863,11 +965,13 @@ class Agent:
 
     def copy(self, what, source=""):
         if TERMINAL.search(source) or not source and TERMINAL.search(what):
-            got = self.view.service("terminal", whole=bool(re.search(r"\b(?:all|everything|whole|entire|full|history)\b", what, re.I)))
+            part = amount(f"{what} {source}")
+            got = self.view.service("terminal", **part)
             if got.get("error"):
                 raise Trouble(got["error"])
-            return f"Copied {got['lines']} line{'s' * (got['lines'] != 1)} from the terminal."
-        if source:
+            many = got.get("commands") or 0
+            return f"Copied {got['lines']} line{'s' * (got['lines'] != 1)}" + (f" of {many} command{'s' * (many != 1)}." if many else " from the terminal.")
+        if source and not re.match(r"(?:this|here|the (?:page|screen|window)|page|screen)\b", source, re.I):
             self.bring(source)
         _, here = self.front()
         expect = {"window_id": here["id"]} if here else "none"
@@ -923,7 +1027,7 @@ class Agent:
         except Unsure:                                # the app does not name it: read the screen
             elements = self.nearest(name, self.see()) if self.eyes.there() else []
             number = self.find(name, elements)
-        self.told = self.memory.key(name) == "send" == self.memory.key(elements[number - 1]["name"])      # you just said it yourself
+        self.told = self.memory.key(name) == "send" and self.memory.key(elements[number - 1]["name"]).split()[0] == "send"      # you just said it yourself
         try:
             line, note = self.act("click", {"number": number}, windows, here, elements, "")
         finally:
@@ -938,6 +1042,102 @@ class Agent:
         if note.startswith(("failed", "not allowed")):
             raise Unsure
         return f"Wrote it in {name}."
+
+    # ---- the browser you have open
+    def tab(self, name, new=True):
+        """Goes to the open tab called name. True, or False when there is none (new: then it opens the site)."""
+        key, mine = name.lower().strip(), [w for w in self.windows() if any(b in str(w.get("app_id")).lower() for b in BROWSERS)]
+        mine.sort(key=lambda w: (key not in str(w.get("title")).lower(), not w.get("is_focused")))
+        for w in mine[:3]:
+            self.hand.call("focus", window_id=w["id"])
+            if key in str(w.get("title")).lower():
+                return f"Here is {name}."
+            for e in self.list(w["id"]):
+                if e["role"].endswith("tab") and key in e["name"].lower() and e["ref"]:
+                    if "error" not in self.hand.call("activate_element", element=e["ref"], expect={"window_id": w["id"]})[0]:
+                        self.settle(1500)
+                        return f"Here is {name}."
+        if not new:
+            return ""
+        if key not in HOMES and "." not in key:
+            raise Trouble(f"I see no open tab called {name}.")
+        self.go_to("https://" + HOMES.get(key, key))
+        return f"There was no {name} tab. Opening it."
+
+    def watch(self, words, n="1", where=""):
+        """YouTube: searches, in the tab you already have if you said so, and plays the n-th video."""
+        url = SITES["youtube"] + urllib.parse.quote_plus(words)
+        self.view.say(f"Searching YouTube for {words}")
+        if where and self.tab("youtube", new=False):
+            here = self.front()[1]
+            expect = {"window_id": here["id"]} if here else "none"
+            self.hand.call("key", keys=["ctrl+l"], expect=expect)
+            data = self.hand.call("type_text", text=url, submit=True, expect=expect)[0]
+            if "error" in data:
+                raise Trouble(f"I could not search ({str(data['error'])[:80]}).")
+        else:
+            self.go_to(url)
+        self.settle(5000)
+        return self.pick(n, words) if int(n) else f"YouTube results for {words}."
+
+    LENGTH = re.compile(r"\b\d+ (?:hours?|minutes?|seconds?)\b|\b[\d.,]+ ?[kmb]?(?: (?:million|thousand|lakh|crore))? views\b", re.I)
+
+    def videos(self, elements, words=""):
+        """The videos of a YouTube page from top to bottom, one per row. No Shorts, no advertisements."""
+        found = []
+        for e in sorted((e for e in elements if e["box"] and e["can"] and self.LENGTH.search(e["name"]) and len(e["name"]) > 14), key=lambda e: e["box"][1]):
+            if re.search(r"play short|\bshorts\b|sponsored|\bad\b", e["name"], re.I) or e["box"][1] < 60:
+                continue
+            if not found or e["box"][1] - found[-1]["box"][1] > 90:
+                found.append(e)
+        want = self.memory.words(words)
+        return [e for e in found if want & self.memory.words(e["name"])] or found
+
+    def pick(self, n, words=""):
+        """Plays the n-th video of the YouTube page in front, and looks whether it really started."""
+        n = int(n)
+        for turn in range(7):
+            self.check()
+            here = self.front()[1]
+            if not here or not any(b in str(here.get("app_id")).lower() for b in BROWSERS):
+                raise Unsure
+            found = self.videos(self.list(here["id"]), words)
+            if len(found) < n and turn > 1 and self.eyes.there():      # the page names nothing: read it. A title stands right above its "12K views"
+                seen = self.see()
+                rows = [e for e in seen if re.search(r"\bviews\b", e["name"], re.I)]
+                above = [max((t for t in seen if 0 < v["box"][1] - t["box"][1] < 70 and abs(v["box"][0] - t["box"][0]) < 30), key=lambda t: -t["box"][1], default=None) for v in rows]
+                found = [t for t in above if t]
+            if len(found) >= n:
+                break
+            self.halt.wait(.5)
+        else:
+            raise Unsure
+        video, title = found[n - 1], str(here.get("title"))
+        name = re.split(r"(?: by .+?)? \d+[\d.,]* ?(?:views|hours?|minutes?|seconds?)\b", video["name"])[0][:70]
+        self.view.say(f"Playing {name}")
+        for way in ("name", "place"):                 # some pages react only to a real click
+            self.check()
+            left, top, wide, high = video["box"]
+            self.view.hand(left + min(wide, 400) / 2, top + high / 2, min(wide, 900), high)
+            self.view.tap()
+            if way == "name" and video["ref"]:
+                self.hand.call("activate_element", element=video["ref"], expect={"window_id": here["id"]})
+            else:
+                self.press_seen(video)
+            for _ in range(12):
+                self.halt.wait(.25)
+                if str((self.front()[1] or {}).get("title")) != title:      # the title of the window is the title of the video now
+                    return f"Playing {name}."
+        raise Unsure
+
+    def list(self, window):
+        """Everything in a window, in its own order."""
+        for _ in range(3):
+            listing = self.hand.call("elements", window_id=window, limit=500, interactive_only=False, format="json")[0]
+            if not listing.get("building"):
+                break
+            self.halt.wait(.6)                        # a browser starts describing its page only when asked
+        return parse_elements(listing)
 
     def go_to(self, url):
         self.must("niri", "msg", "action", "spawn", "--", "xdg-open", url)
@@ -959,6 +1159,9 @@ class Agent:
 
     def open_app(self, name):
         found = best_app(name, self.list_apps())
+        if not found and name.lower() in HOMES:
+            self.go_to("https://" + HOMES[name.lower()])
+            return f"Opening {name}."
         if not found:
             raise Trouble(f"I can't find an app called {name}.")
         self.must("niri", "msg", "action", "spawn", "--", "gtk-launch", found[0].removesuffix(".desktop"))
@@ -977,12 +1180,7 @@ class Agent:
             self.halt.wait(.15)
         elements, texts = [], []
         if here:
-            for _ in range(3):
-                listing, _, _ = self.hand.call("elements", window_id=here["id"], limit=500, interactive_only=False, format="json")
-                if not listing.get("building"):
-                    break
-                self.halt.wait(1.0)                   # a browser starts describing its page only when asked
-            everything = parse_elements(listing)
+            everything = self.list(here["id"])
             elements = [e for e in everything if e["can"] and (e["name"] or "editable" in e["states"]) and "disabled" not in e["states"]]
             names, texts = {e["name"] for e in elements}, []
             for e in everything:
@@ -1067,6 +1265,8 @@ class Agent:
         for task in examples:
             parts.append(f"THIS WORKED FOR \"{task['goal']}\"\n" + "\n".join(f"{i}. {s}" for i, s in enumerate(task["steps"][:10], 1)))
         parts += [page] + (["The PICTURE shows the whole screen."] if picture else [])
+        if self.before:
+            parts.append("JUST BEFORE THIS THE USER ASKED (already done, only to understand the TASK)\n" + "\n".join("- " + b for b in self.before[-3:]))
         parts += [f"TASK: {goal}", "DONE SO FAR\n" + ("\n".join(f"{i}. {d}" for i, d in enumerate(done[-10:], 1)) or "nothing yet"), "Your next action:"]
         return "\n\n".join(parts)
 
@@ -1120,21 +1320,33 @@ class Agent:
         return str(self.mind.ask(SPEAK, f"SCREEN\n{page}\n\nTHE USER ASKS: {question}", SPOKEN).get("answer") or "I could not read it.")
 
     def once(self, request, patient=False):
-        plain = None if patient else reflexes(request)
-        if plain and all(self.possible(kind, value) for kind, value in plain):
-            said, begun = "", []
-            for kind, value in plain:
-                self.check()
-                try:
-                    said = self.do(kind, value)
-                except Unsure:
-                    return self.think_now(request, patient, begun)
-                self.view.say(said)
-                begun.append(said)
-                if len(plain) > 1:
-                    self.halt.wait(1.2 if kind in ("app", "url", "search") else .05)
-            return said
-        return self.think_now(request, patient)
+        plain = None if patient else reflexes(self.on_page(request))
+        whole = bool(plain) and all(self.possible(kind, value) for kind, value in plain)
+        said, begun = "", []
+        for kind, value in plain if whole else begin(request) if not patient else ():
+            if not whole and not self.possible(kind, value):
+                break
+            self.check()
+            try:
+                said = self.do(kind, value)
+            except Unsure:
+                whole = False
+                break
+            self.view.say(said)
+            begun.append(said)
+            self.trail = begun
+            if (kind, value) != (plain or [None])[-1]:    # more to come: the app needs a moment
+                self.halt.wait(1. if kind in ("app", "url", "search") else .05)
+        return said if whole else self.think_now(request, patient, begun)
+
+    def on_page(self, request):
+        """"search Brawlhalla" while you look at YouTube means YouTube. Say google, or "on the web", for the other one."""
+        hit = re.fullmatch(r"(?:search(?: for)?|look up|look for|find) (.+?)", clean(request), re.I)
+        if hit and not re.search(r"\b(?:on|in) (?:the )?(?:web|internet|browser|" + "|".join(SITES) + r")\b", request, re.I):
+            front = next((w for w in self.windows() if w.get("is_focused")), {})
+            if any(b in str(front.get("app_id")).lower() for b in BROWSERS) and re.search(r"\byoutube\b", str(front.get("title")), re.I):
+                return f"on the open youtube tab search {hit[1]}"
+        return request
 
     def think_now(self, request, patient=False, begun=()):
         self.mind.ready()
@@ -1144,7 +1356,7 @@ class Agent:
     def possible(self, kind, value):
         """"open the second result" sounds like an app but is not one: that needs thinking."""
         if kind == "app":
-            return bool(best_app(value, self.list_apps()))
+            return value.lower() in HOMES or bool(best_app(value, self.list_apps()))
         return kind not in ("focus", "quit") or bool(self.window(value)) or kind == "focus" and bool(best_app(value, self.list_apps()))
 
     def window(self, name):
@@ -1178,6 +1390,8 @@ class Agent:
             done.append(f"not finished yet: {verdict.get('missing') or 'look at the screen'}")
         for _ in range(PATIENCE if patient else STEPS):
             self.check()
+            while self.hints:                         # you said something while it worked
+                done.append(f"the user says now: {self.hints.pop(0)}")
             windows, here, elements, texts = self.look(goal)
             page = self.describe(windows, here, elements, texts)
             image = None
@@ -1283,7 +1497,7 @@ class Agent:
             return "read the whole screen", "" if self.eyes.there() else "not possible"
         if action in ("copy", "paste"):
             try:
-                return (self.paste(str(a.get("app") or text)) if action == "paste" else self.copy(*(("output", "terminal") if TERMINAL.search(text) else (text, "")))), ""
+                return (self.paste(str(a.get("app") or text)) if action == "paste" else self.copy(*((text, "terminal") if TERMINAL.search(text) else (text, "")))), ""
             except Unsure:
                 return f"copy {text[:40]}", "say terminal, selection, link or page"
             except NeedsScreen:
@@ -1456,6 +1670,9 @@ class DeskAgent(Agent):
 
     def open_app(self, name):
         found = best_app(name, self.list_apps())
+        if not found and name.lower() in HOMES:
+            self.go_to("https://" + HOMES[name.lower()])
+            return f"Opening {name}."
         if not found:
             raise Trouble(f"I can't find an app called {name}.")
         browser = any(b in f"{found[0]} {found[1]}".lower() for b in BROWSERS)
@@ -1757,9 +1974,12 @@ def serve():
     jobs, rest = Jobs(desk, agent, control), None
     tell(ready=True, boxed=boxed)
 
+    line, doing, recent = queue.Queue(), threading.Event(), []      # what you asked for and is not done yet; the last minutes
+
     def work(text):
         with jobs.busy:
             agent.last, agent.memory, began = None, Memory(), time.monotonic()      # the panel may have changed the file
+            agent.trail, agent.hints[:] = [], []
             try:
                 said, good = agent.run(text), True
                 agent.memory.used(text)
@@ -1772,7 +1992,25 @@ def serve():
                 log(why)
             clock(agent, "screen", time.monotonic() - began)
             note(text, "screen", {True: "done", None: "stopped"}.get(good, "failed"), said, getattr(agent, "trail", []), time.monotonic() - began)
-        tell(done=said, good=good, learned=bool(good and agent.last), goal=text)
+        tell(done=said, good=good, learned=bool(good and agent.last), goal=text, left=line.qsize())
+
+    def queue_up():
+        """One request after the other. What you say meanwhile waits in line, nothing is lost."""
+        while True:
+            text = line.get()
+            doing.set()
+            tell(begin=text, left=line.qsize())
+            now = time.monotonic()
+            recent[:] = [(at, said) for at, said in recent if now - at < 180][-3:]
+            agent.before = desk.before = [said for _, said in recent]
+            try:
+                new(text)
+            except Exception as why:  # noqa: BLE001 — the line goes on whatever happens
+                log(why)
+                tell(done=f"Something went wrong ({type(why).__name__}).", good=False, learned=False, goal=text, left=line.qsize())
+            recent.append((time.monotonic(), text))
+            if line.empty():
+                doing.clear()
 
     def warm():
         mind.warm()
@@ -1783,9 +2021,7 @@ def serve():
         if place(meant, agent.windows(), apps) == "desk":
             first = jobs.now is None and jobs.todo.empty()
             jobs.add(meant)
-            tell(done="On it, in the background. Keep working." if first else "Noted. It starts when the task before it is done.", good=True, learned=False, goal=text)
-        elif jobs.busy.locked():
-            tell(done="A task is using your screen right now. Try again in a moment.", good=False, learned=False, goal=text)
+            tell(done="On it, in the background. Keep working." if first else "Noted. It starts when the task before it is done.", good=True, learned=False, goal=text, left=line.qsize())
         else:
             work(text)
 
@@ -1793,18 +2029,22 @@ def serve():
         thread = threading.Thread(target=what, args=args, daemon=True)
         thread.start()
         return thread
-    worker = None
+    start(queue_up)
     for text in sys.stdin:
         order = json.loads(text)
-        busy, job = worker is not None and worker.is_alive(), order.get("job")
+        busy, job = doing.is_set() or not line.empty(), order.get("job")
         if "apps" in order:
             apps[:] = [tuple(a) for a in order["apps"]]
         elif "panel" in order:
             agent.panel = tuple(order["panel"])
-        elif "run" in order and not busy:
+        elif "run" in order:
             if rest:
                 rest.cancel()
-            worker = start(new, order["run"])
+            line.put(order["run"])
+        elif "hold" in order:                         # you are talking: it listens first and goes on after that
+            Agent.hold.set() if order["hold"] else Agent.hold.clear()
+        elif "hint" in order:
+            (agent if doing.is_set() else desk).hints.append(order["hint"])
         elif "answer" in order:
             (agent.view if not job or isinstance(agent.view, Borrowed) and agent.view.job == job else desk.view).reply(order["answer"])
         elif "served" in order:
@@ -1813,6 +2053,8 @@ def serve():
         elif "halt" in order and job:
             jobs.stop(job)
         elif "halt" in order:
+            while not line.empty():
+                line.get()
             agent.halt.set()
             view.reply(None)
         elif "now" in order:

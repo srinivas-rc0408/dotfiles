@@ -1,8 +1,10 @@
 #!/usr/bin/python3
 """s10-hand-ear — turns speech into text on this laptop. Started by s10-hand, in the same lock-box: it cannot reach the internet.
 
-stdin:  listen | cancel | done        stdout, one JSON per line:  {"ready": true}  {"level": 0..1}  {"heard": "..."}  {"error": "..."}
-It listens only between "listen" and the end of your sentence. Nothing is written to disk.
+stdin:  listen (one sentence) | stay (sentence after sentence) | done (that was the sentence) | cancel (microphone off)
+stdout, one JSON per line:  {"ready": true}  {"level": 0..1}  {"speech": true}  {"part": "words so far"}  {"heard": "..."}  {"end": true}  {"error": "..."}
+While you are still talking it already works out what you said, so the text is there the moment you stop. Between "listen" or "stay"
+and "end" the microphone is on, at no other time. Nothing is written to disk.
 The words it should know (names of your apps, places, people) are lines in words.txt next to memory.json.
 Needs s10-hand-setup (sherpa-onnx, Qwen3-ASR, Silero).
 """
@@ -54,7 +56,17 @@ import numpy as np  # noqa: E402
 import sherpa_onnx  # noqa: E402
 
 HERE = Path(sys.argv[1])                              # ~/.local/share/s10-hand/ear
-PAUSE, WAIT, LONGEST = .62, 7., 28.                   # seconds: silence that ends a sentence; patience for the first word; the most the model can take at once
+WAIT, LONGEST = 8., 24.                                # seconds: patience for the first word (listen); the most the model can take at once
+PEEK, PAUSE, THINKING = .4, 1.0, 2.2                   # seconds of silence: work out the words so far; the sentence is over; you are looking for a word
+OPEN_END = re.compile(r"(?:\b(?:and|then|to|the|a|an|on|in|into|from|for|with|of|my|or|so|but|that|also|this|is|search|type|copy|open|play|find|go|last|first|existing|please|uh|um|hmm|n)|[,…-]|\.\.\.)$", re.I)
+
+
+def patience(text):
+    """How long a silence may be before the sentence is over. "Open Brave and" is not over; after "Open Brave" there is often more."""
+    text = text.strip()
+    if OPEN_END.search(text.rstrip(" .") if not text.endswith("...") else text):
+        return THINKING
+    return 1.4 if len(text.split()) <= 3 and re.match(r"(?:open|go|switch|copy|search|in|on)\b", text, re.I) else PAUSE
 
 
 def say(**what):
@@ -90,28 +102,69 @@ class Ear:
         row = " ".join(self.words[1:5]).lower()        # unclear sound can make the model recite its word list
         return "" if row in text.lower().replace(",", "") else text
 
-    def listen(self, chunks, told=lambda: None, level=lambda _v: None, over=lambda: None):
-        """The sentence as text. told() returns "cancel", "done" or None. chunks: pieces of 512 samples."""
+    def listen(self, chunks, told=lambda: None, tell=lambda **_: None, stay=False):
+        """Yields each sentence as text. told() returns "cancel", "done" or None. chunks: pieces of 512 samples, as they come."""
         self.vad.reset()
-        heard, first, last, shown = [], None, 0, 0
+        heard, first, last, shown, i, sums = [], None, 0, 0., 0, None      # sums: (up to which piece, the thread's box) of the text so far
         for i, chunk in enumerate(chunks):
             word, now = told(), i * CHUNK / RATE
             if word == "cancel":
-                return None
+                return
             heard.append(chunk)
             self.vad.accept_waveform(chunk)
+            while not self.vad.empty():                # it collects the spoken parts; only whether you speak is needed
+                self.vad.pop()
             if self.vad.is_speech_detected():
-                first, last = i if first is None else first, i
+                if first is None:
+                    first = len(heard) - 1
+                    tell(speech=True)
+                last = len(heard) - 1
             if now - shown > .045:
                 shown = now
-                level(round(min(1., float(np.sqrt(np.mean(chunk ** 2))) * 9), 2))
-            quiet = (i - last) * CHUNK / RATE
-            if word == "done" or now > LONGEST or (first is None and now > WAIT) or (first is not None and quiet > PAUSE):
-                break
-        over()                                         # the microphone is off again before the thinking starts
-        if first is None:
-            return ""
-        return self.text(np.concatenate(heard[max(0, first - 18):] + [np.zeros(RATE // 4, np.float32)]))
+                tell(level=round(min(1., float(np.sqrt(np.mean(chunk ** 2))) * 9), 2))
+            if first is None:
+                heard = heard[-40:] if stay else heard      # what came before your first word is not kept
+                if word == "done" or not stay and now > WAIT:
+                    yield ""
+                    if not stay:
+                        return
+                continue
+            quiet, over = (len(heard) - 1 - last) * CHUNK / RATE, word == "done" or len(heard) * CHUNK / RATE > LONGEST
+            if quiet > PEEK and (not sums or sums[0] != last):
+                sums = (last, self.behind(heard, first))
+            if sums and sums[0] == last and quiet > PEEK and sums[1].text is not None and not sums[1].shown:
+                sums[1].shown = True
+                if sums[1].text:
+                    tell(part=sums[1].text)
+            if not over and quiet > PAUSE and (sums[1].text is not None or quiet > 3.5):      # still working it out: keep listening, you may go on
+                over = quiet > patience(sums[1].wait())
+            if not over:
+                continue
+            text = sums[1].wait() if sums and sums[0] == last else self.behind(heard, first).wait()
+            heard, first, last, sums = heard[last + 8:], None, 0, None      # the start of your next sentence may be in there already
+            self.vad.reset()
+            yield text
+            if not stay:
+                return
+        if first is not None:                         # the sound ended in the middle of a sentence
+            yield self.behind(heard, first).wait()
+
+    def behind(self, heard, first):
+        """The text of the sound so far, worked out next to the listening."""
+        sound = np.concatenate(heard[max(0, first - 18):] + [np.zeros(RATE // 4, np.float32)])
+
+        class Box(threading.Thread):
+            text, shown = None, False
+
+            def run(box):
+                box.text = self.text(sound)
+
+            def wait(box):
+                box.join()
+                return box.text or ""
+        box = Box(daemon=True)
+        box.start()
+        return box
 
 
 def check(ear):
@@ -121,13 +174,15 @@ def check(ear):
         assert f.getframerate() == RATE
     sound = np.concatenate([np.zeros(RATE, np.float32), sound, np.zeros(RATE * 2, np.float32)])
     began = time.monotonic()
-    words = ear.listen([sound[i:i + CHUNK] for i in range(0, len(sound) - CHUNK, CHUNK)])
+    words = " ".join(ear.listen([sound[i:i + CHUNK] for i in range(0, len(sound) - CHUNK, CHUNK)]))
     print(f"{words}\n({time.monotonic() - began:.1f} s for {len(sound) / RATE:.0f} s of speech)")
     return 0 if len(words) > 20 else 1
 
 
 def main():
     global early
+    sys.stderr = os.fdopen(os.dup(2), "w", buffering=1)      # errors of this program go to the log, the chatter of the library does not
+    os.dup2(os.open(os.devnull, os.O_WRONLY), 2)
     ear = Ear()
     if sys.argv[2:] == ["--check"]:
         return check(ear)
@@ -146,7 +201,7 @@ def main():
             return 0
         if order == "bye":
             return 0
-        if order != "listen":
+        if order not in ("listen", "stay"):
             continue
 
         def told():
@@ -162,10 +217,16 @@ def main():
         except OSError:
             say(error="No microphone program (parec). Install libpulse.")
             continue
-        text = ear.listen(sound, told, lambda v: say(level=v), lambda: (sound.close(), say(end=True)))
-        sound.close()
-        if text is not None:
-            say(heard=text)
+        try:
+            for text in ear.listen(sound, told, say, order == "stay"):
+                if order == "listen":
+                    sound.close()                      # off before the answer goes out
+                    say(end=True)
+                say(heard=text)
+        finally:
+            sound.close()
+        if order == "stay":
+            say(end=True)
 
 
 if __name__ == "__main__":

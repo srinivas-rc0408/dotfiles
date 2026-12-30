@@ -141,13 +141,17 @@ the screen, and `niri-computer-use` presses them. You see the hand go there firs
   Sign in once with gear, "Sign in to websites". Say "in the background" or "on my screen" to choose yourself.
 - **It sees**: buttons by the names the app gives them, and where an app gives none (Telegram, games, pictures) `s10-hand-see` reads
   the text on the screen. "What is on my screen?" or "summarise this page" answers in words.
-- **Plain steps need no AI** and take about a second: "copy the output from terminal and paste it in claude chat", "click compose",
+- **It stays awake.** Win+H, then sentence after sentence. It never takes your keyboard. What you say while it works waits in line; it holds still
+  while you speak. "Stop" ends the work, "no, the second one" corrects it. After 20 s without a word (90 s while it works) the microphone goes off;
+  also when a video plays or a call is on. Click the pill, or Win+Shift+H, to type.
+- **Plain steps need no AI** and take about a second: "copy the output from terminal and paste it in claude chat", "copy the last 3 commands output and paste it in claude",
+  "on the open youtube tab search brawlhalla and play the first video", "click compose",
   "new tab", "go back", "type hello in the search box", "copy the link and paste it in telegram". It pastes, it does not send.
-  Nothing is ever typed in a terminal: Ghostty hands over its text on one fixed shortcut (`write_scrollback_file` in its config).
+  Nothing is ever typed in a terminal: Ghostty hands over its text on one fixed shortcut (`write_screen_file` in its config).
 - **It keeps going**: "press refresh 3 times", "check my mail every 5 minutes until Asha answers", "keep looking for a phone under
-  15000 until you find one", "next song again and again". Win+H stops it; it also stops after 6 hours or three failures in a row.
+  15000 until you find one", "next song again and again". "Stop" ends it; it also stops after 6 hours or three failures in a row.
 - **It asks** before it sends, deletes, buys or posts. It never types passwords or into terminals. `Win+Shift+Esc` stops it at once
-  (`niri-computer-use resume` allows it again), `Win+H` or Esc stops the task.
+  (`niri-computer-use resume` allows it again), "stop" or the cross ends the task.
 - **It learns**: ask the same again and it repeats what worked, without the AI choosing the steps. "That was wrong" removes a task and
   asks what you wanted instead. "Remember that ..." adds a fact; "when I say study mode, open code and set volume to 20" makes a command.
   Your standing instructions are behind the gear. All of it is in `~/.local/share/s10-hand`, as plain files.

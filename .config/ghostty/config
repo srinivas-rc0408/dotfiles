@@ -16,7 +16,7 @@ confirm-close-surface = false
 copy-on-select = clipboard
 
 # "copy the output from terminal" (s10-hand): writes the text to a file and puts its name on the clipboard
-keybind = ctrl+shift+alt+f12=write_scrollback_file:copy
+keybind = ctrl+shift+alt+f12=write_screen_file:copy
 
 # instant new windows: one resident instance, every launch is a new window in it
 gtk-single-instance = true

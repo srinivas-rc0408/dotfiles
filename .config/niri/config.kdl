@@ -437,6 +437,7 @@ binds {
     Mod+Return hotkey-overlay-title="Terminal" { spawn "ghostty"; }
     Mod+T hotkey-overlay-title=null { spawn "ghostty"; }
     Mod+H repeat=false hotkey-overlay-title="The hand: say it or type it" { spawn-sh "gapplication action dev.s10.hand toggle 2>/dev/null || exec /usr/bin/python3 ~/.local/bin/s10-hand"; }
+    Mod+Shift+H repeat=false hotkey-overlay-title="The hand: type it" { spawn-sh "gapplication action dev.s10.hand type 2>/dev/null || exec /usr/bin/python3 ~/.local/bin/s10-hand --type"; }
     Mod+J hotkey-overlay-title="Brave" { spawn "brave"; }
     Mod+K hotkey-overlay-title="Firefox" { spawn "firefox"; }
     Mod+L hotkey-overlay-title="Claude Code" { spawn "ghostty" "-e" "fish" "-lc" "claude"; }

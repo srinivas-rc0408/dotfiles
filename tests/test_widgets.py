@@ -714,7 +714,7 @@ class HandTests(unittest.TestCase):
 
             def service(self, what, **more):
                 test.served.append((what, more))
-                return {"lines": 42}
+                return {"lines": 42, "commands": more.get("last")}
 
             def say(self, *_):
                 pass
@@ -864,7 +864,7 @@ class HandTests(unittest.TestCase):
         pressed = []
         agent.press_seen = lambda e: pressed.append(e["name"]) or {}
         said = agent.run("Copy the output from terminal and paste it in Claude chat.")
-        self.assertEqual((said, self.served, agent.mind.prompts), ("Pasted in Claude. Not sent.", [("terminal", {"whole": False})], []))
+        self.assertEqual((said, self.served, agent.mind.prompts), ("Pasted in Claude. Not sent.", [("terminal", {"last": 1})], []))
         calls = [c for c in agent.hand.calls if c[0] in ("focus", "key")]
         self.assertEqual(calls, [("focus", {"window_id": 1}), ("key", {"keys": ["ctrl+v"], "expect": {"window_id": 1}})])
         self.assertEqual(pressed, ["Message Claude"])
@@ -875,9 +875,76 @@ class HandTests(unittest.TestCase):
         part = {"re": re}
         exec(source[source.index("PROMPT = re.compile"):source.index("def terminal_text")], part)
         text = "\n~ took 5s\n❯ ls\na\nb\n\n~\n❯ make\nok 1\n\nok 2\n\n~/x took 2s\n❯ \n"
-        self.assertEqual(part["last_output"](text), "ok 1\n\nok 2")
-        self.assertEqual(part["last_output"]("no prompt\nhere\n"), "no prompt\nhere")
-        self.assertEqual(part["last_output"]("user@pc:~$ date\nMonday\n"), "Monday")
+        self.assertEqual(part["last_output"](text), ("ok 1\n\nok 2", 1))
+        self.assertEqual(part["last_output"](text, 3), ("❯ ls\na\nb\n\n❯ make\nok 1\n\nok 2", 2))
+        self.assertEqual(part["last_output"]("no prompt\nhere\n"), ("no prompt\nhere", 0))
+        self.assertEqual(part["last_output"]("user@pc:~$ date\nMonday\n"), ("Monday", 1))
+        config = (Path(__file__).resolve().parents[1] / ".config/ghostty/config").read_text()
+        self.assertIn("write_screen_file:copy", config)      # the scrollback file leaves out what is still on the screen: the last commands
+
+    def test_how_much_of_the_terminal(self):
+        for said, want in {
+            "Copy the last two or three comments output and paste it to Claude.": {"last": 3}, "copy the output of the last 2 commands and paste to cloud": {"last": 2},
+            "Copy the last three commands. Output N. Paste it to Claude.": {"last": 3}, "copy everything from the terminal. Paste it to Claude.": {"whole": True},
+            "copy last command output to claude": {"last": 1}, "copy the last 20 lines from terminal and paste it in claude": {"lines": 20},
+        }.items():
+            steps = self.b.reflexes(said)
+            self.assertEqual([k for k, _ in steps], ["copy", "paste"], said)
+            self.assertEqual(self.b.amount(steps[0][1].replace("\n", " ")), want, said)
+
+    def test_the_whole_youtube_sentence(self):
+        """"Open Brave" was done and the rest was lost."""
+        r = self.b.reflexes
+        for said in ("Open Brave on the existing YouTube tab, search Brawlhalla and play the first video.",
+                     "Open Brave. On the existing YouTube tab, search Brawlhalla. And play the first video.",
+                     "Open Brave, and the existing YouTube tab. Search Brawlhalla, and play the first video."):
+            self.assertEqual(r(said), [("watch", "Brawlhalla\n1\ntab")], said)
+        self.assertEqual(r("search lofi on youtube and play the second one"), [("watch", "lofi\n2\n")])
+        self.assertEqual(r("play the first video"), [("pick", "1")])
+        self.assertEqual(r("play the next song"), [("media", "next")])
+        self.assertEqual(self.b.begin("open brave and answer the mail from Asha"), [("app", "brave")])
+
+    def test_it_plays_the_first_video_in_the_open_tab(self):
+        rows = ('t1 page_tab "Inbox" ("click") 0,40,200,36', 't2 page_tab "lofi - YouTube" ("click") 200,40,200,36', 'x0 link "Sponsored: Raid 30 seconds" ("click") 400,220,600,40',
+                'x1 link "Brawlhalla Trailer by Ubisoft 2,345 views 1 minute, 32 seconds" ("click") 400,420,600,48', 'x2 link "Brawlhalla ranked 99K views 12 minutes" ("click") 400,700,600,48')
+        agent = self.agent([], rows, title="Inbox - Brave")
+        agent.windows = lambda: [{"id": 1, "app_id": "brave-browser", "title": "Inbox - Brave", "is_focused": True}]
+        call = agent.hand.call
+
+        def played(tool, wait=0, **a):
+            data = call(tool, wait, **a)
+            if tool == "desktop_state" and ("activate_element", {"element": "x1", "expect": {"window_id": 1}}) in agent.hand.calls:
+                data[0]["windows"][0]["title"] = "Brawlhalla Trailer - YouTube"
+            return data
+        agent.hand.call = played
+        self.assertEqual(agent.run("on the existing youtube tab search brawlhalla and play the first video"), "Playing Brawlhalla Trailer.")
+        self.assertEqual([c[1]["element"] for c in agent.hand.calls if c[0] == "activate_element"], ["t2", "x1"])
+        self.assertEqual(agent.mind.prompts, [])
+
+    def test_talk_with_others_is_no_task(self):
+        for said in ("open brave", "volume 40", "search for shoes on amazon", "and then close it", "what is on my screen"):
+            self.assertTrue(self.b.wanted(said), said)
+        for said in ("yeah so mom made dinner", "he said he is coming", "okay", "hmm"):
+            self.assertFalse(self.b.wanted(said), said)
+
+    def test_it_waits_while_you_speak(self):
+        import threading
+        import time
+        agent = self.agent([])
+        self.addCleanup(agent.hold.clear)
+        agent.hold.set()
+        threading.Timer(.2, agent.hold.clear).start()
+        began = time.monotonic()
+        agent.check()
+        self.assertGreater(time.monotonic() - began, .15)
+
+    def test_an_unfinished_sentence_gets_more_time(self):
+        import re
+        source = (Path(__file__).resolve().parents[1] / ".local/bin/s10-hand-ear").read_text()
+        part = {"re": re}
+        exec(source[source.index("WAIT, LONGEST"):source.index("def say(")], part)
+        wait = [part["patience"](t) for t in ("Search for shoes on Amazon.", "Open Brave.", "Open Brave and.", "Copy the last three commands output and")]
+        self.assertEqual(wait, [1.0, 1.4, 2.2, 2.2])
 
     def test_buttons_by_name_need_no_ai(self):
         rows = ('e1 button "Compose" ("click") 10,10,80,30', 'e2 button "Send" ("click") 10,50,80,30', 'e3 button "Send feedback" ("click") 10,90,80,30')
@@ -942,10 +1009,10 @@ class HandTests(unittest.TestCase):
     def test_the_second_time_needs_no_ai(self):
         rows = ('e1 button "Compose" ("click") 10,10,80,30', 'e2 button "Send" ("click") 10,50,80,30')
         agent = self.agent([{"action": "click", "number": 1}, {"action": "click", "number": 2}, {"action": "done", "text": "ok"}, {"action": "done", "text": "ok"}], rows)
-        agent.run("send it")
+        agent.run("tell Asha yes")
         first = len(agent.mind.prompts)
         agent.hand.calls.clear()
-        self.assertEqual(agent.run("Send it, please"), "Done, the same way as last time.")
+        self.assertEqual(agent.run("Tell Asha yes, please"), "Done, the same way as last time.")
         self.assertEqual([c[1]["element"] for c in agent.hand.calls if c[0] == "activate_element"], ["e1", "e2"])
         self.assertEqual(len(agent.mind.prompts) - first, 1)      # only the check at the end
         self.assertEqual(len(agent.view.asked), 2)         # remembered or not: it asks before it sends
