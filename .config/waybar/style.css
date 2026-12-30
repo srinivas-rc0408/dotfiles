@@ -12,12 +12,12 @@ window#waybar { background: transparent; color: #e8e8e8; }
 #workspaces button.active, #workspaces button.active:hover { color: #0c0c0e; background: #f2f2f4; padding: 0 13px; }
 #window { color: #e8e8e8; padding: 0 10px; }
 #custom-media { color: #e8e8e8; padding: 0 10px; }
-#cpu { color: #e8e8e8; padding: 0 8px; }
-#memory { color: #e8e8e8; padding: 0 8px; }
-#backlight { color: #e8e8e8; padding: 0 8px; }
-#pulseaudio { color: #e8e8e8; padding: 0 8px; }
-#network { color: #e8e8e8; padding: 0 8px; }
-#battery { color: #e8e8e8; padding: 0 8px; }
+#cpu { color: #e8e8e8; padding: 0 6px; }
+#memory { color: #e8e8e8; padding: 0 6px; }
+#backlight { color: #e8e8e8; padding: 0 6px; }
+#pulseaudio { color: #e8e8e8; padding: 0 6px; }
+#network { color: #e8e8e8; padding: 0 6px; }
+#battery { color: #e8e8e8; padding: 0 6px; }
 #battery.warning { color: #e8e8e8; }
 #battery.critical { color: #e8e8e8; }
 #tray { padding: 0 8px; }
@@ -32,7 +32,7 @@ window#waybar { background: transparent; color: #e8e8e8; }
 
 window#waybar { background-color: transparent; }
 
-#temperature, #custom-profile { padding: 0 10px; }
+#temperature, #custom-profile { padding: 0 7px; }
 #custom-profile { font-weight: 600; }
 #custom-profile:hover { background-color: rgba(255,255,255,0.12); border-radius: 999px; }
 #cpu.warning, #memory.warning, #battery.warning:not(.charging) { color: #ffd27a; }

@@ -864,10 +864,67 @@ class HandTests(unittest.TestCase):
         pressed = []
         agent.press_seen = lambda e: pressed.append(e["name"]) or {}
         said = agent.run("Copy the output from terminal and paste it in Claude chat.")
-        self.assertEqual((said, self.served, agent.mind.prompts), ("Pasted in Claude. Not sent.", [("terminal", {"last": 1})], []))
+        self.assertEqual((said, self.served, agent.mind.prompts), ("Pasted in Claude, but I can't check it. Not sent.", [("terminal", {"last": 1})], []))
         calls = [c for c in agent.hand.calls if c[0] in ("focus", "key")]
         self.assertEqual(calls, [("focus", {"window_id": 1}), ("key", {"keys": ["ctrl+v"], "expect": {"window_id": 1}})])
         self.assertEqual(pressed, ["Message Claude"])
+
+    def paste_agent(self, *news):
+        """Claude names nothing to other programs: its box is found by its grey word. news: does something appear after each look?"""
+        agent, news = self.agent([], (), app="claude-desktop", title="Claude"), list(news)
+        agent.windows = lambda: [{"id": 7, "app_id": "com.mitchellh.ghostty", "title": "fish", "workspace_id": 1}, {"id": 1, "app_id": "claude-desktop", "title": "Claude", "workspace_id": 1}]
+        agent.eyes = type("Sees", (), {"there": lambda _: True, "differ": lambda *_: news.pop(0)})()
+        agent.see = lambda: [{"ref": None, "role": "seen", "name": n, "states": "", "box": (144, y, 60, 24), "can": True} for n, y in (("Reply", 300), ("Claude is AI and can make mistakes.", 626), ("Reply", 934))]
+        agent.picture = lambda: ({"scale": .5}, "png")
+        self.clicked = []
+        agent.press_seen = lambda e: self.clicked.append(e["box"][1]) or {}
+        return agent
+
+    def test_paste_finds_the_box_and_looks_whether_it_arrived(self):
+        """It said "pasted" and nothing was there."""
+        agent = self.paste_agent(False, True)
+        self.assertEqual(agent.run("Paste the output from the terminal to Claude"), "Pasted in Claude. Not sent.")
+        self.assertEqual(self.clicked, [934])
+        agent = self.paste_agent(*[False] * 6)
+        with self.assertRaisesRegex(self.b.Trouble, "did not take it"):
+            agent.run("paste the output from the terminal to claude which is in the first tab")
+        self.assertEqual((self.clicked, agent.mind.prompts), ([934, 934], []))
+
+    def test_every_way_to_say_it(self):
+        for said, more in {"take the last two commands output in the terminal and put that in the claude which is in first tab": [], "from the terminal copy everything and paste to the claude": [],
+                           "copy the terminal output, paste it in claude and send it": [("keys", "Return")],
+                           "copy the output from terminal and ask claude to explain it": [("type", "explain it\n")]}.items():
+            steps = self.b.reflexes(said)
+            self.assertEqual(([k for k, _ in steps[:2]], steps[2:]), (["copy", "paste"], more), said)
+
+    def test_it_brings_you_back(self):
+        agent = self.agent([])
+        places = [(5, 2, 2), (1, 1, 1)]
+        agent.where = lambda: places.pop(0)
+        agent.run_there = lambda request: "Pasted."
+        agent.run("copy the output from terminal and paste it in claude")
+        self.assertEqual(self.ran, [("niri", "msg", "action", "focus-window", "--id", "5")])
+        places[:] = [(5, 2, 2), (1, 1, 1)]
+        agent.run("open claude")                           # you want to be there
+        self.assertEqual(len(self.ran), 1)
+
+    def test_the_sound_on_the_desktop(self):
+        from importlib.machinery import SourceFileLoader
+        from importlib.util import module_from_spec, spec_from_loader
+        loader = SourceFileLoader("viz_daemon", str(Path(__file__).resolve().parents[1] / ".local/bin/viz-daemon"))
+        v = module_from_spec(spec_from_loader(loader.name, loader))
+        loader.exec_module(v)
+        line = b" ".join([b"500"] * v.BANDS)
+        self.assertEqual(v.frame(line + b"\n" + line[:9]), ([.5] * v.BANDS, line[:9]))
+        self.assertEqual(v.frame(b"oops\n1 2\n"), (None, b""))
+        self.assertTrue(v.short({"mpris:length": "60000000"}, ""))
+        self.assertFalse(v.short({"mpris:length": "60000000"}, "https://youtube.com/watch?v=1"))
+        self.assertEqual((v.clock(65), v.clock(3700)), ("1:05", "1:01:40"))
+        desk = v.Covered.__new__(v.Covered)
+        desk.spaces, desk.on = {}, False
+        self.assertTrue(desk.take({"WorkspacesChanged": {"workspaces": [{"id": 1, "output": "e", "is_active": True, "active_window_id": 4}, {"id": 2, "output": "e", "is_active": False, "active_window_id": None}]}}))
+        self.assertTrue(desk.take({"WorkspaceActivated": {"id": 2, "focused": True}}))
+        self.assertFalse(desk.on)
 
     def test_the_last_output_of_a_terminal(self):
         import re

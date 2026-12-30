@@ -2,7 +2,7 @@
 """s10-hand-ear — turns speech into text on this laptop. Started by s10-hand, in the same lock-box: it cannot reach the internet.
 
 stdin:  listen (one sentence) | stay (sentence after sentence) | done (that was the sentence) | cancel (microphone off)
-stdout, one JSON per line:  {"ready": true}  {"level": 0..1}  {"speech": true}  {"part": "words so far"}  {"heard": "..."}  {"end": true}  {"error": "..."}
+stdout, one JSON per line:  {"ready": true}  {"level": 0..1, "bands": [5 of them]}  {"speech": true}  {"part": "words so far"}  {"heard": "..."}  {"end": true}  {"error": "..."}
 While you are still talking it already works out what you said, so the text is there the moment you stop. Between "listen" or "stay"
 and "end" the microphone is on, at no other time. Nothing is written to disk.
 The words it should know (names of your apps, places, people) are lines in words.txt next to memory.json.
@@ -59,6 +59,12 @@ HERE = Path(sys.argv[1])                              # ~/.local/share/s10-hand/
 WAIT, LONGEST = 8., 24.                                # seconds: patience for the first word (listen); the most the model can take at once
 PEEK, PAUSE, THINKING = .4, 1.0, 2.2                   # seconds of silence: work out the words so far; the sentence is over; you are looking for a word
 OPEN_END = re.compile(r"(?:\b(?:and|then|to|the|a|an|on|in|into|from|for|with|of|my|or|so|but|that|also|this|is|search|type|copy|open|play|find|go|last|first|existing|please|uh|um|hmm|n)|[,…-]|\.\.\.)$", re.I)
+
+
+def bands(chunk):
+    """How loud five ranges of your voice are, from deep to bright: only for the picture of it."""
+    power = np.abs(np.fft.rfft(chunk * np.hanning(len(chunk))))
+    return [round(min(1., float(power[a:b].max()) * gain), 2) for a, b, gain in ((3, 9, .03), (9, 20, .045), (20, 45, .08), (45, 90, .16), (90, 170, .3))]
 
 
 def patience(text):
@@ -121,7 +127,7 @@ class Ear:
                 last = len(heard) - 1
             if now - shown > .045:
                 shown = now
-                tell(level=round(min(1., float(np.sqrt(np.mean(chunk ** 2))) * 9), 2))
+                tell(level=round(min(1., float(np.sqrt(np.mean(chunk ** 2))) * 9), 2), bands=bands(chunk))
             if first is None:
                 heard = heard[-40:] if stay else heard      # what came before your first word is not kept
                 if word == "done" or not stay and now > WAIT:

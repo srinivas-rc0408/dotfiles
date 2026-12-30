@@ -130,13 +130,26 @@ INTO = r"(?:paste|put|drop|send|give) (?:it |that |this |them |everything )?(?:b
 FROM = r"(?:copy|grab) (.+?)(?: (?:from|out of|in|on|of) (?:the |my )?(.+?))?"
 
 
+TARGET = r"(?:claude|cloud|clod|chat ?gpt|gemini|telegram|whatsapp|discord|obsidian|kate)\b"
+
+
 def carry(t):
-    """"copy the output from terminal and paste it in claude chat" as two plain steps, or None."""
+    """"copy the output from terminal and paste it in claude chat" as two plain steps, or None. "and send it" at the end presses Enter."""
     t = commands(t)
+    send = re.search(r"(?:,| and| then)+ (?:press |hit |click )?(?:on )?(?:send|enter)(?: it| that| the message| button)*$", t, re.I)
+    if send:
+        steps = carry(t[:send.start()])
+        return steps and [*steps, ("keys", "Return")]
+    if (hit := re.fullmatch(rf"(?:copy|grab|take|paste|send|give) (.+?)(?:,| and| then)+ (?:ask|tell) ({TARGET})(?: chat| app)?(?: to| that| about)? (.+)", t, re.I)) and TERMINAL.search(hit[1]):
+        return [("copy", hit[1] + "\n"), ("paste", hit[2]), ("type", hit[3] + "\n")]
     if hit := re.fullmatch(FROM + r"(?:[,.]? and then|[,.]? then|[,.]? and|[,.]) " + INTO, t, re.I):
         return [("copy", f"{hit[1]}\n{hit[2] or ''}"), ("paste", hit[3])]
-    if (hit := re.fullmatch(r"(?:copy|grab|take|send|give) (.+?) (?:to|into|in) (?:the |my )?((?:claude|cloud|clod|chat ?gpt|telegram|whatsapp|obsidian|kate)\b.*)", t, re.I)) and TERMINAL.search(hit[1]):
+    if (hit := re.fullmatch(rf"(?:copy|grab|take|send|give|paste|put|bring|move|share) (.+?) (?:to|into|in|on) (?:the |my )?({TARGET}.*)", t, re.I)) and TERMINAL.search(hit[1]):
         return [("copy", hit[1] + "\n"), ("paste", hit[2])]
+    # said in any other order: a terminal, an app to paste in, and no word for other work
+    if (hit := re.search(TARGET, t, re.I)) and TERMINAL.search(t) and len(t.split()) < 40 and re.search(r"\b(?:copy|paste|put|send|share|bring|give)\b", t, re.I) \
+            and not re.search(r"\b(?:run|type|execute|explain|summari[sz]e|ask|tell|answer|fix|write|search|install|check|close|if|when|every|until|don't|do not)\b", t, re.I):
+        return [("copy", re.sub(TARGET, "", t, flags=re.I) + "\n"), ("paste", hit[0])]
     return None
 
 
@@ -212,7 +225,7 @@ def reflex(text):
     t = commands(t)
     if hit := m(INTO):
         return "paste", hit[1]
-    if hit := m(FROM):
+    if (hit := m(FROM)) and not re.search(r" and ", hit[2] or ""):
         return "copy", f"{hit[1]}\n{hit[2] or ''}"
     if hit := m(r"(?:remember|note)(?: that)?[: ]+(.+)"):
         return "remember", hit[1]
@@ -378,6 +391,7 @@ def best_app(want, apps):
 
 # ------------------------------------------------------------------ where a request belongs
 HERE = re.compile(r"\b(?:this|these|here|current|selected|existing|already open|open(?:ed)? tab|play|watch|my (?:own )?screen|the screen|on screen|active window|in front)\b", re.I)
+STAY = re.compile(r"\b(?:open|go|switch|show|play|watch|launch|start|search|find|look|visit|focus|stay|workspace|desktop|new tab|close)\b", re.I)      # you want to be where it ends
 BEHIND = re.compile(r"[, ]*\b(?:in|on) (?:the |a |an )?(?:background|(?:new|other|another|second|separate|different) (?:screen|window|workspace|desktop|desk|page))\b[, ]*", re.I)
 BROWSERS = ("brave", "firefox", "chrom", "zen", "vivaldi", "opera", "edge")
 
@@ -732,11 +746,28 @@ class Eyes:
         with self.lock:
             return self.read_one(png)
 
-    def read_one(self, png):
+    def differ(self, old, new, area):
+        """Is there something new in this part of the picture (more than a blinking cursor)? None: cannot say."""
+        with self.lock:
+            got = self.read_one(new, old=old, area=area)
+        return got > 150 if isinstance(got, int) else None
+
+    def warm(self):
+        """Loads the reader while you are still speaking."""
+        if self.there() and self.lock.acquire(blocking=False):
+            try:
+                self.start()
+            finally:
+                self.lock.release()
+
+    def start(self):
+        if self.proc is None or self.proc.poll() is not None:
+            self.proc = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+
+    def read_one(self, png, **more):
         try:
-            if self.proc is None or self.proc.poll() is not None:
-                self.proc = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
-            self.proc.stdin.write(json.dumps({"png": png}) + "\n")
+            self.start()
+            self.proc.stdin.write(json.dumps({"png": png, **more}) + "\n")
             self.proc.stdin.flush()
             return json.loads(self.proc.stdout.readline())["lines"]
         except (OSError, ValueError, KeyError):
@@ -822,7 +853,8 @@ class Memory:
 
     def like(self, goal):
         mine = self.words(goal)
-        scored = [(len(mine & w) / max(1, len(mine | w)), i, t) for i, t in enumerate(self.data["tasks"]) if (w := self.words(t["goal"]))]
+        scored = [(len(mine & w) / max(1, len(mine | w)), i, t) for i, t in enumerate(self.data["tasks"])
+                  if (w := self.words(t["goal"])) and not reflexes(t["goal"])]      # what needs no AI now was often learned wrong before
         return [t for score, _, t in sorted(scored, key=lambda s: s[:2], reverse=True)[:2] if score >= .34]
 
 
@@ -952,12 +984,15 @@ class Agent:
     def bring(self, name):
         """The app called name, in front, with the keyboard. Opens it if it is not open."""
         name = re.sub(r"\b(?:chat|app|application|window|box|desktop|input|page|conversation|prompt|field)\b", " ", name, flags=re.I)
-        name = " ".join(name.split()) or "claude"
+        name = " ".join(re.split(r"\b(?:which|that|who|at|in|on)\b", name)[0].split()) or "claude"      # "claude which is in the first tab"
         window = self.window({"cloud": "claude", "clod": "claude"}.get(name.lower(), name))
         if window:
+            before = next((w for w in self.windows() if w.get("is_focused")), {})
             data = self.hand.call("focus", window_id=window["id"])[0]
             if data.get("observed") not in ("focused", None):
                 raise Trouble(f"{name} did not come to the front.")
+            if before.get("workspace_id") != window.get("workspace_id"):
+                self.halt.wait(.4)                    # the workspace slides in: nothing is where it will be yet
         else:
             self.open_app(name)
             self.settle(5000)
@@ -987,22 +1022,57 @@ class Agent:
             return "Copied the text of the page."
         raise Unsure
 
+    COMPOSER = re.compile(r"(?:reply(?: to \w+)?|how can i help.*|what(?:'s| is) on your mind.*|write (?:a |your )?(?:message|reply|prompt).*|type (?:a |your )?(?:message|here).*|type / .*"
+                          r"|message(?: \w+)?|ask (?:anything|\w+).*|send a message.*|start typing.*|enter a prompt.*|describe .*|add a follow.?up.*)[ .…?|]*", re.I)
+
     def paste(self, target):
+        """Clicks in the box you write in, pastes, and looks whether it arrived."""
         name = target if re.fullmatch(r"(?:here|this|it)", target, re.I) else self.bring(target)
         windows, here, elements, _ = self.look()
         expect = {"window_id": here["id"]} if here else "none"
-        fields = [e for e in elements if "editable" in e["states"]]
-        if fields and not any("focused" in e["states"] for e in fields):
-            talk = [e for e in fields if re.search(r"message|prompt|chat|reply|ask|write|type|compose|comment", e["name"], re.I)]
-            best = max(talk or fields, key=lambda e: e["box"][1] if e["box"] else -1)      # the box you write in is the lowest one
-            if best["box"]:
-                self.view.hand(best["box"][0] + best["box"][2] / 2, best["box"][1] + best["box"][3] / 2, best["box"][2], best["box"][3])
+        fields = [e for e in elements if "editable" in e["states"] and e["box"]]
+        talk = [e for e in fields if re.search(r"message|prompt|chat|reply|ask|write|type|compose|comment", e["name"], re.I)]
+        sure = next((e for e in fields if "focused" in e["states"]), None)
+        box = sure or max(talk or fields, key=lambda e: e["box"][1], default=None)      # the box you write in is the lowest one
+        if not box and self.eyes.there():             # many apps, Claude too, do not name it: read the grey words in it
+            self.view.say(f"Looking for the text box of {name}")
+            box = max((e for e in self.see() if self.COMPOSER.fullmatch(e["name"].strip())), key=lambda e: e["box"][1], default=None)
+        for turn in range(2):
+            self.check()
+            if box and (box is not sure or turn):
+                left, top, wide, high = box["box"]
+                self.view.hand(left + wide / 2, top + high / 2, wide, high)
                 self.view.tap()
-                self.press_seen(best)
-        data = self.hand.call("key", keys=["ctrl+v"], expect=expect)[0]
-        if "error" in data:
-            raise Trouble(f"I could not paste ({str(data['error'])[:80]}).")
-        return f"Pasted in {name}. Not sent."
+                self.press_seen(box)
+                self.halt.wait(.12)
+            before = self.picture()
+            data = self.hand.call("key", keys=["ctrl+v"], expect=expect)[0]
+            if "error" in data:
+                raise Trouble(f"I could not paste ({str(data['error'])[:80]}).")
+            for wait in (.25, .5, .9):
+                self.halt.wait(wait)
+                new = self.changed(before, box)
+                if new is None:                       # it cannot look: say so instead of claiming it
+                    return f"Pasted in {name}, but I can't check it. Not sent."
+                if new:
+                    return f"Pasted in {name}. Not sent."
+            if not box:
+                break
+        raise Trouble(f"It is copied, but {name} did not take it. Click in its text box and press Ctrl+V.")
+
+    def picture(self):
+        shot, _, png = self.hand.call("screenshot", target="focused_output", max_width=960, format="png")
+        return (shot, png) if png else None
+
+    def changed(self, before, box):
+        """Did something appear around this box since that picture? None: no way to tell."""
+        now = self.picture() if before and box and self.eyes.there() else None
+        if not now:
+            return None
+        (left, top), scale = self.origin(now[0]), now[0].get("scale") or 1
+        x, y, w, h = box["box"]
+        area = [round((x - 60 - left) * scale), round((y - 220 - top) * scale), round((w + 460) * scale), round((h + 300) * scale)]
+        return self.eyes.differ(before[1], now[1], area)
 
     def find(self, name, elements, fields=False):
         """The number of the one element that is called this, or Unsure."""
@@ -1272,9 +1342,31 @@ class Agent:
 
     # ---- one task
     def run(self, request):
-        """Does the request and returns one sentence for the user."""
+        """Does the request and returns one sentence for the user. If you were on another workspace, it takes you back there."""
         self.halt.clear()
         self.trail = []
+        home = self.where() if self.quick else None
+        try:
+            return self.run_there(request)
+        finally:
+            if home and not STAY.search(request):
+                self.go_home(home)
+
+    def where(self):
+        """(your window or None, your workspace, its number)"""
+        try:
+            spaces = json.loads(subprocess.run(["niri", "msg", "-j", "workspaces"], capture_output=True, text=True, timeout=3).stdout)
+            space = next(w for w in spaces if w.get("is_focused"))
+            return space.get("active_window_id"), space["id"], space["idx"]
+        except (OSError, ValueError, KeyError, StopIteration, TypeError, subprocess.SubprocessError):
+            return None
+
+    def go_home(self, home):
+        now = self.where()
+        if now and now[1] != home[1]:                 # the same workspace: you see it anyway
+            self.sh("niri", "msg", "action", *(("focus-window", "--id", str(home[0])) if home[0] else ("focus-workspace", str(home[2]))))
+
+    def run_there(self, request):
         request = self.memory.meant(" ".join(request.split()))
         plan = loop(request)
         return self.rounds(**plan) if plan else self.once(request)
@@ -1369,7 +1461,7 @@ class Agent:
 
     def think(self, goal, patient=False, begun=()):
         self.read_all, ways = False, 0
-        done, steps, doubts, same, self.wrote = list(begun), [], 0, {}, ""
+        done, steps, doubts, same, self.wrote, failed = list(begun), [], 0, {}, "", ""
         self.trail = done
         examples, moves = self.memory.like(goal), []
         for move in self.memory.same(goal) or ():
@@ -1401,7 +1493,7 @@ class Agent:
             self.check()
             answer = self.straighten(answer, elements)
             action = answer.get("action")
-            if action == "done" and steps and self.quick and not patient:      # you see the result yourself: no second opinion
+            if action == "done" and steps and self.quick and not patient and not failed:      # you see the result yourself: no second opinion
                 self.last = goal, steps
                 self.memory.learn(goal, steps, True, moves)
                 return (answer.get("text") or "Done.").strip()
@@ -1417,6 +1509,7 @@ class Agent:
                 done.append(f"said done, but: {verdict.get('missing') or 'not finished'}")
                 continue
             line, note = self.act(action, answer, windows, here, elements, goal)
+            failed = note                             # after a step that failed, "done" is checked first
             same[line] = same.get(line, 0) + 1
             if same[line] >= 3 and ways < (6 if patient else 1):      # stuck: first look with the other eyes and try another way
                 ways, self.read_all = ways + 1, True
@@ -2013,6 +2106,7 @@ def serve():
                 doing.clear()
 
     def warm():
+        eyes.warm()
         mind.warm()
         tell(model=mind.name)
 

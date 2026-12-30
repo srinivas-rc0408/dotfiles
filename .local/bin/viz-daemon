@@ -1,22 +1,458 @@
-#!/usr/bin/env bash
-CFG="$HOME/.config/cava/config-wall"; OFF="$HOME/.cache/viz-off"
-W=900; M=$(( (1920 - W) / 2 ))
-is_short() {
-  url=$(playerctl metadata xesam:url 2>/dev/null)
-  case "$url" in *"/shorts/"*) return 0;; esac
-  len=$(playerctl metadata mpris:length 2>/dev/null)
-  [ -z "$url" ] && [ -n "$len" ] && [ "$len" -gt 0 ] && [ "$len" -le 180000000 ] && return 0
-  return 1
-}
-start() {
-  pgrep -f "cava -p $CFG" >/dev/null && return
-  setsid -f kitty +kitten panel --edge=bottom --layer=bottom --lines=16 --margin-left=$M --margin-right=$M --margin-bottom=28 --exclusive-zone=0 --override-exclusive-zone -o background_opacity=0 -o font_size=6 cava -p "$CFG" >/dev/null 2>&1
-  setsid -f kitty +kitten panel --edge=bottom --layer=bottom --lines=1 --margin-left=$M --margin-right=$M --margin-bottom=232 --exclusive-zone=0 --override-exclusive-zone -o background_opacity=0 -o font_size=11 -o "font_family=Inter Medium" -o foreground=#bfc3cc "$HOME/.local/bin/viz-title" >/dev/null 2>&1
-}
-stop() { pkill -f "cava -p $CFG"; pkill -f viz-title; }
-check() {
-  [ -f "$OFF" ] && { stop; return; }
-  if playerctl status 2>/dev/null | grep -q Playing && ! is_short; then start; else stop; fi
-}
-check
-playerctl -a --follow metadata --format "{{status}}|{{title}}" 2>/dev/null | while read -r _; do check; done
+#!/usr/bin/python3
+"""viz-daemon — the sound on the desktop as silk: soft threads that follow the music, with the title and how far it is.
+
+Move over it and the threads rise to your pointer. Click: pause or play. Drag along the line: go to that place. Scroll: volume.
+It shows itself while something plays (no Shorts), and costs nothing while windows cover the desktop or it is off (viz-toggle).
+cava listens to the sound; this program only draws. Errors: ~/.local/state/s10/viz.log
+"""
+import fcntl
+import json
+import math
+import os
+import subprocess
+import sys
+import threading
+import time
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
+
+import cairo
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+gi.require_version("GtkLayerShell", "0.1")
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import Gdk, GLib, Gtk, GtkLayerShell as Layer, Pango, PangoCairo  # noqa: E402
+
+HERE = Path(__file__).resolve().parent
+OFF = Path.home() / ".cache/viz-off"
+WIDE, HIGH, MID, LINE, BANDS = 1080, 262, 112, 224, 24      # the threads swing around MID, the line of the song is at LINE
+REACH = 300                                            # half the length of that line
+PEARL = ((.52, .78, 1.), (.72, .66, 1.), (1., .74, .80))       # ice, lilac, rose
+THREADS = 7                                            # in each of the two ribbons that cross
+SPEED = 26., 6.                                        # the first thread follows the beat, the last one floats behind it
+
+
+def tint(u):
+    """The colour between ice (0) and rose (1)."""
+    a, b, v = (PEARL[0], PEARL[1], u * 2) if u < .5 else (PEARL[1], PEARL[2], u * 2 - 1)
+    return tuple(x + (y - x) * v for x, y in zip(a, b))
+
+
+CONFIG = f"""[general]
+framerate = 60
+bars = {BANDS}
+autosens = 1
+lower_cutoff_freq = 40
+higher_cutoff_freq = 10000
+[input]
+method = pipewire
+source = auto
+[output]
+method = raw
+channels = mono
+mono_option = average
+raw_target = /dev/stdout
+data_format = ascii
+ascii_max_range = 1000
+bar_delimiter = 32
+frame_delimiter = 10
+[smoothing]
+monstercat = 1
+noise_reduction = 60
+"""
+
+
+def load(name):
+    loader = SourceFileLoader(name.replace("-", "_"), str(HERE / name))
+    sys.dont_write_bytecode = True
+    module = module_from_spec(spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def follow(value, goal, dt, speed):
+    return value + (goal - value) * (1 - math.exp(-dt * speed))
+
+
+def clock(seconds):
+    m, s = divmod(int(max(0, seconds)), 60)
+    return f"{m // 60}:{m % 60:02}:{s:02}" if m >= 60 else f"{m}:{s:02}"
+
+
+def short(row, url):
+    """YouTube Shorts and other clips: not worth a show."""
+    length = number(row.get("mpris:length"))
+    return "/shorts/" in url or not url and 0 < length <= 180_000_000
+
+
+def plugged(root=Path("/sys/class/power_supply")):
+    """Is the charger in? True when nobody knows."""
+    for supply in root.glob("A*/online"):
+        try:
+            return supply.read_text().strip() == "1"
+        except OSError:
+            pass
+    return True
+
+
+def number(text):
+    try:
+        return float(text or 0)
+    except ValueError:
+        return 0.
+
+
+def frame(data):
+    """The newest whole line of cava's output as numbers from 0 to 1, and what is left over."""
+    *lines, rest = data.split(b"\n")
+    for line in reversed(lines):
+        try:
+            bands = [min(1., int(n) / 1000) for n in line.split()]
+        except ValueError:
+            continue
+        if len(bands) == BANDS:
+            return bands, rest
+    return None, rest
+
+
+class Sound:
+    """cava, started only while it is looked at."""
+
+    def __init__(self):
+        self.bands, self.proc = [0.] * BANDS, None
+
+    def run(self, on):
+        if on and (not self.proc or self.proc.poll() is not None):
+            path = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "s10-viz.conf"
+            path.write_text(CONFIG)
+            try:
+                self.proc = subprocess.Popen(["cava", "-p", str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            except OSError:
+                return
+            threading.Thread(target=self.read, args=(self.proc,), daemon=True).start()
+        elif not on and self.proc:
+            self.proc.terminate()
+            self.proc = None
+            self.bands = [0.] * BANDS
+
+    def read(self, proc):
+        rest = b""
+        while data := os.read(proc.stdout.fileno(), 65536):
+            bands, rest = frame(rest + data)
+            if bands and proc is self.proc:
+                self.bands = bands
+        proc.wait()
+
+
+class Music:
+    """What is playing: asked once per change, counted on in between."""
+
+    def __init__(self, changed):
+        self.media, self.changed, self.row, self.at, self.seen, self.hidden = load("s10-media"), changed, None, 0., 0., False
+        threading.Thread(target=self.watch, daemon=True).start()
+
+    def watch(self):
+        while True:
+            self.ask()
+            try:
+                with subprocess.Popen(["playerctl", "-a", "metadata", "--follow", "--format", "{{status}} {{title}}"], stdout=subprocess.PIPE, text=True, stderr=subprocess.DEVNULL) as talk:
+                    for _ in talk.stdout:
+                        self.ask()
+            except OSError:
+                return
+            time.sleep(3)
+
+    def ask(self):
+        row, url = self.media.now(), ""
+        if row:
+            url = subprocess.run(["playerctl", "-p", row["playerInstance"], "metadata", "xesam:url"], capture_output=True, text=True).stdout.strip()
+        GLib.idle_add(self.take, row, bool(row) and short(row, url))
+
+    def take(self, row, hidden):
+        self.row, self.hidden, self.seen = row, hidden, time.monotonic()
+        self.at = number(row.get("position")) / 1e6 if row else 0.
+        self.changed()
+        return False
+
+    playing = property(lambda self: bool(self.row) and self.row["status"] == "Playing" and not self.hidden)
+    length = property(lambda self: number(self.row.get("mpris:length")) / 1e6 if self.row else 0.)
+
+    def now(self):
+        return min(self.length or 1e9, self.at + (time.monotonic() - self.seen if self.playing else 0.))
+
+    def go_to(self, seconds):
+        self.at, self.seen = seconds, time.monotonic()
+        subprocess.Popen(["playerctl", "-p", self.row["playerInstance"], "position", f"{seconds:.1f}"], stderr=subprocess.DEVNULL)
+
+
+class Covered:
+    """Knows from niri whether windows hide the desktop."""
+
+    def __init__(self, changed):
+        self.changed, self.spaces, self.on = changed, {}, False
+        threading.Thread(target=self.watch, daemon=True).start()
+
+    def take(self, event):
+        if "WorkspacesChanged" in event:
+            self.spaces = {w["id"]: dict(w) for w in event["WorkspacesChanged"]["workspaces"]}
+        elif "WorkspaceActivated" in event:
+            new = self.spaces.get(event["WorkspaceActivated"]["id"], {})
+            for w in self.spaces.values():
+                if w.get("output") == new.get("output"):
+                    w["is_active"] = w is new
+        elif "WorkspaceActiveWindowChanged" in event:
+            change = event["WorkspaceActiveWindowChanged"]
+            self.spaces.get(change["workspace_id"], {})["active_window_id"] = change["active_window_id"]
+        else:
+            return False
+        shown = [w for w in self.spaces.values() if w.get("is_active")]
+        on = bool(shown) and all(w.get("active_window_id") is not None for w in shown)
+        self.on, before = on, self.on
+        return on != before
+
+    def watch(self):
+        while True:
+            try:
+                with subprocess.Popen(["niri", "msg", "--json", "event-stream"], stdout=subprocess.PIPE, text=True, stderr=subprocess.DEVNULL) as talk:
+                    for line in talk.stdout:
+                        if self.take(json.loads(line)):
+                            GLib.idle_add(lambda: self.changed() and False)
+            except (OSError, ValueError):
+                pass
+            time.sleep(3)
+
+
+class Silk(Gtk.DrawingArea):
+    def __init__(self, win):
+        super().__init__()
+        self.win, self.tick, self.last, self.t = win, 0, 0., 0.
+        self.level = [[0.] * BANDS for _ in SPEED]
+        self.shown = self.near = self.hot = self.lift = self.pull = 0.
+        self.x, self.y, self.inside, self.drag, self.rings = WIDE / 2, MID, False, None, []
+        self.said, self.pace = ("", ""), .0155
+        self.sound, self.music, self.covered = Sound(), Music(self.wake), Covered(self.wake)
+        self.set_size_request(WIDE, HIGH)
+        mask = Gdk.EventMask
+        self.add_events(mask.POINTER_MOTION_MASK | mask.LEAVE_NOTIFY_MASK | mask.BUTTON_PRESS_MASK | mask.BUTTON_RELEASE_MASK | mask.SCROLL_MASK | mask.SMOOTH_SCROLL_MASK)
+        self.connect("draw", lambda _w, cr: self.paint(cr))
+        self.connect("motion-notify-event", self.moved)
+        self.connect("leave-notify-event", self.left)
+        self.connect("button-press-event", self.pressed)
+        self.connect("button-release-event", self.let_go)
+        self.connect("scroll-event", self.scrolled)
+        GLib.timeout_add_seconds(2, lambda: self.wake() or True)
+
+    # ---- the hand on it
+    def on_line(self):
+        return abs(self.y - LINE) < 13 and abs(self.x - WIDE / 2) < REACH + 14 and self.music.length > 1
+
+    def moved(self, _w, ev):
+        self.x, self.y, self.inside = ev.x, ev.y, True
+        if self.drag is not None:
+            self.drag = min(1., max(0., (ev.x - WIDE / 2 + REACH) / (2 * REACH)))
+        self.wake()
+
+    def left(self, *_):
+        self.inside = False
+
+    def pressed(self, _w, ev):
+        self.x, self.y = ev.x, ev.y
+        if ev.button != 1 or not self.music.row:
+            return
+        if self.on_line():
+            self.drag = min(1., max(0., (ev.x - WIDE / 2 + REACH) / (2 * REACH)))
+        else:
+            self.rings.append([ev.x, 0.])
+            subprocess.Popen(["playerctl", "-p", self.music.row["playerInstance"], "play-pause"], stderr=subprocess.DEVNULL)
+        self.wake()
+
+    def let_go(self, *_):
+        if self.drag is not None and self.music.row:
+            self.music.go_to(self.drag * self.music.length)
+        self.drag = None
+
+    def scrolled(self, _w, ev):
+        ok, _dx, dy = ev.get_scroll_deltas()
+        up = dy < 0 if ok else ev.direction == Gdk.ScrollDirection.UP
+        if not ok or abs(dy) > .3:
+            subprocess.Popen([str(HERE / "s10-vol"), "up" if up else "down", "2"])
+
+    # ---- time
+    def wanted(self):
+        return not OFF.exists() and (self.music.playing or self.inside and bool(self.music.row) and not self.music.hidden)
+
+    def wake(self):
+        on, self.pace = self.wanted(), .0155 if plugged() else .0235
+        if on and not self.win.get_visible() and not self.covered.on:
+            self.win.show_all()
+        self.sound.run(self.music.playing and not OFF.exists() and not self.covered.on)
+        if self.win.get_visible() and not self.tick and not self.covered.on:
+            self.last = time.monotonic()
+            self.tick = self.add_tick_callback(self.step)
+
+    def step(self, *_):
+        now = time.monotonic()
+        if now - self.last < self.pace:                # 60 a second on a 144 Hz screen, 40 on battery
+            return True
+        dt, self.last = min(now - self.last, .05), now
+        if self.covered.on:
+            self.tick = 0
+            return False
+        self.t += dt
+        on, bands = self.wanted(), self.sound.bands
+        self.shown = follow(self.shown, float(on), dt, 5)
+        self.near = follow(self.near, float(self.inside), dt, 8)
+        self.hot = follow(self.hot, float(self.drag is not None or self.inside and self.on_line()), dt, 14)
+        self.lift = follow(self.lift, self.x, dt, 16)
+        self.pull = follow(self.pull, max(-70., min(70., self.y - MID)) if self.inside and not self.on_line() else 0., dt, 10)
+        for level, speed in zip(self.level, SPEED):
+            up, down = 1 - math.exp(-dt * speed), 1 - math.exp(-dt * speed * .4)      # rises with the beat, sinks slowly
+            for i, goal in enumerate(bands):
+                level[i] += (goal - level[i]) * (up if goal > level[i] else down)
+        self.rings = [[x, age + dt] for x, age in self.rings if age < 1.4]
+        self.queue_draw()
+        if not on and self.shown < .01:
+            self.shown, self.tick = 0., 0
+            self.win.hide()
+            return False
+        if on and not self.music.playing and max(self.level[-1]) < .004 and abs(self.pull) < .5 and not self.inside:
+            self.tick = 0
+            return False
+        return True
+
+    # ---- drawing
+    def bend(self, x):
+        """How far the pointer pulls the threads here, and what your clicks send through them."""
+        extra = self.near * self.pull * math.exp(-((x - self.lift) / 90) ** 2)
+        for at, age in self.rings:
+            away = abs(x - at) - age * 520
+            extra += 30 * math.exp(-(away / 52) ** 2) * (1 - age / 1.4) * math.cos(away / 18)
+        return extra
+
+    @staticmethod
+    def curve(cr, xs, ys):
+        cr.move_to(xs[0], ys[0])
+        px, py = xs[0], ys[0]
+        for i in range(1, len(xs) - 1):
+            x, y = xs[i], ys[i]
+            mx, my = (x + xs[i + 1]) / 2, (y + ys[i + 1]) / 2
+            cr.curve_to(px + (x - px) * 2 / 3, py + (y - py) * 2 / 3, mx + (x - mx) * 2 / 3, my + (y - my) * 2 / 3, mx, my)
+            px, py = mx, my
+        cr.line_to(xs[-1], ys[-1])
+
+    def paint(self, cr):
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        if self.shown <= .01:
+            return
+        gap, t, xs, wide, bends = (WIDE - 20) / (2 * BANDS - 2), self.t, [], ([], []), []
+        for i in range(-BANDS + 1, BANDS):             # deep sounds in the middle, high ones at both ends
+            x, edge = WIDE / 2 + i * gap, math.sin(math.pi * (i + BANDS) / (2 * BANDS))
+            xs.append(x)
+            bends.append(self.bend(x) * min(1., edge * 2.5))
+            for k in (0, 1):
+                wide[k].append(edge * (5 + 98 * self.level[k][abs(i)] ** .8))
+        cr.set_operator(cairo.OPERATOR_ADD)
+        cr.set_tolerance(.35)
+        cr.set_antialias(cairo.ANTIALIAS_FAST)
+        for n in range(2 * THREADS):
+            u, side = (n % THREADS) / (THREADS - 1), n // THREADS
+            turn, near, n = (-1.05 if side else 1.25) * t + (u * 1.5 + 2.4 if side else u * 1.5), 1 - u, n % THREADS
+            ys = [MID + d + math.sin(x * .0105 + turn + .5 * math.sin(x * .004 - t * .6)) * (a * near + b * u) for x, a, b, d in zip(xs, *wide, bends)]
+            self.curve(cr, xs, ys)
+            cr.set_line_width(2. if n == 0 else 1.15)
+            colour, bright = tint(u), (.95 if n == 0 else .64 - .34 * u) * (.75 if side else 1.) * self.shown
+            tone = cairo.LinearGradient(0, 0, WIDE, 0)      # it fades out at both ends
+            for at, alpha in ((0, 0), (.2, bright), (.8, bright), (1, 0)):
+                tone.add_color_stop_rgba(at, *colour, alpha)
+            cr.set_source(tone)
+            cr.stroke()
+        cr.set_operator(cairo.OPERATOR_OVER)
+        self.song(cr)
+
+    def write(self, cr, text, x, y, size, alpha, side=0, room=0):
+        """side: -1 starts at x, 0 is centred, 1 ends at x."""
+        layout = PangoCairo.create_layout(cr)
+        layout.set_font_description(Pango.FontDescription(f"Inter {'600' if size > 12 else '500'} {size * .75:.2f}"))
+        layout.set_text(text, -1)
+        if room:
+            layout.set_width(room * Pango.SCALE)
+            layout.set_ellipsize(Pango.EllipsizeMode.END)
+            layout.set_alignment(Pango.Alignment.CENTER)
+        w = room or layout.get_pixel_size()[0]
+        cr.move_to(x - w * (side + 1) / 2, y)
+        cr.set_source_rgba(.93, .94, 1., alpha * self.shown)
+        PangoCairo.show_layout(cr, layout)
+
+    def song(self, cr):
+        music, mid = self.music, WIDE / 2
+        if music.row:
+            self.said = music.row["title"], music.row["artist"]
+        length, now = music.length, music.now()
+        if length > 1:
+            part = self.drag if self.drag is not None else min(1., now / length)
+            thick, x = 1.6 + 1.6 * self.hot, mid - REACH + 2 * REACH * part
+            cr.set_line_cap(cairo.LINE_CAP_ROUND)
+            cr.set_line_width(thick)
+            cr.move_to(mid - REACH, LINE)
+            cr.line_to(mid + REACH, LINE)
+            cr.set_source_rgba(1, 1, 1, .15 * self.shown)
+            cr.stroke()
+            cr.move_to(mid - REACH, LINE)
+            cr.line_to(max(mid - REACH + .1, x), LINE)
+            tone = cairo.LinearGradient(mid - REACH, 0, mid + REACH, 0)
+            tone.add_color_stop_rgba(0, *PEARL[0], .35 * self.shown)
+            tone.add_color_stop_rgba(max(.01, part), .95, .96, 1., .95 * self.shown)
+            cr.set_source(tone)
+            cr.stroke()
+            cr.arc(x, LINE, 2.4 + 3.8 * self.hot, 0, 2 * math.pi)
+            cr.set_source_rgba(1, 1, 1, self.shown)
+            cr.fill()
+            if self.near > .02:
+                self.write(cr, clock(part * length), mid - REACH - 12, LINE - 7, 11, .75 * self.near, 1)
+                self.write(cr, clock(length), mid + REACH + 12, LINE - 7, 11, .55 * self.near, -1)
+        title, artist = self.said
+        self.write(cr, f"{title}   {artist}" if artist and self.near > .5 else title, mid, LINE + 12, 13.5, .80 + .15 * self.near, room=2 * REACH)
+
+
+def main():
+    log = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "s10/viz.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    os.dup2(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 2)
+    alone = open(Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "s10-viz.lock", "w")
+    for _ in range(30):                                # the one before me needs a moment to leave
+        try:
+            fcntl.flock(alone, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError:
+            time.sleep(.1)
+    else:
+        return
+    win = Gtk.Window()
+    win.set_app_paintable(True)
+    if visual := win.get_screen().get_rgba_visual():
+        win.set_visual(visual)
+    Layer.init_for_window(win)
+    Layer.set_namespace(win, "s10-viz")
+    Layer.set_layer(win, Layer.Layer.BOTTOM)
+    Layer.set_exclusive_zone(win, -1)
+    Layer.set_anchor(win, Layer.Edge.BOTTOM, True)
+    Layer.set_margin(win, Layer.Edge.BOTTOM, 18)
+    silk = Silk(win)
+    win.add(silk)
+    try:
+        Gtk.main()
+    finally:
+        silk.sound.run(False)
+
+
+if __name__ == "__main__":
+    import signal
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, Gtk.main_quit)
+    main()

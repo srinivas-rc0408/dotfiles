@@ -148,6 +148,8 @@ the screen, and `niri-computer-use` presses them. You see the hand go there firs
   "on the open youtube tab search brawlhalla and play the first video", "click compose",
   "new tab", "go back", "type hello in the search box", "copy the link and paste it in telegram". It pastes, it does not send.
   Nothing is ever typed in a terminal: Ghostty hands over its text on one fixed shortcut (`write_screen_file` in its config).
+- **From another workspace**: it goes to the app, does it and brings you back. It looks whether pasted text arrived and says so if not.
+  "Copy the output from terminal and ask claude to explain it" also presses Enter, because you asked it to.
 - **It keeps going**: "press refresh 3 times", "check my mail every 5 minutes until Asha answers", "keep looking for a phone under
   15000 until you find one", "next song again and again". "Stop" ends it; it also stops after 6 hours or three failures in a row.
 - **It asks** before it sends, deletes, buys or posts. It never types passwords or into terminals. `Win+Shift+Esc` stops it at once
@@ -173,6 +175,9 @@ versions, trash older than a week and Downloads copies that are identical to fil
 (`--status` shows what the chip is doing, `--undo` removes everything).
 
 ## Sounds
+
+The sound on the desktop (`viz-daemon`) is drawn as silk threads that follow the music: move over them to pull them, click to pause,
+drag along the line to jump, scroll for the volume. `Ctrl+Win+Alt+M` switches it off. It sleeps while windows cover the desktop.
 
 `s10-sound` makes its sounds from sine waves: a water drop and three quiet notes on the first lock screen after
 start-up, a hum while you hold a power button, falling notes for sleep and power off, rising ones for a restart. They follow your volume and mute.

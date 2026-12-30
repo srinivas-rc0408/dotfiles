@@ -88,7 +88,7 @@ def follow(value, goal, dt, speed):
 
 
 # ------------------------------------------------------------------ the drop with the eyes
-PEARL = ((.62, .82, 1.), (.78, .68, 1.), (1., .80, .78))   # ice, lilac, rose: the only colours it has
+PEARL = ((.52, .78, 1.), (.72, .66, 1.), (1., .74, .80))   # ice, lilac, rose: the only colours it has
 
 
 class Fold(kit.Slide):
@@ -179,44 +179,50 @@ class Face(kit.Canvas):
 
 
 class Wave(kit.Canvas):
-    """Your voice as three soft ribbons that lie over each other. A thin line that breathes while it is quiet."""
-    SHAPES = ((1.0, 1.7, 2.6, 0), (.72, 2.6, -3.4, 1), (.5, 3.7, 4.6, 2))      # height, waves, speed, colour
+    """Your voice as silk: threads that twist around each other. Deep tones move the middle, bright ones the ends."""
+    THREADS, POINTS = 9, 41
 
     def __init__(self):
-        super().__init__(-1, 46)
-        self.aim, self.level, self.t = 0., 0., 0.
+        super().__init__(-1, 50)
+        self.aim, self.level, self.t, self.goal, self.bands = 0., 0., 0., [0.] * 5, [0.] * 5
         self.set_hexpand(True)
 
-    def hear(self, level):
+    def hear(self, level, bands=()):
         self.aim = level
+        self.goal = list(bands) or [level] * 5
 
     def step(self, dt):
-        self.level += (self.aim - self.level) * (1 - math.exp(-dt * (22 if self.aim > self.level else 7)))
-        self.t += dt * (.55 + self.level * 1.1)
+        self.level += (self.aim - self.level) * (1 - math.exp(-dt * (26 if self.aim > self.level else 7)))
+        for i, goal in enumerate(self.goal):
+            self.bands[i] += (goal - self.bands[i]) * (1 - math.exp(-dt * (24 if goal > self.bands[i] else 8)))
+        self.t += dt * (1.1 + self.level * 2.2)
         self.fps = 60 if self.level > .04 else 24      # quiet: it hardly costs anything
         return True
 
     def paint(self, cr):
-        w, h = self.get_allocated_width(), self.get_allocated_height()
+        w, h, last, xs, wide = self.get_allocated_width(), self.get_allocated_height(), self.POINTS - 1, [], []
+        for i in range(self.POINTS):
+            u = i / last
+            at = min(3.999, abs(u - .5) * 8)
+            tone = self.bands[int(at)] * (1 - at % 1) + self.bands[int(at) + 1] * (at % 1)
+            xs.append(u * w)
+            wide.append(math.sin(math.pi * u) ** 1.5 * (1.8 + (h / 2 - 3.5) * min(1., tone * 1.15) ** .7))
         cr.set_operator(cairo.OPERATOR_ADD)
-        for high, waves, speed, colour in self.SHAPES:
-            size, line = (1.1 + (h / 2 - 3) * min(1., self.level * 1.25) ** .75) * high, []
-            for i in range(0, 65):
-                u = i / 64
-                hill = math.sin(math.pi * u) ** 2.2
-                line.append((u * w, hill * size * math.sin(u * waves * 2 * math.pi + self.t * speed), hill))
-            cr.move_to(0, h / 2)
-            for x, y, _ in line:
-                cr.line_to(x, h / 2 + y)
-            for x, y, hill in reversed(line):
-                cr.line_to(x, h / 2 - y * .55 + hill * .9)
-            cr.close_path()
-            r, g, b = PEARL[colour]
+        for n in range(self.THREADS):
+            u = n / (self.THREADS - 1)
+            ys = [h / 2 + math.sin(x * .034 + self.t * (2.3 - .5 * u) + u * 2.6) * a * (1 - .45 * u) for x, a in zip(xs, wide)]
+            a, b, v = (PEARL[0], PEARL[1], u * 2) if u < .5 else (PEARL[1], PEARL[2], u * 2 - 1)
+            colour, bright = [p + (q - p) * v for p, q in zip(a, b)], (.95 if n == 0 else .6 - .3 * u) * (.6 + .4 * min(1., self.level * 3))
             tone = cairo.LinearGradient(0, 0, w, 0)
-            for at, a in ((0, 0), (.3, .75), (.7, .75), (1, 0)):
-                tone.add_color_stop_rgba(at, r, g, b, a * (.55 + .45 * min(1, self.level * 2)))
+            for at, alpha in ((0, 0), (.22, bright), (.78, bright), (1, 0)):
+                tone.add_color_stop_rgba(at, *colour, alpha)
+            cr.move_to(xs[0], ys[0])
+            for i in range(1, last):
+                mx, my, (px, py) = (xs[i] + xs[i + 1]) / 2, (ys[i] + ys[i + 1]) / 2, cr.get_current_point()
+                cr.curve_to(px + (xs[i] - px) * 2 / 3, py + (ys[i] - py) * 2 / 3, mx + (xs[i] - mx) * 2 / 3, my + (ys[i] - my) * 2 / 3, mx, my)
+            cr.set_line_width(1.9 if n == 0 else 1.05)
             cr.set_source(tone)
-            cr.fill()
+            cr.stroke()
         cr.set_operator(cairo.OPERATOR_OVER)
 
 
@@ -1329,7 +1335,7 @@ class Panel:
     def heard(self, m):
         """What the ears say."""
         if "level" in m:
-            self.wave.hear(m["level"])
+            self.wave.hear(m["level"], m.get("bands", ()))
             if self.speaking:
                 self.card.voice = max(self.card.voice, m["level"])
                 self.card.go()

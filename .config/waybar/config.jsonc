@@ -8,7 +8,8 @@
   "spacing": 6,
   "modules-left": [
     "niri/workspaces",
-    "niri/window"
+    "niri/window",
+    "custom/media"
   ],
   "modules-center": [
     "custom/clock"
@@ -16,7 +17,6 @@
   "modules-right": [
     "custom/widgets",
     "custom/awake",
-    "custom/media",
     "cpu",
     "memory",
     "temperature",
@@ -102,10 +102,10 @@
     "on-click-right": "pavucontrol"
   },
   "network": {
-    "format-wifi": "󰤨 {essid}",
-    "format-ethernet": "󰈀 wired",
+    "format-wifi": "󰤨",
+    "format-ethernet": "󰈀",
     "max-length": 16,
-    "format-disconnected": "offline",
+    "format-disconnected": "󰤭",
     "on-click": "~/.local/bin/s10-panel wifi",
     "on-click-right": "nm-connection-editor",
     "interval": 3,
@@ -134,8 +134,8 @@
     "format": "󰂯",
     "format-off": "󰂲",
     "format-disabled": "󰂲",
-    "format-connected": "󰂱 {device_alias}",
-    "format-connected-battery": "󰂱 {device_alias} {device_battery_percentage}%",
+    "format-connected": "󰂱",
+    "format-connected-battery": "󰂱 {device_battery_percentage}%",
     "tooltip-format": "{controller_alias}  ·  {num_connections} connected",
     "tooltip-format-connected": "{device_enumerate}",
     "tooltip-format-enumerate-connected": "{device_alias}",
