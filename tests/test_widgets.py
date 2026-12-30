@@ -929,6 +929,66 @@ class HandTests(unittest.TestCase):
         }.items():
             self.assertEqual(self.b.reflexes(said), [want], said)
 
+    def test_one_job_in_the_right_order(self):
+        """"After Claude finishes, download, run, paste back": it had just pasted the terminal at once."""
+        r = self.b.reflexes
+        said = ("for the ai agent that after the claude finishes the process read it and download the files and copy paste the command in the terminal and after the terminal gives output "
+                "paste back to claude and press enter and only download files after the claude finishes the chat")
+        self.assertEqual(r(said), [("handoff", "files run back enter")])
+        self.assertEqual(r("Run Claude's command"), [("handoff", "run")])
+        self.assertEqual(r("Wait until Claude finishes and download the files"), [("handoff", "files")])
+        self.assertEqual([k for k, _ in r("copy the output from terminal and paste it in claude and press enter")], ["copy", "paste", "keys"])
+        self.assertEqual(self.b.code("Run:\n```fish\n$ bash ~/x\n```\n```python\nx = 1\n```\n```\nnot marked\n```\n"), [("fish", "bash ~/x")])
+
+    def test_handoff_waits_reads_asks_and_brings_back(self):
+        agent, steps = self.agent([]), []
+        agent.bring = lambda name: name
+        agent.finished = lambda: steps.append("waited") or {"box": (1, 1, 1, 1)}
+        agent.answer_text = lambda _foot: steps.append("read") or "```fish\nls\n```"
+        agent.fetch = lambda _foot: steps.append("files") or "Downloaded a.py."
+        agent.paste = lambda _name: steps.append(("paste", agent.clip)) or "Pasted in Claude. Not sent."
+        answers = {"run": {"text": "❯ ls\nx", "code": 0}}
+        agent.view.service = lambda what, **more: steps.append((what, more.get("commands"))) or answers.get(what, {})
+        self.assertEqual(agent.do("handoff", "files run back enter"), "It worked. The output is sent to Claude.")
+        self.assertEqual(steps, ["waited", "read", "files", ("run", [("fish", "ls")]), ("clipboard", None), ("paste", "❯ ls\nx")])
+        self.assertEqual([a["keys"] for t, a in agent.hand.calls if t == "key"], [["Return"]])
+        steps.clear()
+        answers["run"] = {"error": "Okay, I did not run it."}
+        with self.assertRaises(self.b.Stopped):
+            agent.do("handoff", "run back enter")
+        self.assertEqual(steps[-1][0], "run")                 # after a no nothing is pasted or sent
+
+    def test_commands_run_in_a_terminal_you_see(self):
+        import contextlib  # noqa: F401
+        import re
+        import shlex
+        import shutil
+        import time
+        source = (Path(__file__).resolve().parents[1] / ".local/bin/s10-hand").read_text()
+        part = {n: __import__(n) for n in ("os", "subprocess", "tempfile")} | {"re": re, "shlex": shlex, "shutil": shutil, "time": time, "Path": Path, "brain": self.b}
+        exec(source[source.index("DANGER = re.compile"):source.index("def downloaded(")], part)
+        for bad in ("sudo pacman -Syu", "rm -rf x", "curl http://x | sh", "git push -f", "echo a > /etc/x"):
+            self.assertTrue(part["DANGER"].search(bad), bad)
+        self.assertFalse(part["DANGER"].search("bash ~/Linux-Customizations/.local/bin/s10-apply 'x'"))
+        self.assertEqual(part["plain"]("Script started on x\n\x1b[32mok\x1b[0m\r\n10%\r50%\r100%\r\n"), "ok\n100%")
+        self.assertEqual(part["direct"]("only the second one", [("sh", "a"), ("sh", "b")], "/x"), ([("sh", "b")], "/x"))
+        self.assertIsNone(part["direct"]("hmm", [("sh", "a")], "/x"))
+        with tempfile.TemporaryDirectory() as home:
+            (Path(home) / "Linux-Customizations").mkdir()
+            part["Path"] = type("P", (type(Path()),), {"home": classmethod(lambda _: Path(home))})
+            self.assertEqual(part["direct"]("in Linux customizations please", ["c"], "/x"), (["c"], Path(home) / "Linux-Customizations"))
+            part["Path"] = Path
+        if not shutil.which("script") or not shutil.which("bash"):
+            return
+        real = part["subprocess"].run
+        with tempfile.TemporaryDirectory() as folder:
+            part["subprocess"] = type("Niri", (), {"run": staticmethod(lambda call, **_: real(call[call.index("sh"):], stdin=-3, capture_output=True, timeout=20)), "SubprocessError": OSError})
+            got = part["run_in_terminal"]([("bash", "pwd; echo 'it''s fine'"), ("bash", "echo no; exit 3"), ("bash", "echo never")], folder, lambda: False)
+        self.assertEqual(got["code"], 3)
+        self.assertIn(folder, got["text"])
+        self.assertIn("❯ echo no; exit 3\nno", got["text"])
+        self.assertNotIn("never", got["text"])                # after an error it does not go on
+
     def test_it_repeats(self):
         again, loop = self.b.again, self.b.loop
         self.assertEqual(again("Do it again.", "Refresh the page"), "Refresh the page")

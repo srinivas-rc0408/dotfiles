@@ -13,9 +13,11 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import zipfile
@@ -736,6 +738,73 @@ def press_paste(window):
     return {"observed": "sent"} if not done.returncode else {"error": "wtype failed"}
 
 
+DANGER = re.compile(r"\b(?:sudo|doas|pkexec|rm|rmdir|dd|mkfs\S*|shred|wipefs|parted|fdisk|pacman|yay|chown|kill|pkill|systemctl|reboot|shutdown|eval|ssh|scp)\b|\bgit (?:push|reset|clean)\b|\bchmod -R\b"
+                    r"|\b(?:curl|wget)\b[^\n]*\|\s*\w*sh\b|>\s*/(?:dev|etc|boot|usr)|base64\b[^\n]*\|", re.I)
+
+
+def plain(text):
+    """What a terminal shows, without colours, and with progress bars as their last state."""
+    text = re.sub(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_()][0-9A-B]?)", "", text)
+    lines = [line.rstrip("\r").split("\r")[-1].rstrip() for line in text.split("\n")]
+    return "\n".join(line for line in lines if not line.startswith(("Script started on", "Script done on"))).strip("\n")
+
+
+def direct(text, commands, folder):
+    """What you said instead of yes, for example "only the second one" or "in Linux-Customizations": (commands, folder), or None when it is not understood."""
+    if hit := re.search(r"\bonly (?:the )?(\w+)", text, re.I):
+        n = brain.nth(hit[1])
+        return ([commands[n - 1 if n < 9 else -1]], folder) if n and (n <= len(commands) or n == 9) else None
+    if hit := re.search(r"\bskip (?:the )?(\w+)", text, re.I):
+        n = brain.nth(hit[1])
+        return ([c for i, c in enumerate(commands, 1) if i != n], folder) if n and n <= len(commands) and len(commands) > 1 else None
+    if hit := re.search(r"\b(?:in|from|path|folder|directory)(?: is)?(?: the| my)? (?:folder |path |directory )?([~/\w. -]+?)(?: folder| directory)?(?:[, ]+(?:please|instead))?[.!]?$", text.strip(), re.I):
+        name = hit[1].strip()
+        same = lambda n: re.sub(r"[\W_]", "", n.lower())      # noqa: E731  "Linux customizations" is Linux-Customizations
+        places = [Path(name).expanduser()] if name[0] in "~/" else [p for base in (Path.home(), Path.home() / "Documents", Path.home() / "Downloads") if base.is_dir()
+                                                                 for p in base.iterdir() if same(p.name) == same(name)]
+        return next(((commands, p) for p in places if p.is_dir()), None)
+    return None
+
+
+def run_in_terminal(commands, folder, stopped):
+    """Runs them one after the other in a new terminal that you see, waits until they are done and returns what they wrote."""
+    place = Path(tempfile.mkdtemp(prefix="s10-run-", dir=os.environ.get("XDG_RUNTIME_DIR")))
+    steps = []
+    for i, (shell, command) in enumerate(commands):
+        (place / f"{i}").write_text(command + "\n")
+        steps.append(f"printf '\\033[1m❯ %s\\033[0m\\n' {shlex.quote(command)}; script -qefc {shlex.quote(f'{shell} {place}/{i}')} {place}/{i}.out; code=$?; [ $code = 0 ] || end")
+    (place / "all.sh").write_text(f"end() {{ echo $code > {place}/code.new; mv {place}/code.new {place}/code; printf '\\n\\033[2mFinished (%s). Press Enter to close.\\033[0m' $code; read -r _; exit; }}\n"
+                                  f"trap 'code=closed; echo closed > {place}/code; exit' HUP TERM\ncd {shlex.quote(str(folder))} || {{ code=1; end; }}\n" + "\n".join(steps) + "\nend\n")
+    try:
+        subprocess.run(["niri", "msg", "action", "spawn", "--", "ghostty", "-e", "sh", str(place / "all.sh")], check=True, capture_output=True, timeout=5)
+        while not (place / "code").exists():
+            if stopped():
+                return {"error": "Stopped. The command may still run in its terminal."}
+            time.sleep(.15)
+        code, parts = (place / "code").read_text().strip(), []
+        for i, (_, command) in enumerate(commands):
+            if (place / f"{i}.out").exists():
+                out = plain((place / f"{i}.out").read_text(errors="replace"))
+                parts.append(f"❯ {command}\n{out if len(out) < 60_000 else out[:20_000] + chr(10) + '[... the middle is left out ...]' + chr(10) + out[-40_000:]}")
+        return {"text": "\n\n".join(parts) + ("" if code == "0" else f"\n\n(ended with: {code})"), "code": int(code) if code.lstrip("-").isdigit() else code}
+    except (OSError, subprocess.SubprocessError) as why:
+        return {"error": f"The terminal did not start ({type(why).__name__})."}
+    finally:
+        shutil.rmtree(place, ignore_errors=True)
+
+
+def downloaded(since, wait=30):
+    """Names of the files that arrived in Downloads since then, once they are complete."""
+    folder, end = Path.home() / "Downloads", time.time() + wait
+    while time.time() < end:
+        new = [p for p in folder.iterdir() if p.stat().st_mtime >= since - 1] if folder.is_dir() else []
+        if new and not any(p.suffix in (".part", ".crdownload", ".tmp") for p in new):
+            time.sleep(.8)                             # there may be more than one
+            return {"names": sorted(p.name for p in folder.iterdir() if p.stat().st_mtime >= since - 1)}
+        time.sleep(.4)
+    return {"names": []}
+
+
 PROMPT = re.compile(r"^\s*[❯➜λ]\s?(.*)$|^\S*[$#] (.*)$")
 
 
@@ -903,6 +972,7 @@ class Panel:
         self.brain, self.spot, self.past, self.back = Brain(self.told), None, [], 0
         self.jobs, self.idle, self.asked_job, self.peeking = {}, None, None, 0
         self.sheet, self.ghostly = None, False
+        self.slot, self.click, self.stopped = None, False, False
         self.brain.start()
 
     @staticmethod
@@ -1261,7 +1331,7 @@ class Panel:
 
     # ---- staying awake
     def pulse(self):
-        self.until = time.monotonic() + AWAKE
+        self.until, self.still = time.monotonic() + AWAKE, 0
         if not self.timer:
             self.timer = GLib.timeout_add(1000, self.beat)
 
@@ -1270,6 +1340,10 @@ class Panel:
         if not self.goal or self.mode == "mini":
             self.timer = 0
             return False
+        self.still += 1
+        if self.answer and self.mic_on and not self.speaking and self.still > 45:      # the question stays, the microphone does not
+            self.mic_off()
+            self.view()
         busy = self.left > 0 or any(j.state == "running" for j in self.jobs.values())
         if self.mic_on and self.stay and not self.speaking:
             threading.Thread(target=lambda: GLib.idle_add(self.sounds, bool(noise())), daemon=True).start()
@@ -1402,8 +1476,13 @@ class Panel:
         if self.answer:
             if not self.choice:
                 self.reply(text)
-            elif key in YES or key in NO:
-                self.reply(key in YES)
+            elif key in YES or key in NO or self.slot and key in ("run it", "run", "execute it", "execute"):
+                if self.click and key not in NO:
+                    self.caption("This one needs a click on Yes", True)
+                else:
+                    self.reply(key not in NO)
+            elif self.slot:
+                self.reply(text)
             else:
                 self.caption("Say yes or no, or click", True)
             return
@@ -1437,7 +1516,8 @@ class Panel:
             self.rest()
             return
         if self.answer:
-            self.reply(text)
+            key = brain.Memory.key(text)
+            self.reply(key in YES or key in ("run", "run it") or (text if key not in NO else False) if self.choice else text)
             return
         if self.lesson:                                # you just said what it should have done
             self.memory = brain.Memory()
@@ -1519,11 +1599,40 @@ class Panel:
 
     # ---- what the brain may not do itself: it sits in the lock-box
     def serve(self, m):
+        if m["service"] in ("run", "downloads"):
+            try:
+                got = self.run(m["commands"], m.get("note", "")) if m["service"] == "run" else downloaded(m["since"])
+            except OSError as why:
+                got = {"error": f"That did not work ({type(why).__name__})."}
+            GLib.idle_add(lambda: self.brain.order(served=got) and False)
+            return
         try:
             got = terminal_text(**{k: m[k] for k in ("last", "lines", "whole") if k in m}) if m["service"] == "terminal" else press_paste(m["window"]) if m["service"] == "paste" else clip(m["text"])
         except (OSError, ValueError, subprocess.SubprocessError) as why:
             got = {"error": f"The clipboard did not work ({type(why).__name__})."}
         GLib.idle_add(lambda: self.brain.order(served=got) and False)
+
+    def run(self, commands, note):
+        """Shows the exact commands and runs them only after your yes. This happens here, outside the brain: the AI can not say yes for you."""
+        commands, folder, hint, self.stopped = [tuple(c) for c in commands], Path.home(), "", False
+        while True:
+            text = "\n".join(c for _, c in commands)
+            if re.search(r"[\x00-\x08\x0b-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]", text):
+                return {"error": "The command holds hidden characters, so I don't run it."}
+            if len(text) > 1500 or text.count("\n") > 16:
+                return {"error": "The commands are too long to show here. Look at them in Claude and run them yourself."}
+            risky, slot = bool(DANGER.search(text)), [threading.Event(), None]
+            numbers = text if len(commands) == 1 else "\n".join(f"{i}. {c}" for i, (_, c) in enumerate(commands, 1))
+            words = f"{hint or note}\n\n{numbers}\n\nFolder: {str(folder).replace(str(Path.home()), '~')}".strip() + ("\nIt can change your system: a click, not your voice." if risky else "")
+            GLib.idle_add(lambda s=slot, w=words, k=risky: self.show_question(w, True, s, k) and False)
+            slot[0].wait()
+            if self.stopped or slot[1] is None or slot[1] is False:
+                return {"error": "Okay, I did not run it."}
+            if slot[1] is True:
+                GLib.idle_add(lambda: self.tell_line(self.task, "Running in the terminal") and False)
+                return run_in_terminal(commands, folder, lambda: self.stopped)
+            changed = direct(slot[1], commands, folder)      # you directed it: shown again before anything runs
+            commands, folder, hint = (*changed, "") if changed else (commands, folder, "Say yes, no, \"only the second one\" or \"in Linux-Customizations\"")
 
     # ---- the background
     def job(self, m):
@@ -1660,7 +1769,10 @@ class Panel:
 
     def halt(self, *_):
         self.tell_line("Stopping")
-        self.answer = False
+        self.answer, self.stopped = False, True
+        if self.slot:
+            self.slot[0].set()
+            self.slot = None
         self.ask_fold.reveal(False)
         self.brain.order(halt=True)
         self.let_go()
@@ -1678,8 +1790,9 @@ class Panel:
         self.shape()
         self.win.queue_draw()
 
-    def show_question(self, text, choice):
-        self.answer, self.choice = True, choice
+    def show_question(self, text, choice, slot=None, click=False):
+        """slot: a question of the window itself, answered into it. click: only a click counts as yes."""
+        self.answer, self.choice, self.slot, self.click = True, choice, slot, click
         self.asks.set_text(text)
         if self.mode == "mini":
             self.size("talk")
@@ -1687,13 +1800,13 @@ class Panel:
         self.caption("")
         for b in (self.yes, self.no):
             b.set_visible(choice)
-        self.tell_line("May I?" if choice else "I need you", self.task)
+        self.tell_line("Run this in the terminal?" if slot else "May I?" if choice else "I need you", self.task)
         self.ask_fold.reveal(True)
         self.view()
         if not self.mic_on and self.ear.there():       # answer by voice or by a click: your keyboard stays yours
             self.talk()
             self.first = False
-            self.tell_line("May I?" if choice else "I need you", self.task)
+            self.tell_line("Run this in the terminal?" if slot else "May I?" if choice else "I need you", self.task)
             self.view()
         elif not choice and not self.ear.there():
             self.type()
@@ -1708,6 +1821,11 @@ class Panel:
             self.size("talk")
         self.tell_line(self.task, value if isinstance(value, str) else "Doing it" if value else "Okay, not that")
         self.view()
+        if self.slot:
+            slot, self.slot = self.slot, None
+            slot[1] = value
+            slot[0].set()
+            return
         GLib.timeout_add(150, lambda: self.brain.order(answer=value) and False)      # the window has the keyboard again by then
 
 

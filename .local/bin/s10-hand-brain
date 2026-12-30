@@ -147,8 +147,8 @@ def carry(t):
     if (hit := re.fullmatch(rf"(?:copy|grab|take|send|give|paste|put|bring|move|share) (.+?) (?:to|into|in|on) (?:the |my )?({TARGET}.*)", t, re.I)) and TERMINAL.search(hit[1]):
         return [("copy", hit[1] + "\n"), ("paste", hit[2])]
     # said in any other order: a terminal, an app to paste in, and no word for other work
-    if (hit := re.search(TARGET, t, re.I)) and TERMINAL.search(t) and len(t.split()) < 40 and re.search(r"\b(?:copy|paste|put|send|share|bring|give)\b", t, re.I) \
-            and not re.search(r"\b(?:run|type|execute|explain|summari[sz]e|ask|tell|answer|fix|write|search|install|check|close|if|when|every|until|don't|do not)\b", t, re.I):
+    if (hit := re.search(TARGET, t, re.I)) and TERMINAL.search(t) and len(t.split()) < 28 and re.search(r"\b(?:copy|paste|put|send|share|bring|give)\b", t, re.I) \
+            and not re.search(r"\b(?:run|type|execute|explain|summari[sz]e|ask|tell|answer|fix|write|search|install|check|close|if|when|every|until|don't|do not|after|once|wait|finish\w*|download\w*|read|analy[sz]e|complete\w*|enter)\b", t, re.I):
         return [("copy", re.sub(TARGET, "", t, flags=re.I) + "\n"), ("paste", hit[0])]
     return None
 
@@ -199,6 +199,36 @@ def watch(t):
     if tab and (hit := re.fullmatch(r"(?:search(?: for)?|find|look up|look for|type) (.+?)", rest, re.I)):
         return ("watch", f"{hit[1]}\n0\ntab") if tab[1] or tab[2] else ("search", f"youtube\n{hit[1]}")
     return None
+
+
+def handoff(t):
+    """"when Claude finishes, download the files, run the command in the terminal and paste the output back and press enter" as ("handoff", its parts), or None.
+    A longer request is one job with an order; it is never cut down to the one part that sounds familiar."""
+    if not re.search(r"\b(?:claude|cloud|clod|clauude)\b", t, re.I) or re.search(r"\b(?:don't|do not|never)\b", t, re.I):
+        return None
+    run = re.search(r"\b(?:run|execute|do)\b[^.]*\b(?:commands?|code|script|what (?:claude|cloud) (?:says?|said|gives?|gave|wrote))\b|\bcommands?\b[^.]*\b(?:in|into|to|on) (?:the |my )?(?:terminal|console|shell)\b"
+                    r"|\b(?:claude|cloud|clod)(?:'s)? (?:commands?|script)\b[^.]*\b(?:run|execute)|\b(?:run|execute)\b[^.]*\b(?:claude|cloud|clod)(?:'s)? (?:commands?|script)\b", t, re.I)
+    fetch = re.search(r"\bdownload\w*\b", t, re.I)
+    wait = re.search(r"\b(?:after|when|once|wait|until|till)\b[^.]*\b(?:claude|cloud|clod|clauude|it|he)\b[^.]*\b(?:finish\w*|finhies|done|complete\w*|stops?|ready|answer\w*|respon\w*|repl\w*)\b", t, re.I)
+    if re.search(r"\b(?:last|previous) (?:\w+ )?commands?\b", t, re.I) or not (run or fetch and wait):
+        return None
+    back = re.search(r"\b(?:paste|send|give|copy|put|bring)\b[^.]*\b(?:back|output|result)\b", t, re.I)
+    parts = [("files", fetch), ("run", run), ("back", run and back), ("enter", run and back and re.search(r"\b(?:press|hit|and|then) (?:the )?(?:enter|send)\b|\bsend it\b", t, re.I)),
+             ("again", re.search(r"\b(?:keep|repeat|loop|again and again|every time|each time|until (?:it|everything|all)(?:'s| is)? (?:works|working|done|fixed))\b", t, re.I))]
+    return "handoff", " ".join(name for name, on in parts if on)
+
+
+SHELLS = {"fish": "fish", "bash": "bash", "sh": "bash", "shell": "bash", "console": "bash", "zsh": "bash"}
+
+
+def code(text):
+    """The commands in an answer: [(shell, command)] from its marked code blocks, nothing guessed."""
+    found = []
+    for hit in re.finditer(r"^[ \t]*```[ \t]*(\w+)[^\n]*\n(.*?)^[ \t]*```", text, re.M | re.S):
+        lines = [re.sub(r"^\s*(?:\$|❯) ", "", line).rstrip() for line in hit[2].strip("\n").splitlines()]
+        if hit[1].lower() in SHELLS and any(lines):
+            found.append((SHELLS[hit[1].lower()], "\n".join(lines).strip()))
+    return found
 
 
 SECONDS = {"second": 1, "sec": 1, "minute": 60, "min": 60, "hour": 3600}
@@ -299,7 +329,7 @@ def reflex(text):
         return re.fullmatch(pattern, t, re.I)
     if hit := m(r"(?:when|if|whenever) i say ['\"]?(.+?)['\"]?(?:, ?| )(?:then |you should |i mean |do |please )+(.+)|(?:when|if|whenever) i say ['\"]?([^,]+?)['\"]?, (.+)"):
         return "teach", clean(hit[1] or hit[3]) + "\n" + clean(hit[2] or hit[4])
-    if found := watch(t) or daily(m):
+    if found := handoff(t) or watch(t) or daily(m):
         return found
     if hit := m(r"(?:play|open|click(?: on)?|start|watch) (?:the )?(first|second|third|fourth|fifth|sixth|top|1st|2nd|3rd) (?:video|song|clip|result|link|one)"):
         return "pick", str(ORDER[hit[1].lower()])
@@ -386,7 +416,7 @@ def reflex(text):
 def reflexes(text):
     """The whole request as plain commands, or None if any part needs thinking."""
     whole = reflex(text)
-    if whole and whole[0] in ("teach", "remember"):
+    if whole and whole[0] in ("teach", "remember", "handoff"):
         return [whole]
     if whole and whole[0] in ("watch", "tab", "sum", "search") and " and " not in f"{whole[1]} ":
         return [whole]
@@ -440,6 +470,8 @@ DONT = re.compile(r"^(?:do not|don't|never)\b", re.I)
 
 def loop(text):
     """"check my mail every 5 minutes until Asha answers" as {task, every, times, until}, or None when it is said once."""
+    if handoff(clean(text)):
+        return None
     t, plan = clean(text), {"every": 0, "times": 0, "until": ""}
     if reflex(t) and reflex(t)[0] in ("teach", "remember", "type"):
         return None
@@ -1085,7 +1117,7 @@ class Agent:
                 self.must("niri", "msg", "action", "focus-window" if kind == "focus" else "close-window", "--id", str(window["id"]))
                 return f"Here is {value}." if kind == "focus" else f"Closed {value}."
             return self.open_app(value)
-        if kind in ("copy", "paste", "click", "fill", "watch", "pick", "tab"):
+        if kind in ("copy", "paste", "click", "fill", "watch", "pick", "tab", "handoff"):
             self.hand.take()
             return getattr(self, kind)(*value.split("\n"))
         if kind in ("type", "keys", "scroll"):
@@ -1255,6 +1287,105 @@ class Agent:
             return True                               # the grey words are gone and something else stands there
         words = {w for w in re.findall(r"[a-z0-9]{3,}", (clip or "").lower()[-20000:] + (clip or "").lower()[:20000])}
         return any(self.CHIP.search(t) or len(words & set(re.findall(r"[a-z0-9]{3,}", t.lower()))) >= min(2, max(1, len(words))) for t in new)
+
+    # ---- Claude and the terminal, hand in hand
+    FOOT = re.compile(r"claude is a.? and can make mistakes", re.I)
+
+    def handoff(self, parts=""):
+        """Waits for Claude's answer, reads all of it, shows you what it wants to do, does it after your yes, and brings the result back."""
+        parts, done = parts.split(), ""
+        for turn in range(8 if "again" in parts else 1):
+            self.bring("claude")
+            foot = self.finished()
+            self.bring("claude")                      # you may have worked in another window meanwhile
+            answer = self.answer_text(foot)
+            todo, files = code(answer) if "run" in parts else [], ""
+            if "files" in parts:
+                files = self.fetch(foot)
+                self.view.say(files)
+            if "run" not in parts:
+                return files
+            if not todo:
+                return done and f"{done} Claude's new answer has nothing to run, so I'm finished." or f"I read Claude's answer: there is no command in it. {files}".strip()
+            self.view.say("Read it. Waiting for your yes")
+            got = self.view.service("run", patience=3 * 3600, commands=todo, note=files)      # the window asks you, not I: nothing runs without your yes
+            self.check()
+            if got.get("error"):
+                raise (Stopped if got["error"].startswith(("Okay", "Stopped")) else Trouble)(got["error"])
+            ended = "It worked." if got.get("code") == 0 else f"It ended with error {got.get('code')}."
+            if "back" not in parts:
+                return f"{ended} {files}".strip()
+            self.clip = got["text"]
+            self.view.service("clipboard", text=got["text"])
+            said = self.paste("claude")
+            if "enter" not in parts:
+                return f"{ended} {said}"
+            if "can't check" in said:
+                return f"{ended} {said} I did not press Enter, because I could not see it."
+            here = self.front()[1]
+            self.halt.wait(.4)                        # long text needs a moment to become a card
+            if self.hand.call("key", keys=["Return"], expect={"window_id": here["id"]} if here else "none")[0].get("observed") != "sent":
+                raise Trouble("The output is in Claude, but Enter did not go through.")
+            done = f"{ended} The output is sent to Claude."
+            self.halt.wait(4)                         # Claude has to begin before I can wait for its end
+        return done
+
+    def finished(self):
+        """The line under Claude's answer, once it is there and the text has stood still. It is only there when Claude has finished."""
+        zones, still, last, looked = [(0, .3, .5, .7), (.5, .3, .5, .7), (.25, .3, .5, .7)], 0, None, 0
+        self.view.say("Waiting for Claude to finish")
+        while True:
+            self.check()
+            state = self.hand.call("desktop_state")[0]
+            open_now = {w.get("id") for w in state.get("workspaces", []) if w.get("is_active")}
+            if not any("claude" in str(w.get("app_id")).lower() and (not open_now or w.get("workspace_id") in open_now) for w in state.get("windows", [])):
+                self.view.say("Waiting. I can see Claude only while its workspace is open")
+                still, last = 0, None
+                self.halt.wait(2)
+                continue
+            foot = None
+            for zone in list(zones):
+                seen = self.see(zone)
+                if foot := next((e for e in seen if self.FOOT.search(e["name"])), None):
+                    zones.remove(zone)
+                    zones.insert(0, zone)
+                    break
+            text = [e["name"] for e in seen if e["box"][1] < foot["box"][1]] if foot else None
+            still = still + 1 if foot and text == last else 0
+            if still >= 2:
+                return foot
+            last, looked = text, looked + (not foot)
+            if looked == 400:
+                raise Trouble("I waited a long time and did not see Claude finish. Scroll to the end of its answer and ask again.")
+            self.halt.wait(1.2)
+
+    def answer_text(self, foot):
+        """All of Claude's last answer, exactly, through its own copy button. Reading a command from a picture could change a letter in it."""
+        self.view.say("Reading the whole answer")
+        mark = "The hand is reading Claude's answer"
+        self.view.service("clipboard", text=mark)
+        x, y = foot["box"][0] + 8, foot["box"][1] + foot["box"][3] / 2
+        for away in (-37, -33, -42):                  # the row of small buttons stands right above that line
+            self.press_seen({"ref": None, "name": "copy", "box": (x - 6, y + away - 6, 12, 12)})
+            for _ in range(8):
+                self.halt.wait(.15)
+                text = str(self.hand.call("clipboard_read")[0].get("text") or "")
+                if text.strip() and text != mark:
+                    return text
+            self.check()
+        raise Trouble("I could not copy Claude's answer. Scroll to its end, so that its copy button is visible, and ask again.")
+
+    def fetch(self, foot):
+        """Presses the download button of the answer, if it is on the screen, and names what arrived."""
+        seen = [e for zone in ((0, 0, .5, 1), (.5, 0, .5, 1)) for e in self.see(zone)]
+        button = max((e for e in seen if re.fullmatch(r"\W*download(?: all)?\W*", e["name"], re.I) and e["box"][1] < foot["box"][1] and abs(e["box"][0] - foot["box"][0]) < 700),
+                     key=lambda e: e["box"][1], default=None)
+        if not button:
+            return "I saw no download button in the answer."
+        began = time.time()
+        self.press_seen(button)
+        got = self.view.service("downloads", patience=40, since=began)
+        return f"Downloaded {', '.join(got['names'][:4])}." if got.get("names") else "I pressed download, but no new file arrived in Downloads."
 
     def find(self, name, elements, fields=False):
         """The number of the one element that is called this, or Unsure."""
@@ -2039,11 +2170,11 @@ class Line:
         self.answer[1] = value
         self.answer[0].set()
 
-    def service(self, what, **more):
+    def service(self, what, patience=6, **more):
         """Something only the window can do, because it is not in the lock-box: the clipboard, the text of the terminal."""
         Line.served = slot = [threading.Event(), {}]
         tell(service=what, **more)
-        return slot[1] if slot[0].wait(6) else {"error": "The window did not answer."}
+        return slot[1] if slot[0].wait(patience) else {"error": "The window did not answer."}
 
 
 class JobLine(Line):
@@ -2336,6 +2467,9 @@ def serve():
         elif "halt" in order and job:
             jobs.stop(job)
         elif "halt" in order:
+            if hasattr(Line, "served") and not Line.served[0].is_set():
+                Line.served[1].setdefault("error", "Stopped.")
+                Line.served[0].set()
             while not line.empty():
                 line.get()
             agent.halt.set()

@@ -152,6 +152,9 @@ the screen, and `niri-computer-use` presses them. You see the hand go there firs
   "Copy the output from terminal and ask claude to explain it" also presses Enter, because you asked it to.
 - **Every day**: "increase the volume", "go to tab 2", "scroll to the top", "play lofi beats", "turn off bluetooth", "how much battery is left", "open downloads folder",
   "remind me in 10 minutes to drink water", "new chat in claude", "do it again", "repeat that three times", "keep scrolling down" (until you say stop).
+- **Claude and the terminal**: "after Claude finishes, download the files, run the command in the terminal, paste the output back and press enter". It waits for the end of
+  the answer, copies all of it with Claude's own button, and shows the exact commands (only marked fish/bash blocks). Nothing runs before your yes; what can change the
+  system (sudo, rm, git push, ...) needs a click. They run in a new terminal you see. You can also answer "only the second one" or "in Linux-Customizations".
 - **It keeps going**: "press refresh 3 times", "check my mail every 5 minutes until Asha answers", "keep looking for a phone under
   15000 until you find one", "next song again and again". "Stop" ends it; it also stops after 6 hours or three failures in a row.
 - **It asks** before it sends, deletes, buys or posts. It never types passwords or into terminals. `Win+Shift+Esc` stops it at once
