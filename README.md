@@ -156,6 +156,8 @@ the screen, and `niri-computer-use` presses them. You see the hand go there firs
   the answer, copies all of it with Claude's own button, and shows the exact commands (only marked fish/bash blocks). Nothing runs before your yes; what can change the
   system (sudo, rm, git push, ...) needs a click. They run in a new terminal you see. You can also answer "only the second one", "in Linux-Customizations" or
   "just run it". Then the output goes back to Claude, and it waits for the next answer: round after round, until an answer holds no command. Other requests are done meanwhile.
+- **Tabs**: "click on the second tab", "click on the YouTube tab", "close tab 3", "next tab". In a browser, or in the one next to you; without a browser on the screen, "tab 2" is workspace 2.
+  Names come from the app (`ACCESSIBILITY_ENABLED` in the niri config, read when an app starts), else from Brave's own tab search.
 - **It keeps going**: "press refresh 3 times", "check my mail every 5 minutes until Asha answers", "keep looking for a phone under
   15000 until you find one", "next song again and again". "Stop" ends it; it also stops after 6 hours or three failures in a row.
 - **It asks** before it sends, deletes, buys or posts. It never types passwords or into terminals. `Win+Shift+Esc` stops it at once

@@ -925,7 +925,7 @@ class HandTests(unittest.TestCase):
             "How much battery is left?": ("fact", "battery"), "Open downloads folder": ("folder", "Downloads"), "Open a new chat in Claude": ("newchat", "Claude"),
             "Remind me in 10 minutes to drink water": ("timer", "600\ndrink water"), "Play Believer by Imagine Dragons": ("watch", "Believer by Imagine Dragons\n1\n"),
             "Skip this ad": ("click", "skip"), "Play some music": ("media", "play-pause"), "Shut down the laptop": ("power", ""), "Open the first result": ("pick", "1"),
-            "Next tab": ("keys", "ctrl+Tab"), "New tab": ("keys", "ctrl+t"), "Play the next song": ("media", "next"), "Go to the YouTube tab": ("tab", "youtube"),
+            "Next tab": ("keys", "ctrl+Tab"), "New tab": ("keys", "ctrl+t"), "Play the next song": ("media", "next"), "Go to the YouTube tab": ("tab", "YouTube"),
         }.items():
             self.assertEqual(self.b.reflexes(said), [want], said)
 
@@ -1039,6 +1039,48 @@ class HandTests(unittest.TestCase):
             self.assertEqual(self.b.amount(steps[0][1].replace("\n", " ")), {"last": 2 if "two" in text else 1}, text)
         for text in ("open the terminal", "Don't copy the terminal to Claude", "copy the command from claude to the terminal"):
             self.assertNotEqual([k for k, _ in self.b.reflexes(text) or []][:2], ["copy", "paste"], text)
+
+    def test_tabs(self):
+        """"Click on the first tab" looked for a button with that name."""
+        r = self.b.reflexes
+        for said, want in {"Click on the first tab": ("tabno", "1"), "Click on tab 3": ("tabno", "3"), "Go to second tab in Brave": ("tabno", "2"), "Click on the YouTube tab": ("tab", "YouTube"),
+                           "Click the tab YouTube": ("tab", "YouTube"), "Click on the next tab": ("keys", "ctrl+Tab"), "Switch tab": ("keys", "ctrl+Tab"), "Close the second tab": ("closetab", "2"),
+                           "Close the YouTube tab": ("closetab", "YouTube"), "Close this tab": ("keys", "ctrl+w"), "Click on the new tab button": ("keys", "ctrl+t"),
+                           "Click on the search bar and type lofi": ("searchbar", "lofi"), "Double click on the file": ("click", "file\ndouble"), "Go to the last tab": ("tabno", "9")}.items():
+            self.assertEqual(r(said), [want], said)
+        agent = self.agent([], (), app="ghostty")
+        both = [{"id": 1, "app_id": "claude-desktop", "is_focused": True, "workspace_id": 1}, {"id": 5, "app_id": "brave-browser", "title": "Inbox", "workspace_id": 1}]
+        agent.windows = lambda: both
+        self.assertEqual(agent.do("tabno", "2"), "Tab 2.")    # you talk to Claude, the browser stands next to it
+        self.assertEqual([c for c in agent.hand.calls if c[0] in ("focus", "key")], [("focus", {"window_id": 5}), ("key", {"keys": ["ctrl+2"], "expect": {"window_id": 5}})])
+        both.pop()
+        agent.do("tabno", "2")
+        self.assertEqual(self.ran[-1], ("niri", "msg", "action", "focus-workspace", "2"))
+
+    def test_a_tab_by_name_without_names(self):
+        """The browser tells nothing about its tabs: its own tab search finds it."""
+        agent = self.agent([], (), app="brave-browser", title="Inbox")
+        agent.windows = lambda: [{"id": 1, "app_id": "brave-browser", "title": "Inbox", "workspace_id": 1}]
+        call = agent.hand.call
+
+        def hand(tool, wait=0, **a):
+            data = call(tool, wait, **a)
+            if tool == "desktop_state" and ("key", {"keys": ["Return"], "expect": {"window_id": 1}}) in agent.hand.calls:
+                data[0]["windows"][0]["title"] = "lofi - YouTube"
+            return data
+        agent.hand.call = hand
+        self.assertEqual(agent.tab("YouTube"), "Here is YouTube.")
+        self.assertEqual([a.get("keys", [a.get("text")])[0] for t, a in agent.hand.calls if t in ("key", "type_text")], ["ctrl+shift+a", "YouTube", "Return"])
+
+    def test_a_click_reads_only_this_window(self):
+        agent, looked = self.agent([], (), app="claude-desktop"), []
+        agent.front = lambda: ([], {"id": 1, "app_id": "claude-desktop", "layout": {"window_size": [940, 1000], "pos_in_scrolling_layout": [2, 1]}})
+        agent.eyes = type("Sees", (), {"there": lambda _: True})()
+        agent.see = lambda zone=None: looked.append(zone) or ([{"ref": None, "role": "seen", "name": "Download all", "states": "", "box": (1000, 700, 90, 20), "can": True}] if zone[1] == .66 else [])
+        agent.press_seen = lambda e, **how: {}
+        self.assertEqual(agent.run("click on download all"), "Pressed Download all.")
+        self.assertEqual(looked, [(.5, 0, .5, .36), (.5, .36, .5, .36), (.5, .66, .5, .36)])
+        self.assertNotIn("wait_for", [t for t, _ in agent.hand.calls])
 
     def test_no_wrong_guesses(self):
         """Found by reading 130 sentences aloud: these went to the wrong place."""

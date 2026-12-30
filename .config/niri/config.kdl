@@ -550,6 +550,8 @@ layer-rule {
 
 environment {
     QT_QPA_PLATFORMTHEME "kde"
+    // Claude, VS Code and other such apps tell their button names to the hand (Win+H), but only if this is set when they start.
+    ACCESSIBILITY_ENABLED "1"
     // Apps draw on the Intel GPU that drives the screen. Drawing on NVIDIA and showing on Intel
     // stalls every frame (i915_flip waits on NVIDIA) and keeps the dGPU awake. Use prime-run for NVIDIA.
     __EGL_VENDOR_LIBRARY_FILENAMES "/usr/share/glvnd/egl_vendor.d/50_mesa.json"

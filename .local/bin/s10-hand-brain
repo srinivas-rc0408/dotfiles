@@ -266,8 +266,33 @@ def nth(word):
     return 9 if low == "last" else ORDER.get(low) or {"seventh": 7, "eighth": 8}.get(low) or number(re.sub(r"(?<=\d)(?:st|nd|rd|th)$", "", low))
 
 
+def tabs(m):
+    """Everything about browser tabs: click, go, switch, close; by number, by name, next and previous."""
+    go = r"(?:(?:click|tap|press)(?: on)?|go(?: back)? to|switch(?: back)? to|change to|move to|jump to|open|select|show(?: me)?|focus(?: on)?)"
+    where = r"(?: (?:in|on|of) (?:the |my )?(?:brave|browser|chrome|firefox|window))?"
+    count = {"to": 2, "too": 2, "for": 4, "won": 1}
+    if m(rf"{go} (?:the |a )?new tab(?: button| icon)?{where}"):
+        return "keys", "ctrl+t"
+    if m(rf"(?:switch|change|cycle)(?: the| between)? tabs?|(?:{go} )?(?:the )?(?:next|other) tab{where}"):
+        return "keys", "ctrl+Tab"
+    if m(rf"(?:{go} )?(?:the )?previous tab{where}"):
+        return "keys", "ctrl+shift+Tab"
+    if hit := m(rf"(?:({go}|close|shut) )?(?:the |my )?(?:tab (?:number |no\.? )?(\w+)|(\w+) tab)(?: screen)?{where}"):
+        if n := nth(hit[2] or hit[3]) or count.get((hit[2] or "").lower()):
+            return ("closetab" if (hit[1] or "").lower() in ("close", "shut") else "tabno"), str(n)
+    if hit := m(rf"({go}|close|shut) (?:the |my )?(?:existing |already open |open(?:ed)? )?(?:([\w .&'-]{{2,40}}?) tab|tab (?:called |named |of |with )?([\w .&'-]{{2,40}}?)){where}"):
+        name, closing = (hit[2] or hit[3]).strip(), hit[1].lower() in ("close", "shut")
+        if not re.search(r"\bnew$", name, re.I) and name.lower() not in ("a", "new", "a new", "this", "that", "current", "the current", "last", "closed", "all", "all the", "all my"):
+            return ("closetab" if closing else "tab"), name
+    return None
+
+
 def daily(m):
     """The small things of every day, said in any of the usual ways."""
+    if hit := m(r"(double|right|middle)[ -]?click(?: on)?(?: the| that)? (.{2,60}?)(?: button| link| icon)?"):
+        return "click", f"{hit[2]}\n{hit[1].lower()}"
+    if hit := m(r"(?:click|tap|press|go)(?: on| in| to)?(?: the)? search ?(?:bar|box|field)?(?:(?:,| and| then)+ (?:type|search(?: for)?|write|enter) (.+?))?") or m(r"(?:type|write|enter|search) (.+) in(?:to)? the search ?(?:bar|box|field)"):
+        return "searchbar", hit[1] or ""
     if hit := m(rf"(?:(?:open|go to) (?:the )?{TARGET}(?: chat| app)?(?:,| and| then)+ (?:ask|tell) (?:it|him|{TARGET})|(?:ask|tell) (?:it|{TARGET})(?: chat| app)?)(?: to| that| about)? (.{{3,}})"):
         return "ask", hit[1]
     if hit := m(r"(?:search|look|check)(?: in| through)? (?:my |the )?(?:mails?|emails?|gmail|inbox) for (?:the |a )?(.+)|(?:search|look|find) (?:for )?(?:the |a )?(.+) in (?:my |the )?(?:mails?|emails?|gmail|inbox)"):
@@ -386,7 +411,7 @@ def reflex(text):
         return re.fullmatch(pattern, t, re.I)
     if hit := m(r"(?:when|if|whenever) i say ['\"]?(.+?)['\"]?(?:, ?| )(?:then |you should |i mean |do |please )+(.+)|(?:when|if|whenever) i say ['\"]?([^,]+?)['\"]?, (.+)"):
         return "teach", clean(hit[1] or hit[3]) + "\n" + clean(hit[2] or hit[4])
-    if found := handoff(text.strip(" .!")) or watch(t) or daily(m):
+    if found := handoff(text.strip(" .!")) or tabs(m) or watch(t) or daily(m):
         return found
     if hit := m(r"(?:play|open|click(?: on)?|start|watch) (?:the )?(first|second|third|fourth|fifth|sixth|top|1st|2nd|3rd) (?:video|song|clip|result|link|one)"):
         return "pick", str(ORDER[hit[1].lower()])
@@ -477,7 +502,7 @@ def reflexes(text):
     whole = reflex(text)
     if whole and whole[0] in ("teach", "remember", "handoff"):
         return [whole]
-    if whole and whole[0] in ("watch", "tab", "sum", "search") and " and " not in f"{whole[1]} ":
+    if whole and whole[0] in ("watch", "tab", "sum", "search", "searchbar") and " and " not in f"{whole[1]} ":
         return [whole]
     if whole and whole[0] == "type" and whole[1].endswith("\n"):
         return [whole]
@@ -591,7 +616,7 @@ def best_app(want, apps):
 
 # ------------------------------------------------------------------ where a request belongs
 HERE = re.compile(r"\b(?:this|these|here|current|selected|existing|already open|open(?:ed)? tab|play|watch|my (?:own )?screen|the screen|on screen|active window|in front)\b", re.I)
-STAY = re.compile(r"\b(?:open|go|switch|show|play|watch|launch|start|search|find|look|visit|focus|stay|workspace|desktop|new tab|new chat|close)\b", re.I)      # you want to be where it ends
+STAY = re.compile(r"\b(?:open|go|switch|show|play|watch|launch|start|search|find|look|visit|focus|stay|workspace|desktop|tab|click|new chat|close)\b", re.I)      # you want to be where it ends
 BEHIND = re.compile(r"[, ]*\b(?:in|on) (?:the |a |an )?(?:background|(?:new|other|another|second|separate|different) (?:screen|window|workspace|desktop|desk|page))\b[, ]*", re.I)
 BROWSERS = ("brave", "firefox", "chrom", "zen", "vivaldi", "opera", "edge")
 
@@ -954,12 +979,18 @@ class Eyes:
     def there(self):
         return Path(self.command[0]).exists()
 
+    spent = 0.
+
     def read(self, png, zone=None):
         """[[text, x, y, width, height], ...] or [] when it cannot see."""
         if not self.there():
             return []
+        began = time.monotonic()
         with self.lock:
-            return self.read_one(png, **({"zone": zone} if zone else {}))
+            try:
+                return self.read_one(png, **({"zone": zone} if zone else {}))
+            finally:
+                self.spent += time.monotonic() - began
 
     def warm(self):
         """Loads the reader while you are still speaking."""
@@ -1105,6 +1136,7 @@ class Agent:
         self.clip, self.spots = None, {}              # the text it copied in this task; where the text boxes were
         self.before, self.hints = [], []              # what you asked just before; what you say while it works
 
+    brisk = False
     guess = False                                     # ask the model for the plain command when your words fit none; on in serve()
     meanwhile = staticmethod(lambda: False)           # does what waits in line while this one only waits for Claude
     hold = threading.Event()                          # set while you are talking: nothing is pressed until you have finished
@@ -1137,11 +1169,18 @@ class Agent:
         if kind == "niri":
             self.must("niri", "msg", "action", *value.split())
             return "Done."
-        if kind == "tabno":
-            here = next((w for w in self.windows() if w.get("is_focused")), {})
-            if any(b in str(here.get("app_id")).lower() for b in BROWSERS):
-                return self.do("keys", f"ctrl+{min(9, int(value))}")
-            return self.do("workspace", value)
+        if kind == "tabno":                           # the browser you are in, or the one next to you; without one, "tab" means a workspace
+            windows = self.windows()
+            here = next((w for w in windows if w.get("is_focused")), {})
+            near = [here, *(w for w in windows if w.get("workspace_id") == here.get("workspace_id"))]
+            browser = next((w for w in near if any(b in str(w.get("app_id")).lower() for b in BROWSERS)), None)
+            if not browser:
+                return self.do("workspace", str(min(9, int(value))))
+            self.hand.take()
+            if browser is not here:
+                self.hand.call("focus", window_id=browser["id"])
+            self.hand.call("key", keys=[f"ctrl+{min(9, int(value))}"], expect={"window_id": browser["id"]})
+            return f"Tab {value}." if int(value) < 9 else "The last tab."
         if kind == "radio":
             what, on = value.split()
             self.must("niri", "msg", "action", "spawn", "--", *(("bluetoothctl", "power", on) if what == "bluetooth" else ("nmcli", "radio", "wifi", on)))
@@ -1210,7 +1249,7 @@ class Agent:
                 self.must("niri", "msg", "action", "focus-window" if kind == "focus" else "close-window", "--id", str(window["id"]))
                 return f"Here is {value}." if kind == "focus" else f"Closed {value}."
             return self.open_app(value)
-        if kind in ("copy", "paste", "click", "fill", "watch", "pick", "tab", "handoff"):
+        if kind in ("copy", "paste", "click", "fill", "watch", "pick", "tab", "handoff", "closetab", "searchbar"):
             self.hand.take()
             return getattr(self, kind)(*value.split("\n"))
         if kind in ("type", "keys", "scroll"):
@@ -1257,7 +1296,12 @@ class Agent:
                 self.halt.wait(.4)                    # the workspace slides in: nothing is where it will be yet
         else:
             self.open_app(name)
-            self.settle(5000)
+            for _ in range(40):                       # as soon as its window is there, not after a fixed time
+                self.halt.wait(.15)
+                self.check()
+                if self.window(name):
+                    break
+            self.settle(1500)
         return name
 
     def copy(self, what, source=""):
@@ -1506,21 +1550,56 @@ class Agent:
             raise Unsure
         return scored[0][1]
 
-    def click(self, name):
-        windows, here, elements, _ = self.look(name)
+    def click(self, name, how=""):
+        """Presses what is called this. The app's own names first; without them it reads the window, nearest places first, and stops at the first clear match."""
+        windows, here = self.front()
+        if not here:
+            raise Unsure
+        elements = [e for e in self.list(here["id"]) if e["can"] and e["name"] and "disabled" not in e["states"]]
         try:
             number = self.find(name, elements)
-        except Unsure:                                # the app does not name it: read the screen
-            elements = self.nearest(name, self.see()) if self.eyes.there() else []
-            number = self.find(name, elements)
-        self.told = self.memory.key(name) == "send" and self.memory.key(elements[number - 1]["name"]).split()[0] == "send"      # you just said it yourself
-        try:
-            line, note = self.act("click", {"number": number}, windows, here, elements, "")
-        finally:
-            self.told = False
+        except Unsure:
+            elements, number = self.seek(name, here)
+        e = elements[number - 1]
+        self.told = self.memory.key(name) == "send" and self.memory.key(e["name"]).split()[0] == "send"      # you just said it yourself
+        if how:
+            if RISKY.search(e["name"][:48]):
+                raise Unsure
+            data = self.press_seen(e, **({"count": 2} if how == "double" else {"button": how})) if e["box"] else {"error": "no place"}
+            note = f"failed: {data['error']}" if "error" in data else ""
+        else:
+            self.brisk = True
+            try:
+                _, note = self.act("click", {"number": number}, windows, here, elements, "")
+            finally:
+                self.told = self.brisk = False
         if note.startswith(("failed", "not allowed")):
             raise Unsure
-        return f"Pressed {elements[number - 1]['name'][:60]}."
+        return f"Pressed {e['name'][:60]}."
+
+    def zone(self, here):
+        """The part of the screen this window takes, as (left, top, width, height) from 0 to 1. None: all of it."""
+        size = self.size(here)
+        if not size or size[0] > 1200 or here.get("is_floating"):
+            return None
+        column = ((here.get("layout") or {}).get("pos_in_scrolling_layout") or (1,))[0]
+        return (0, 0, .5, 1) if column % 2 else (.5, 0, .5, 1)
+
+    def seek(self, name, here):
+        """Reads the window in front in pieces until something is called this: (elements, number)."""
+        if not self.eyes.there():
+            raise Unsure
+        place, seen = self.zone(here), []
+        columns = [(place[0], place[2])] if place else [(.25, .5), (0, .5), (.5, .5)]
+        for left, wide in columns:
+            for top in (0, .36, .66):
+                found = self.see((left, top, wide, .36))
+                try:
+                    return found, self.find(name, found)
+                except Unsure:
+                    seen += [e for e in found if all(abs(e["box"][0] - o["box"][0]) + abs(e["box"][1] - o["box"][1]) > 12 for o in seen)]
+                self.check()
+        return seen, self.find(name, seen)
 
     def fill(self, text, name):
         windows, here, elements, _ = self.look(name)
@@ -1541,14 +1620,68 @@ class Agent:
             for e in self.list(w["id"]):
                 if e["role"].endswith("tab") and key in e["name"].lower() and e["ref"]:
                     if "error" not in self.hand.call("activate_element", element=e["ref"], expect={"window_id": w["id"]})[0]:
-                        self.settle(1500)
                         return f"Here is {name}."
+        for w in [w for w in mine if re.search(r"brave|chrom|vivaldi|edge", str(w.get("app_id")), re.I)][:2]:      # the browser's own tab search: it needs no names from outside
+            self.hand.call("focus", window_id=w["id"])
+            expect, before = {"window_id": w["id"]}, w.get("title")
+            self.hand.call("key", keys=["ctrl+shift+a"], expect=expect)
+            self.halt.wait(.35)
+            self.hand.call("type_text", text=name[:60], expect=expect)
+            self.halt.wait(.3)
+            self.hand.call("key", keys=["Return"], expect=expect)
+            for _ in range(8):
+                self.halt.wait(.1)
+                title = str((self.front()[1] or {}).get("title"))
+                if key in title.lower():
+                    return f"Here is {name}."
+            self.hand.call("key", keys=["Escape"], expect=expect)
+            if title != before:                       # it went somewhere else: back to where you were
+                self.hand.call("key", keys=["ctrl+shift+a"], expect=expect)
+                self.hand.call("key", keys=["Escape"], expect=expect)
         if not new:
             return ""
         if key not in HOMES and "." not in key:
             raise Trouble(f"I see no open tab called {name}.")
         self.go_to("https://" + HOMES.get(key, key))
         return f"There was no {name} tab. Opening it."
+
+    def closetab(self, which):
+        if which.isdigit():
+            self.do("tabno", which)
+        else:
+            self.tab(which, new=False) or self.gone_tab(which)
+        self.halt.wait(.15)
+        here = self.front()[1]
+        if not here or not any(b in str(here.get("app_id")).lower() for b in BROWSERS):
+            raise Trouble("I see no browser tab to close.")
+        self.hand.call("key", keys=["ctrl+w"], expect={"window_id": here["id"]})
+        return f"Closed {'tab ' if which.isdigit() else ''}{which}."
+
+    @staticmethod
+    def gone_tab(name):
+        raise Trouble(f"I see no open tab called {name}.")
+
+    def searchbar(self, words=""):
+        """The search field of the page or app in front, and your words in it with Enter."""
+        here = self.front()[1]
+        if not here:
+            raise Unsure
+        expect = {"window_id": here["id"]}
+        fields = [e for e in self.list(here["id"]) if "editable" in e["states"] and re.search(r"search|find", e["name"], re.I) and not re.search(r"address", e["name"], re.I)]
+        if fields and (fields[0]["ref"] or fields[0]["box"]):
+            e = fields[0]
+            data = self.press_seen(e) if e["box"] else self.hand.call("activate_element", element=e["ref"], expect=expect)[0]
+        elif any(b in str(here.get("app_id")).lower() for b in BROWSERS):
+            data = self.hand.call("key", keys=["slash"], expect=expect)[0]      # YouTube, Gmail, GitHub, Google: / goes to the search field
+        else:
+            data = self.hand.call("key", keys=["ctrl+f"], expect=expect)[0]
+        if "error" in data:
+            raise Unsure
+        self.halt.wait(.12)
+        if words:
+            self.hand.call("key", keys=["ctrl+a"], expect=expect)
+            self.hand.call("type_text", text=words[:500], submit=True, expect=expect)
+        return f"Searching for {words}." if words else "The search field is ready."
 
     def watch(self, words, n="1", where=""):
         """YouTube: searches, in the tab you already have if you said so, and plays the n-th video."""
@@ -1563,7 +1696,7 @@ class Agent:
                 raise Trouble(f"I could not search ({str(data['error'])[:80]}).")
         else:
             self.go_to(url)
-        self.settle(5000)
+        self.halt.wait(.6)                            # pick looks again and again until the results are there
         return self.pick(n, words) if int(n) else f"YouTube results for {words}."
 
     LENGTH = re.compile(r"\b\d+ (?:hours?|minutes?|seconds?)\b|\b[\d.,]+ ?[kmb]?(?: (?:million|thousand|lakh|crore))? views\b", re.I)
@@ -1633,6 +1766,8 @@ class Agent:
     def settle(self, most=4000):
         """Waits until the screen has stopped changing, not longer than it needs."""
         self.halt.wait(.15)
+        if self.brisk:                                # one plain click: you see the result yourself
+            return self.check()
         try:
             self.hand.call("wait_for", most / 1000 + 6, until="screen_stable", timeout_ms=most)
         except Trouble:
@@ -1676,7 +1811,7 @@ class Agent:
                     names.add(e["name"])
                     texts.append(e["name"])
             if (len(elements) < 5 or self.read_all) and self.eyes.there():
-                elements += [e for e in self.see() if e["name"] not in names]
+                elements += [e for e in self.see(self.zone(here)) if e["name"] not in names]      # only this window: half the screen, half the time
             elements, texts = self.nearest(goal, elements), texts if words else self.telling(goal, texts)
         return windows, here, elements, texts
 
@@ -1710,7 +1845,7 @@ class Agent:
         ranked = sorted(range(len(elements)), key=lambda i: (-len(want & self.memory.words(elements[i]["name"])), "editable" not in elements[i]["states"], i))
         return [elements[i] for i in sorted(ranked[:SHOWN])]
 
-    def press_seen(self, e):
+    def press_seen(self, e, **how):
         """A real click on text that was read from the screen."""
         if "shot" not in e:                           # an element whose name is there twice: its place is what counts
             shot = self.hand.call("screenshot", target="focused_output", max_width=1920)[0]
@@ -1729,7 +1864,7 @@ class Agent:
             e, shot = fresh, fresh["shot"]
         self.view.ghost(True)                         # my own panel must not catch the click
         try:
-            return self.hand.call("click", screenshot_ref=shot["screenshot_ref"], x=e["at"][0], y=e["at"][1])[0]
+            return self.hand.call("click", screenshot_ref=shot["screenshot_ref"], x=e["at"][0], y=e["at"][1], **how)[0]
         finally:
             self.view.ghost(False)
 
@@ -2055,11 +2190,11 @@ class Agent:
                 raise
             except Trouble as error:
                 return f"open {a.get('app')}", str(error)
-            self.settle(5000)
+            self.settle(2500)
             return f"open {a.get('app') or text}", ""
         if action == "search_web":
             self.view.say(self.do("search", "google\n" + text))
-            self.settle(6000)
+            self.settle(3000)
             return f"searched the web for {text}", ""
         if action == "open_site":
             url = text if "://" in text else "https://" + text
@@ -2067,7 +2202,7 @@ class Agent:
                 return f"open {text[:60]}", "that is not a web address: use search_web"
             self.view.say(f"Opening {url.split('://')[1][:50]}")
             self.go_to(url)
-            self.settle(8000)
+            self.settle(3500)
             return f"open {url}", ""
         if action == "focus_window":
             if not 1 <= index <= len(windows):
@@ -2170,7 +2305,7 @@ class Agent:
         finally:
             self.calm = False
         if not note:
-            self.settle(5000)
+            self.settle(2500)
         return line + " and press Enter", note
 
     @staticmethod
@@ -2483,8 +2618,8 @@ def log(why):
 
 def clock(agent, where, seconds):
     """Where the time went, in the error log. No word of the task."""
-    spent = {**agent.hand.spent, "model": getattr(agent.mind, "spent", 0.)}
-    agent.hand.spent, agent.mind.spent = {}, 0.
+    spent = {**agent.hand.spent, "model": getattr(agent.mind, "spent", 0.), "reading": getattr(agent.eyes, "spent", 0.)}
+    agent.hand.spent, agent.mind.spent, agent.eyes.spent = {}, 0., 0.
     parts = " ".join(f"{k}={v:.1f}" for k, v in sorted(spent.items(), key=lambda p: -p[1]) if v >= .05)
     print(time.strftime("%F %T"), f"{where}: {seconds:.1f} s, {len(getattr(agent, 'trail', []))} steps: {parts}", file=sys.stderr, flush=True)
 
