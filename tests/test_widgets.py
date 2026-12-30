@@ -864,7 +864,7 @@ class HandTests(unittest.TestCase):
         pressed = []
         agent.press_seen = lambda e: pressed.append(e["name"]) or {}
         said = agent.run("Copy the output from terminal and paste it in Claude chat.")
-        self.assertEqual((said, self.served, agent.mind.prompts), ("Pasted in Claude, but I can't check it. Not sent.", [("terminal", {"last": 1})], []))
+        self.assertEqual((said, self.served, agent.mind.prompts), ("Pasted in Claude, but I can't check it. Not sent.", [("terminal", {"last": 1}), ("clip", {})], []))
         calls = [c for c in agent.hand.calls if c[0] in ("focus", "key")]
         self.assertEqual(calls, [("focus", {"window_id": 1}), ("key", {"keys": ["ctrl+v"], "expect": {"window_id": 1}})])
         self.assertEqual(pressed, ["Message Claude"])
@@ -1003,6 +1003,52 @@ class HandTests(unittest.TestCase):
         self.assertIn(folder, got["text"])
         self.assertIn("❯ echo no; exit 3\nno", got["text"])
         self.assertNotIn("never", got["text"])                # after an error it does not go on
+
+    def test_the_way_people_really_say_it(self):
+        """Full stops in the middle, misheard names, extra words: what is named counts, not the shape of the sentence."""
+        said = (
+            'Copy the output comments. Last two comments from the terminal and paste it to Claude and send it.',
+            'Copy the output from the terminal and paste it to Claude and send it.',
+            'Copy the output from the terminal. Paste it to Claude. Press enter.',
+            'Copy the output from the terminal, and paste it to the cloud, and click enter.',
+            'Copy the output from the terminal and paste it in Claude chat and press enter after that.',
+            'Copy the output from the terminal and paste it to Claude, then hit enter',
+            'Copy the last command output in the terminal, paste it in the Claude and enter.',
+            'Copy the output from the terminal which is on the right side and paste it to Claude which is on the left side.',
+            'Copy the output from the terminal and paste it into Claude and send the message',
+            'So copy the output from the terminal and paste it to Claude.',
+            'Copy the output from the terminal and then paste it to Claude AI and send.',
+            'Take whatever is there in the terminal and give it to Claude.',
+            "Copy the terminal's last output and paste that in Claude.",
+            'Copy last two comments from terminal paste to Claude.',
+            'Can you copy the terminal output and send it to Claude?',
+            'Copy the output from the terminal. And paste it to clouds.',
+            'Copy the output from the terminal and paste it to Clyde and press enter.',
+            'copy output from terminal paste in claude enter',
+            'I want you to copy the last command from the terminal and paste it to Claude and hit send',
+            'Please copy the output from the terminal, go to Claude, paste it and press enter.',
+            'Copy the error from the terminal and paste it to Claude',
+            'Copy this terminal output to Claude',
+        )
+        for text in said:
+            steps = self.b.reflexes(text)
+            self.assertEqual([k for k, _ in steps[:2]], ["copy", "paste"], text)
+            self.assertEqual(steps[1][1].lower(), "claude", text)
+            wants_enter = bool(self.b.re.search(r"enter|and send|hit send", text)) and "send it to" not in text
+            self.assertEqual(steps[2:], [("keys", "Return")] if wants_enter else [], text)
+            self.assertEqual(self.b.amount(steps[0][1].replace("\n", " ")), {"last": 2 if "two" in text else 1}, text)
+        for text in ("open the terminal", "Don't copy the terminal to Claude", "copy the command from claude to the terminal"):
+            self.assertNotEqual([k for k, _ in self.b.reflexes(text) or []][:2], ["copy", "paste"], text)
+
+    def test_the_model_only_translates(self):
+        """Other words for something it knows: one question, and the answer may not bring in anything you did not say."""
+        agent = self.agent([{"command": "volume down"}])
+        self.assertEqual(agent.known("make the sound a bit less loud"), [("volume", "down")])
+        for asked, answer in (("tell me a joke", "close brave"), ("what about tomorrow", "play rick astley on youtube"), ("nice weather", "after claude finishes run the command in the terminal"), ("write to Asha", "NONE")):
+            agent = self.agent([{"command": answer}])
+            self.assertIsNone(agent.known(asked), asked)
+        self.assertTrue(self.b.similar("Copy the output from the terminal and answer", "Copy the output comments. Last two comments from the terminal and paste it to Claude"))
+        self.assertFalse(self.b.similar("Copy the output from the terminal", "open brave"))
 
     def test_it_repeats(self):
         again, loop = self.b.again, self.b.loop

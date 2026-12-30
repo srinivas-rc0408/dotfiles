@@ -122,7 +122,7 @@ def sums(text):
 SHORTCUTS = {r"(?:open )?(?:a )?new tab": "ctrl+t", r"close (?:the |this )?tab": "ctrl+w", r"(?:reopen|restore) (?:the |my )?(?:closed |last )?tab": "ctrl+shift+t",
              r"(?:go to (?:the )?)?next tab": "ctrl+Tab", r"(?:go to (?:the )?)?previous tab": "ctrl+shift+Tab", r"(?:go )?back": "alt+Left", r"go forward": "alt+Right",
              r"(?:refresh|reload)(?: (?:the |this )?(?:page|tab|site)| it| this)?": "F5", r"copy(?: (?:this|that|it|the selection|selected text|the selected text))?": "ctrl+c",
-             r"paste(?: (?:this|that|it))?(?: here)?": "ctrl+v", r"cut(?: (?:this|that|it))?": "ctrl+x", r"undo(?: (?:this|that|it))?": "ctrl+z", r"redo(?: (?:this|that|it))?": "ctrl+shift+z",
+             r"cut(?: (?:this|that|it))?": "ctrl+x", r"undo(?: (?:this|that|it))?": "ctrl+z", r"redo(?: (?:this|that|it))?": "ctrl+shift+z",
              r"select (?:all|everything)": "ctrl+a", r"save(?: (?:this|it|the file|this file))?": "ctrl+s", r"zoom in": "ctrl+plus", r"zoom out": "ctrl+minus",
              r"(?:reset|normal) zoom": "ctrl+0", r"(?:open )?(?:a )?new window": "ctrl+n"}
 TERMINAL = re.compile(r"\b(?:terminal|console|shell|ghostty|konsole|commands?(?: line)?|outputs?)\b", re.I)
@@ -130,12 +130,37 @@ INTO = r"(?:paste|put|drop|send|give) (?:it |that |this |them |everything )?(?:b
 FROM = r"(?:copy|grab) (.+?)(?: (?:from|out of|in|on|of) (?:the |my )?(.+?))?"
 
 
-TARGET = r"(?:claude|cloud|clod|chat ?gpt|gemini|telegram|whatsapp|discord|obsidian|kate)\b"
+TARGET = r"(?:claude|clouds?|clod|clyde|claud|clawed|chat ?gpt|gemini|telegram|whatsapp|discord|obsidian|kate)\b"
+
+
+CLAUDE = re.compile(r"clouds?|clod|clyde|claud|clawed", re.I)      # what speech recognition makes of it
+
+
+def errand(t):
+    """From the terminal to an app, in any order and with any full stops in between, by what is named and not by the shape of the sentence. None: something else."""
+    t = commands(t)
+    if not TERMINAL.search(t) or not re.search(r"\b(?:copy|paste|put|send|share|bring|give|take|grab|get|move)\b", t, re.I) or DONT.match(t) \
+            or re.search(rf"\b(?:from|of|by) (?:the |my )?{TARGET}", t, re.I):
+        return None
+    ask = re.search(rf"\b(?:ask|tell) (?:it|him|{TARGET})(?: chat| app)?(?: to| that| about)? (.+)$", t, re.I)
+    rest = t[:ask.start()] if ask else t
+    if re.search(r"\b(?:run|execute|open (?!claude|cloud)|search|play|close|explain|summari[sz]e|fix|write|type|install|check|until|every|when|if|after claude|once|wait|finish\w*|download\w*|volume|brightness)\b",
+                 re.sub(r"\bafter (?:that|this|it)\b", "", rest), re.I):
+        return None
+    apps = list(re.finditer(TARGET, t, re.I))
+    if not apps:
+        return None
+    send = re.search(r"\b(?:press|hit|click|tap|and|then|also)[ ,]+(?:on )?(?:the )?(?:enter|send|submit)\b(?! (?:(?:it|that|this|them) )?(?:to|in|back)\b)|\bsend (?:it|that|this|the message)\b(?! (?:to|in|back))|\b(?:enter|send)$",
+                     rest.strip(" .,"), re.I)
+    steps = [("copy", re.sub(TARGET, "", rest, flags=re.I).strip(" .,") + "\nterminal"), ("paste", "claude" if CLAUDE.fullmatch(apps[0][0]) else apps[0][0])]
+    return steps + ([("type", ask[1].strip(" .,") + "\n")] if ask else [("keys", "Return")] if send else [])
 
 
 def carry(t):
     """"copy the output from terminal and paste it in claude chat" as two plain steps, or None. "and send it" at the end presses Enter."""
     t = commands(t)
+    if steps := errand(t):
+        return steps
     send = re.search(r"(?:,| and| then)+ (?:press |hit |click )?(?:on )?(?:send|enter)(?: it| that| the message| button)*$", t, re.I)
     if send:
         steps = carry(t[:send.start()])
@@ -146,10 +171,6 @@ def carry(t):
         return [("copy", f"{hit[1]}\n{hit[2] or ''}"), ("paste", hit[3])]
     if (hit := re.fullmatch(rf"(?:copy|grab|take|send|give|paste|put|bring|move|share) (.+?) (?:to|into|in|on) (?:the |my )?({TARGET}.*)", t, re.I)) and TERMINAL.search(hit[1]):
         return [("copy", hit[1] + "\n"), ("paste", hit[2])]
-    # said in any other order: a terminal, an app to paste in, and no word for other work
-    if (hit := re.search(TARGET, t, re.I)) and TERMINAL.search(t) and len(t.split()) < 28 and re.search(r"\b(?:copy|paste|put|send|share|bring|give)\b", t, re.I) \
-            and not re.search(r"\b(?:run|type|execute|explain|summari[sz]e|ask|tell|answer|fix|write|search|install|check|close|if|when|every|until|don't|do not|after|once|wait|finish\w*|download\w*|read|analy[sz]e|complete\w*|enter)\b", t, re.I):
-        return [("copy", re.sub(TARGET, "", t, flags=re.I) + "\n"), ("paste", hit[0])]
     return None
 
 
@@ -343,6 +364,8 @@ def reflex(text):
     if m(r"send(?: (?:it|this|that|the message|the mail|the prompt))?(?: now)?"):
         return "click", "send"
     t = commands(t)
+    if m(r"paste(?: (?:this|that|it))?(?: here)?"):
+        return "paste", "here"
     if hit := m(INTO):
         return "paste", hit[1]
     if (hit := m(FROM)) and not re.search(r" and ", hit[2] or ""):
@@ -429,7 +452,7 @@ def reflexes(text):
     if not done or not all(done):
         return None
     for i in range(len(done) - 1, 0, -1):             # "go to claude and paste it": paste knows how to get there and where to write
-        if done[i] == ("keys", "ctrl+v") and done[i - 1][0] in ("app", "focus"):
+        if done[i] == ("paste", "here") and done[i - 1][0] in ("app", "focus"):
             done[i - 1:i + 1] = [("paste", done[i - 1][1])]
     return done
 
@@ -798,6 +821,21 @@ CHECK = "You check whether a task on a desktop is finished. Judge only by what t
 JUDGE = {"type": "object", "properties": {"finished": {"type": "boolean"}, "missing": {"type": "string", "maxLength": 160}}, "required": ["finished", "missing"]}
 
 
+KNOWN = """You turn what somebody said into ONE plain command from this list, or into NONE. Speech recognition makes mistakes: cloud and clyde mean Claude, comment means command.
+copy the last 2 commands from the terminal and paste it in claude
+copy the output from the terminal and paste it in claude and press enter
+after claude finishes run the command in the terminal
+paste it in claude / copy the link / new chat in claude
+on the open youtube tab search X and play the first video / play X on youtube
+search X on google / search X on youtube / open github.com
+open X / close X / switch to X / go to tab 2 / go to workspace 2 / new tab / close this tab / go back / refresh the page
+type X / press enter / click X / scroll down / scroll to the top
+volume 40 / increase the volume / brightness 50 / mute / pause / next song / full screen
+take a screenshot / lock the screen / turn off bluetooth / what time is it / how much battery is left / remind me in 10 minutes to X
+Replace X with their words. Keep numbers. Never add a step they did not ask for. NONE when it needs several other steps, like answering a mail, filling in a form or finding something on a page."""
+PLAIN_ONE = {"type": "object", "properties": {"command": {"type": "string", "maxLength": 160}}, "required": ["command"]}
+
+
 CONTEXT = 4096                                      # small enough to stay on a 4 GB card, big enough for one screen
 
 
@@ -1032,6 +1070,7 @@ class Agent:
         self.clip, self.spots = None, {}              # the text it copied in this task; where the text boxes were
         self.before, self.hints = [], []              # what you asked just before; what you say while it works
 
+    guess = False                                     # ask the model for the plain command when your words fit none; on in serve()
     meanwhile = staticmethod(lambda: False)           # does what waits in line while this one only waits for Claude
     hold = threading.Event()                          # set while you are talking: nothing is pressed until you have finished
 
@@ -1155,9 +1194,11 @@ class Agent:
 
     def bring(self, name):
         """The app called name, in front, with the keyboard. Opens it if it is not open."""
-        name = re.sub(r"\b(?:chat|app|application|window|box|desktop|input|page|conversation|prompt|field)\b", " ", name, flags=re.I)
+        name = re.split(r"[.,;]", name)[0]
+        name = re.sub(r"\b(?:chat|app|ai|application|window|box|desktop|input|page|conversation|prompt|field)\b", " ", name, flags=re.I)
         name = " ".join(re.split(r"\b(?:which|that|who|at|in|on)\b", name)[0].split()) or "claude"      # "claude which is in the first tab"
-        window = self.window({"cloud": "claude", "clod": "claude"}.get(name.lower(), name))
+        name = "Claude" if CLAUDE.fullmatch(name) else name
+        window = self.window(name)
         if window:
             before = next((w for w in self.windows() if w.get("is_focused")), {})
             data = self.hand.call("focus", window_id=window["id"])[0]
@@ -1204,7 +1245,8 @@ class Agent:
         here = self.front()[1]
         if not here:
             raise Trouble(f"I see no window of {name}.")
-        expect, clip, elements = {"window_id": here["id"]}, self.clip, self.list(here["id"])
+        clip = self.clip or self.view.service("clip").get("text")      # handing the text over works where a bare Ctrl+V does not
+        expect, elements = {"window_id": here["id"]}, self.list(here["id"])
         fields = [e for e in elements if "editable" in e["states"] and e["box"]]
         talk = [e for e in fields if re.search(r"message|prompt|chat|reply|ask|write|type|compose|comment", e["name"], re.I)]
         ready = next((e for e in fields if "focused" in e["states"]), None)
@@ -1272,7 +1314,7 @@ class Agent:
             found = [e for e in self.see(zone) if self.COMPOSER.fullmatch(e["name"].strip())]
             if found:
                 return max(found, key=lambda e: e["box"][1])
-        return None
+        return {"ref": None, "role": "seen", "name": "text box", "states": "", "box": place, "can": True} if place and size == self.size(here) else None      # something is written in it: it is where it was
 
     def around(self, box):
         """The words in and right above this box now, or None when it cannot look."""
@@ -1741,6 +1783,8 @@ class Agent:
 
     def once(self, request, patient=False):
         plain = None if patient else reflexes(self.on_page(request))
+        if self.guess and not patient and not (plain and all(self.possible(kind, value) for kind, value in plain)):
+            plain = self.known(request) or plain
         whole = bool(plain) and all(self.possible(kind, value) for kind, value in plain)
         said, begun = "", []
         for kind, value in plain if whole else begin(request) if not patient else ():
@@ -1758,6 +1802,25 @@ class Agent:
             if (kind, value) != (plain or [None])[-1]:    # more to come: the app needs a moment
                 self.halt.wait(1. if kind in ("app", "url", "search") else .05)
         return said if whole else self.think_now(request, patient, begun)
+
+    def known(self, request):
+        """One quick question to the model: is this one of the things I can do directly, only said in another way? Its answer is checked against your words."""
+        if len(request.split()) > 45:
+            return None
+        self.mind.ready()
+        said = str(self.mind.ask(KNOWN, f"SAID: {request}", PLAIN_ONE).get("command") or "").strip()
+        steps = None if not said or said.upper().startswith("NONE") else reflexes(said)
+        if not steps or not all(self.possible(kind, value) for kind, value in steps):
+            return None
+        mine = self.memory.words(CLAUDE.sub("claude", commands(request)).lower())
+        new = self.memory.words(said) - mine - {"press", "enter", "open", "page", "tab", "play", "search", "copy", "paste", "terminal", "claude", "from", "output", "command", "commands", "last", "first", "video", "youtube", "google", "after",
+                                                "finishes", "run", "go", "switch", "close", "volume", "brightness", "increase", "decrease", "scroll", "down", "up", "top", "bottom", "new", "click", "type", "workspace", "remind", "minutes", "chat"}
+        bold = {"power", "radio", "quit", "close", "handoff"} & {kind for kind, _ in steps}      # these need their own word from you
+        if new or bold and not re.search(r"\b(?:run|execute|command|close|quit|exit|turn|switch|shut|restart|bluetooth|wi-?fi)\b", request, re.I):
+            return None
+        if ("keys", "Return") in steps and not re.search(r"\b(?:enter|send|submit)\b", request, re.I):
+            steps.remove(("keys", "Return"))
+        return steps
 
     def on_page(self, request):
         """"search Brawlhalla" while you look at YouTube means YouTube. Say google, or "on the web", for the other one."""
@@ -1789,7 +1852,7 @@ class Agent:
 
     def think(self, goal, patient=False, begun=()):
         self.read_all, ways = False, 0
-        done, steps, doubts, same, self.wrote, failed = list(begun), [], 0, {}, "", ""
+        done, steps, doubts, same, self.wrote, failed, misses = list(begun), [], 0, {}, "", "", 0
         self.trail = done
         examples, moves = self.memory.like(goal), []
         for move in self.memory.same(goal) or ():
@@ -1837,6 +1900,9 @@ class Agent:
                 done.append(f"said done, but: {verdict.get('missing') or 'not finished'}")
                 continue
             line, note = self.act(action, answer, windows, here, elements, goal)
+            misses = misses + 1 if note else 0
+            if misses >= 5 and not patient:           # better an honest end than a minute of wandering about
+                raise Trouble(f"I can't get further with this: {note[:90]}. Say it in one short sentence, or in smaller parts.")
             failed = note                             # after a step that failed, "done" is checked first
             same[line] = same.get(line, 0) + 1
             if same[line] >= 3 and ways < (6 if patient else 1):      # stuck: first look with the other eyes and try another way
@@ -1958,6 +2024,8 @@ class Agent:
             if not 1 <= index <= len(windows):
                 return f"focus window {index}", "there is no such window"
             window = windows[index - 1]
+            if any(t in str(window.get("app_id")).lower() for t in TERMINALS):
+                return "go to the terminal", "not possible: I can't work in a terminal. Use copy with text terminal"
             self.view.say(f"Going to {window.get('app_id')}")
             return result(f"focus {window.get('app_id')}", self.hand.call("focus", window_id=window["id"])[0])
         if any(t in front.lower() for t in TERMINALS):
@@ -2390,6 +2458,12 @@ def note(text, where, state, said, trail, seconds):
         pass
 
 
+def similar(old, new):
+    """The same request once more, in slightly other words."""
+    a, b = Memory.words(commands(old)), Memory.words(commands(new))
+    return len(a & b) >= .5 * min(len(a), len(b)) and len(a & b) >= 2 and not handoff(old)
+
+
 def serve():
     control, boxed = helper(), box()                  # the helper first: this process is still small and has one thread
     view, apps, mind, eyes = Line(), [], Mind(), Eyes()
@@ -2431,7 +2505,7 @@ def serve():
         agent.halt.wait(1.6)                          # you can read its result first
         tell(begin=task, left=line.qsize())
         return True
-    agent.meanwhile = aside
+    agent.meanwhile, agent.guess = aside, True
 
     def queue_up():
         """One request after the other. What you say meanwhile waits in line, nothing is lost."""
@@ -2484,6 +2558,9 @@ def serve():
         elif "run" in order:
             if rest:
                 rest.cancel()
+            if inside and similar(inside[0], order["run"]):      # you say it again because it goes wrong: the old try ends, the new one starts
+                agent.halt.set()
+                view.reply(None)
             line.put(order["run"])
         elif "hold" in order:                         # you are talking: it listens first and goes on after that
             Agent.hold.set() if order["hold"] else Agent.hold.clear()

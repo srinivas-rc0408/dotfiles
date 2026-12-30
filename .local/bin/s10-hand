@@ -729,6 +729,15 @@ def clip(text):
     return {"lines": len(text.splitlines()), **({"text": text} if len(text.encode()) < 900_000 else {})}
 
 
+def clip_text():
+    """The text you copied last, or nothing when it is a picture or a password."""
+    kinds = subprocess.run(["wl-paste", "--list-types"], capture_output=True, text=True, timeout=2).stdout
+    if "text/plain" not in kinds or "passwordManagerHint" in kinds or "image/" in kinds:
+        return {}
+    text = subprocess.run(["wl-paste", "-n", "--type", "text/plain;charset=utf-8"], capture_output=True, text=True, errors="replace", timeout=3).stdout
+    return {"text": text} if 0 < len(text.encode()) < 900_000 else {}
+
+
 def press_paste(window):
     """The last way to paste: Ctrl+V, and only Ctrl+V, into the window the brain has just clicked in. Never into a terminal."""
     here = json.loads(subprocess.run(["niri", "msg", "-j", "focused-window"], capture_output=True, text=True, timeout=3).stdout or "null") or {}
@@ -1607,7 +1616,7 @@ class Panel:
             GLib.idle_add(lambda: self.brain.order(served=got) and False)
             return
         try:
-            got = terminal_text(**{k: m[k] for k in ("last", "lines", "whole") if k in m}) if m["service"] == "terminal" else press_paste(m["window"]) if m["service"] == "paste" else clip(m["text"])
+            got = terminal_text(**{k: m[k] for k in ("last", "lines", "whole") if k in m}) if m["service"] == "terminal" else press_paste(m["window"]) if m["service"] == "paste" else clip_text() if m["service"] == "clip" else clip(m["text"])
         except (OSError, ValueError, subprocess.SubprocessError) as why:
             got = {"error": f"The clipboard did not work ({type(why).__name__})."}
         GLib.idle_add(lambda: self.brain.order(served=got) and False)
