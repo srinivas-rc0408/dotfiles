@@ -132,9 +132,6 @@ alias vpn-status="warp-cli status"
 # opencode
 fish_add_path $HOME/.opencode/bin
 
-# ollama
-set -x OLLAMA_MODELS $HOME/.ollama/models
-
 # bun
 set --export BUN_INSTALL "$HOME/.bun"
 set --export PATH $BUN_INSTALL/bin $PATH

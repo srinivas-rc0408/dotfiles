@@ -33,11 +33,40 @@ exam() {
   ok "the hand now thinks with $one"
 }
 
+# Ollama runs as its own user. Your home folder is closed to other users (s10-privacy), so its models may not live in there.
+ollama_home() {
+  local new=/var/lib/ollama old="$HOME/.ollama/models" drop=/etc/systemd/system/ollama.service.d/z-s10.conf i
+  if ! ollama list >/dev/null 2>&1 || ! [ -e "$drop" ]; then
+    systemctl cat ollama >/dev/null 2>&1 || die "Ollama has no service:  sudo pacman -S ollama"
+    echo "  giving Ollama its own folder ($new), your models move along. This needs your password."
+    sudo systemctl stop ollama
+    sudo install -d -o ollama -g ollama -m 750 "$new" "$new/models"
+    if [ -d "$old/manifests" ]; then
+      sudo cp -a --update=none --reflink=auto "$old/." "$new/models/" || die "could not copy the models (disk full?). Nothing was removed."
+      sudo chown -R ollama:ollama "$new"
+    fi
+    sudo install -d /etc/systemd/system/ollama.service.d
+    printf '%s\n' "# written by s10-hand-setup" "[Unit]" "StartLimitIntervalSec=120" "StartLimitBurst=5" "" "[Service]" "RestartSec=10" \
+      "Environment=\"HOME=$new\" \"OLLAMA_MODELS=$new/models\" \"OLLAMA_NO_CLOUD=1\"" | sudo tee "$drop" >/dev/null
+    sudo systemctl daemon-reload
+    sudo systemctl reset-failed ollama 2>/dev/null || true
+    sudo systemctl enable -q ollama
+    sudo systemctl restart ollama
+    for i in $(seq 40); do ollama list >/dev/null 2>&1 && break; sleep .5; done
+    ollama list >/dev/null 2>&1 || { journalctl -u ollama -b --no-pager -n 8; die "Ollama still does not start: send me the lines above. Your models are untouched in $old"; }
+  fi
+  ok "Ollama answers, with $(models | wc -l) model(s)"
+  if [ -d "$old/blobs" ] && sudo diff -rq "$old" "$new/models" >/dev/null 2>&1; then
+    sudo rm -rf "$old"
+    ok "the old copy of the models is removed (it was identical)"
+  fi
+}
+
 command -v ollama >/dev/null || die "Ollama is not installed:  sudo pacman -S ollama"
 if [ "${1:-}" = --exam ]; then
   [ -z "${2:-}" ] || ollama pull "$2"
   exam
-  pkill -f "[s]10-hand( --warm)?$" 2>/dev/null || true
+  pkill -f "^/usr/bin/python3 .*/s10-hand( --warm)?$" 2>/dev/null || true
   setsid -f /usr/bin/python3 "$BIN/s10-hand" --warm >/dev/null 2>&1      # with the new model
   exit
 fi
@@ -47,8 +76,10 @@ say "1. What has to be there"
 for need in "uv uv" "parec libpulse" "curl curl"; do
   command -v "${need% *}" >/dev/null || die "${need% *} is missing:  sudo pacman -S ${need#* }"
 done
-ollama list >/dev/null 2>&1 || die "Ollama does not answer:  sudo systemctl enable --now ollama"
 ok "everything"
+pgrep -f "^/usr/bin/python3 .*/s10-hand( --warm)?$" >/dev/null || setsid -f /usr/bin/python3 "$BIN/s10-hand" --warm >/dev/null 2>&1
+ok "Win+H works already: typed commands like: open brave"
+ollama_home
 
 say "2. Ears (speech to text, 880 MB, once)"
 if [ -x "$EAR/bin/python" ] && [ -e "$EAR/model/decoder.int8.onnx" ]; then
@@ -74,9 +105,10 @@ if ! models | grep -q '^qwen3.5:4b' && ask "Also download qwen3.5:4b (3.4 GB)? I
   ollama pull qwen3.5:4b || echo "  not downloaded; going on with what you have (an old Ollama cannot load it)"
 fi
 exam
+ollama ps | awk 'NR==2 {for (i=1; i<=NF; i++) if ($i ~ /PU/) print "  it runs on: " $(i-1), $i}'
 
 say "4. Start"
-pkill -f "[s]10-hand( --warm)?$" 2>/dev/null || true
+pkill -f "^/usr/bin/python3 .*/s10-hand( --warm)?$" 2>/dev/null || true
 /usr/bin/python3 "$BIN/s10-hand" --check || die "see above"
 setsid -f /usr/bin/python3 "$BIN/s10-hand" --warm >/dev/null 2>&1
 say "Ready. Press Win+H and talk, or type."

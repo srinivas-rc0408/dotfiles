@@ -50,6 +50,8 @@ systemctl --user daemon-reload
 systemctl --user restart s10-widgets s10-dash niri-autosplit
 pkill -f "^/usr/bin/python3 $HOME/.local/bin/s10-panels"
 setsid -f /usr/bin/python3 "$HOME/.local/bin/s10-panels" --warm >/dev/null 2>&1
+pkill -f "^/usr/bin/python3 .*/s10-hand( --warm)?$"
+setsid -f /usr/bin/python3 "$HOME/.local/bin/s10-hand" --warm >/dev/null 2>&1
 swaync-client -R >/dev/null 2>&1; swaync-client -rs >/dev/null 2>&1
 pkill -x waybar; sleep 0.3; setsid -f waybar >/dev/null 2>&1; sleep 1
 pgrep -x waybar >/dev/null && ok "bar, widgets and dashboard reloaded" || warn "waybar did not start: run waybar to see why"

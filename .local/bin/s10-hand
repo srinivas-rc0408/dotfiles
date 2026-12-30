@@ -5,8 +5,9 @@
   s10-hand --warm      start hidden, so the first Win+H is instant
   s10-hand --check     what is installed, what is missing, and whether the lock-box is closed
 
-s10-hand-brain decides and acts, s10-hand-ear hears, this file is what you see: the panel under the clock and the hand that
-shows where it presses. Your instructions, facts and examples are plain files in ~/.local/share/s10-hand.
+s10-hand-brain decides and acts, s10-hand-ear hears; both are processes of their own, in a kernel lock-box, and if one of them
+fails it starts again at the next Win+H. This file is what you see: the panel under the clock and the hand that shows where it
+presses. Your instructions, facts and examples are plain files in ~/.local/share/s10-hand. Errors: ~/.local/state/s10/hand.log
 """
 import json
 import math
@@ -32,10 +33,13 @@ def load(name):
 
 brain = load("s10-hand-brain")
 EAR = brain.STORE / "ear"
-start_hand, BOXED = None, False
-if __name__ == "__main__" and os.environ.get("S10_HAND_BOX") != "off":
-    start_hand = brain.helper([brain.SERVER, "serve"])      # before anything else: this process is still small and single
-    BOXED = brain.box()
+BRAIN = str(Path(__file__).resolve().with_name("s10-hand-brain"))
+if __name__ == "__main__" and "--check" not in sys.argv:
+    LOG = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "s10/hand.log"
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    errors = open(LOG, "a" if LOG.exists() and LOG.stat().st_size < 200_000 else "w", buffering=1)
+    os.dup2(errors.fileno(), 2)                        # errors of all three programs end up here; never what you say
+    print(time.strftime("%F %T"), "start", file=sys.stderr, flush=True)
 
 import cairo  # noqa: E402
 import gi  # noqa: E402
@@ -274,12 +278,11 @@ class Ear:
             return
         self.ready = False
         words = brain.STORE / "words.txt"              # it hears names better when it knows them
-        apps = sorted({i.get_display_name().split(" (")[0] for i in Gio.AppInfo.get_all() if i.should_show()}, key=len)[:40]
-        mine = brain.STORE / "my-words.txt"
-        names = mine.read_text().splitlines() if mine.exists() else []
+        apps = sorted({i.get_display_name().split(" (")[0] for i in Gio.AppInfo.get_all() if i.should_show()}, key=len)[:20]
+        names = my_words()
         words.write_text("\n".join(names + ["YouTube", "GitHub", "Google", "WhatsApp", "LinkedIn"] + apps) + "\n")
-        self.proc = subprocess.Popen([str(EAR / "bin/python"), str(Path(__file__).resolve().with_name("s10-hand-ear")), str(EAR), *(["--now"] if self.want else [])],
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+        self.proc = subprocess.Popen([sys.executable, BRAIN, "--boxed", str(EAR / "bin/python"), str(Path(__file__).resolve().with_name("s10-hand-ear")), str(EAR), *(["--now"] if self.want else [])],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=None, text=True, bufsize=1)
         threading.Thread(target=self.read, args=(self.proc,), daemon=True).start()
 
     def read(self, proc):
@@ -288,7 +291,9 @@ class Ear:
                 GLib.idle_add(self.got, json.loads(line))
             except ValueError:
                 pass
-        proc.wait()
+        code = proc.wait()
+        if code:
+            GLib.idle_add(self.got, {"error": "My ears stopped. Type it, or press the microphone again"})
 
     def got(self, message):
         if "ready" in message:
@@ -313,6 +318,11 @@ class Ear:
         if self.ready:
             self.order("listen")
 
+    def quit(self):
+        if self.proc:
+            self.order("bye")
+            self.proc, self.ready, self.want = None, False, False
+
     def stop(self, word="cancel"):
         if self.want and self.ready:
             self.order(word)
@@ -320,11 +330,49 @@ class Ear:
             self.want = False
 
 
+def my_words():
+    try:
+        return [w for w in (brain.STORE / "my-words.txt").read_text().splitlines() if w]
+    except OSError:
+        return []
+
+
+# ------------------------------------------------------------------ the brain (its own process)
+class Brain:
+    def __init__(self, on):
+        self.on, self.proc, self.boxed = on, None, False
+
+    def start(self):
+        if self.proc and self.proc.poll() is None:
+            return
+        self.proc = subprocess.Popen([sys.executable, BRAIN, "--serve"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        threading.Thread(target=self.read, args=(self.proc,), daemon=True).start()
+        self.order(apps=Panel.apps())
+
+    def read(self, proc):
+        for line in proc.stdout:
+            try:
+                GLib.idle_add(self.on, json.loads(line))
+            except ValueError:
+                pass
+        proc.wait()
+        GLib.idle_add(self.on, {"gone": True})
+
+    def order(self, **what):
+        self.start()
+        try:
+            self.proc.stdin.write(json.dumps(what) + "\n")
+            self.proc.stdin.flush()
+        except (OSError, ValueError):
+            pass
+
+
 # ------------------------------------------------------------------ the panel
 class Panel:
     def __init__(self, app):
         self.app, self.stage = app, SimpleNamespace(app=app)
-        self.goal, self.tick, self.last, self.state, self.timer, self.answer = 0., 0, 0., "idle", 0, None
+        self.goal, self.tick, self.last, self.state, self.timer, self.answer = 0., 0, 0., "idle", 0, False
+        self.model, self.memory, self.goal_said, self.lesson = None, brain.Memory(), "", ""
         self.win = kit.Stage.layer(self.stage, Layer.Edge.TOP)
         Layer.set_namespace(self.win, "s10-hand")
         self.win.set_size_request(WIDTH + 2, -1)
@@ -336,7 +384,8 @@ class Panel:
         self.build()
         self.pointer = Pointer(self.stage)
         self.ear = Ear(self.heard)
-        self.agent = brain.Agent(self, hand=brain.Hand(start_hand), apps=self.apps)
+        self.brain = Brain(self.told)
+        self.brain.start()
         self.talk = self.over = False                  # over: the last task is done and your window has the keyboard
 
     @staticmethod
@@ -414,7 +463,8 @@ class Panel:
         keep, folder = kit.button("Save", self.save_settings, "go"), kit.button("Forget what worked", self.forget)
         buttons = kit.box(False, 10, folder)
         buttons.pack_end(keep, False, False, 0)
-        inside = kit.box(True, 8, kit.label("What it should always do"), paper, kit.label("What you told it (say: remember that ...)"), self.facts, buttons, self.about)
+        self.names = Gtk.Entry(placeholder_text="Rahul, REVA University, ...")
+        inside = kit.box(True, 8, kit.label("What it should always do"), paper, kit.label("Names it should hear right"), self.names, kit.label("What you told it (say: remember that ...)"), self.facts, buttons, self.about)
         inside.set_margin_top(14)
         inside.set_margin_start(6)
         inside.set_margin_end(6)
@@ -429,12 +479,14 @@ class Panel:
             self.quiet_timer()
             for fold in (self.log_fold, self.end_fold):
                 fold.reveal(False)
-            self.wishes.get_buffer().set_text(self.agent.memory.wishes())
+            self.memory = brain.Memory()
+            self.wishes.get_buffer().set_text(self.memory.wishes())
+            self.names.set_text(", ".join(my_words()))
             self.list_facts()
-            count = len(self.agent.memory.data["tasks"])
-            model = self.agent.mind.name or "not started yet"
+            count = len(self.memory.data["tasks"])
+            model = self.model or "not started yet"
             self.about.set_text(f"Model: {model}. Knows {count} task{'s' * (count != 1)} that worked. "
-                                + ("Locked in: it cannot open your Documents or Downloads, or reach the internet." if BOXED else "The lock-box is not on."))
+                                + ("Locked in: it cannot open your Documents or Downloads, or reach the internet." if self.brain.boxed else "The lock-box is not on."))
         else:
             self.entry.grab_focus()
         self.more.reveal(on)
@@ -442,31 +494,36 @@ class Panel:
     def list_facts(self):
         for child in self.facts.get_children():
             child.destroy()
-        for fact in self.agent.memory.data["facts"] or ["Nothing yet"]:
-            line = kit.label(fact, "" if self.agent.memory.data["facts"] else "dim", wrap=True)
+        for fact in self.memory.data["facts"] or ["Nothing yet"]:
+            line = kit.label(fact, "" if self.memory.data["facts"] else "dim", wrap=True)
             row = kit.box(False, 8, line)
             row.set_child_packing(line, True, True, 0, Gtk.PackType.START)
-            if self.agent.memory.data["facts"]:
+            if self.memory.data["facts"]:
                 row.pack_end(kit.button("Forget", lambda *_, f=fact: self.drop_fact(f), "quiet"), False, False, 0)
             self.facts.pack_start(row, False, False, 0)
         self.facts.show_all()
 
     def drop_fact(self, fact):
-        self.agent.memory.data["facts"] = [f for f in self.agent.memory.data["facts"] if f != fact]
-        self.agent.memory.save()
+        self.memory.data["facts"] = [f for f in self.memory.data["facts"] if f != fact]
+        self.memory.save()
         self.list_facts()
 
     def forget(self, *_):
-        self.agent.memory.data["tasks"] = []
-        self.agent.memory.save()
+        self.memory.data["tasks"] = []
+        self.memory.save()
         self.about.set_text("Forgotten. It starts learning again from zero.")
 
     def save_settings(self, *_):
         text = self.wishes.get_buffer()
         words = text.get_text(text.get_start_iter(), text.get_end_iter(), False).strip()
+        brain.STORE.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = brain.STORE / "instructions.txt"
         path.write_text(words + "\n" if words else "")
         path.chmod(0o600)
+        names = [w.strip() for w in self.names.get_text().split(",") if w.strip()]
+        if names != my_words():
+            (brain.STORE / "my-words.txt").write_text("\n".join(names) + "\n")
+            self.ear.quit()                            # it learns the new names when it wakes up
         self.settings(False)
 
     # ---- open and close
@@ -480,7 +537,7 @@ class Panel:
 
     def open(self):
         self.quiet_timer()
-        self.goal, self.over = 1., False
+        self.goal, self.over, self.lesson = 1., False, ""
         self.more.reveal(False)
         self.clear()
         self.win.show_all()
@@ -490,7 +547,8 @@ class Panel:
         self.entry.set_text("")
         self.entry.grab_focus()
         self.animate()
-        threading.Thread(target=self.agent.mind.warm, daemon=True).start()      # loads the model while you are still speaking
+        self.brain.order(apps=self.apps())             # with what you installed since
+        self.brain.order(warm=True)                    # loads the model while you are still speaking
         if self.ear.there():
             self.listen()
         else:
@@ -504,7 +562,7 @@ class Panel:
             self.focus(False)
             self.animate()
             if self.state != "work":
-                threading.Thread(target=self.agent.hand.release, daemon=True).start()      # closed: it lets go of the desktop
+                self.brain.order(release=True)         # closed: it lets go of the desktop
 
     def focus(self, on):
         Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.EXCLUSIVE if on else Layer.KeyboardMode.NONE)
@@ -597,44 +655,61 @@ class Panel:
             return
         if self.state == "work":
             return
+        if self.lesson:                                # you just said what it should have done
+            self.memory = brain.Memory()
+            goal, self.lesson = self.lesson, ""
+            try:
+                self.memory.remember(f'When asked "{goal}": {text}')
+                self.finish("Learned. I'll do it that way next time.", True, False)
+            except brain.Trouble as why:
+                self.finish(str(why), False, False)
+            return
         self.talk = spoken
         self.clear()
         self.now.set_text(text[:1].upper() + text[1:])
         self.set_state("work")
         self.more.reveal(False)
         self.focus(False)                              # your windows get the keyboard back: that is where it types
-        threading.Thread(target=self.work, args=(text,), daemon=True).start()
+        GLib.timeout_add(120, lambda: self.brain.order(run=text) and False)
 
-    def work(self, text):
-        time.sleep(.12)
-        try:
-            said, good = self.agent.run(text), True
-        except brain.Stopped as why:
-            said, good = str(why), None
-        except brain.Trouble as why:
-            said, good = str(why), False
-        except Exception as why:  # noqa: BLE001 — whatever it is, you get the panel back
-            said, good = f"Something went wrong: {type(why).__name__}: {why}", False
-            print(said, file=sys.stderr)
-        GLib.idle_add(self.finish, said, good)
+    def told(self, message):
+        """What the brain says."""
+        if "say" in message:
+            self.add_line(message["say"])
+        elif "hand" in message:
+            self.pointer.go(*message["hand"])
+        elif "tap" in message:
+            self.pointer.tap()
+        elif "ghost" in message:
+            self.ghost(message["ghost"])
+        elif "question" in message:
+            self.show_question(message["question"], message["choice"])
+        elif "done" in message:
+            self.goal_said = message["goal"]
+            self.finish(message["done"], message["good"], message["learned"])
+        elif "model" in message:
+            self.model = message["model"]
+        elif "ready" in message:
+            self.brain.boxed = message["boxed"]
+        elif "gone" in message and self.state == "work":
+            self.finish("My brain stopped. Try again: it starts fresh.", False, False)
+        return False
 
-    def finish(self, said, good):
-        self.answer = None
+    def finish(self, said, good, learned):
+        self.answer = False
         self.ask_fold.reveal(False)
-        learned = good and getattr(self.agent, "last", None)
+        self.focus(False)
         self.set_state("happy" if good else "sorry" if good is False else "idle")
         self.entry.set_text("")
         self.entry.set_placeholder_text("Win+H for the next one")
         self.over = True
         Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.ON_DEMAND)      # a click in here and you can type
         self.said.set_text(said)
-        self.log_fold.reveal(bool(self.log.get_children()) and bool(learned))
+        self.log_fold.reveal(bool(self.log.get_children()) and learned)
         self.end_fold.reveal(True)
-        self.bad.set_visible(bool(learned))
+        self.bad.set_visible(learned)
         self.quiet_timer()
-        stay = 2200 if good and not learned else 9000
-        self.timer = GLib.timeout_add(stay, self.leave)
-        return False
+        self.timer = GLib.timeout_add(2200 if good and not learned else 9000, self.leave)
 
     def leave(self):
         self.timer = 0
@@ -649,15 +724,16 @@ class Panel:
 
     def halt(self):
         self.now.set_text("Stopping")
-        self.agent.halt.set()
-        if self.answer:
-            self.reply(None)
+        self.answer = False
+        self.ask_fold.reveal(False)
+        self.brain.order(halt=True)
 
     def was_wrong(self, *_):
-        self.agent.wrong()
-        self.agent.last = None
+        self.brain.order(wrong=True)
         self.bad.hide()
-        self.said.set_text("Forgotten. Tell me how to do it right, or say: remember that ...")
+        self.lesson, self.over = self.goal_said, False
+        self.said.set_text("Forgotten. What should I have done instead?")
+        self.entry.set_placeholder_text("Tell me, or press Esc")
         self.quiet_timer()
         self.focus(True)
         self.entry.grab_focus()
@@ -679,15 +755,11 @@ class Panel:
     def clear(self):
         for child in self.log.get_children():
             child.destroy()
-        self.agent.last = None
         for fold in (self.log_fold, self.ask_fold, self.end_fold):
             fold.reveal(False)
         self.bad.hide()
 
-    # ---- what the brain calls, from its own thread
-    def say(self, text):
-        GLib.idle_add(self.add_line, text)
-
+    # ---- what the brain shows
     def add_line(self, text):
         for old in self.log.get_children():
             old.get_style_context().remove_class("new")
@@ -704,45 +776,15 @@ class Panel:
             self.face.feel("act")
         return False
 
-    def hand(self, x, y):
-        GLib.idle_add(lambda: self.pointer.go(x, y) and False)
-        time.sleep(.42)                                # you see where it goes before it presses
-
-    def tap(self):
-        GLib.idle_add(lambda: self.pointer.tap() and False)
-
     def ghost(self, on):
         """Lets a click pass through the panel to what is behind it."""
-        done = threading.Event()
+        window = self.win.get_window()
+        if window:
+            window.input_shape_combine_region(cairo.Region() if on else None, 0, 0)
+            self.win.queue_draw()
 
-        def set_it():
-            window = self.win.get_window()
-            if window:
-                window.input_shape_combine_region(cairo.Region() if on else None, 0, 0)
-                self.win.queue_draw()
-            GLib.timeout_add(40, lambda: done.set() and False)
-            return False
-        GLib.idle_add(set_it)
-        done.wait(1)
-
-    def confirm(self, text):
-        return self.question(text, True) is True
-
-    def ask(self, text):
-        answer = self.question(text, False)
-        return answer if isinstance(answer, str) else ""
-
-    def question(self, text, choice):
-        slot = [threading.Event(), None]
-        GLib.idle_add(self.show_question, text, choice, slot)
-        slot[0].wait()
-        return slot[1]
-
-    def show_question(self, text, choice, slot):
-        if self.agent.halt.is_set():
-            slot[0].set()
-            return False
-        self.answer = slot
+    def show_question(self, text, choice):
+        self.answer = True
         self.asks.set_text(text)
         for b in (self.yes, self.no):
             b.set_visible(choice)
@@ -760,12 +802,11 @@ class Panel:
             if self.talk and Ear.there():
                 self.listen()
         self.face.feel("ask" if self.state != "listen" else "listen")
-        return False
 
     def reply(self, value):
-        slot, self.answer = self.answer, None
-        if not slot:
+        if not self.answer:
             return
+        self.answer = False
         self.hush()
         self.ask_fold.reveal(False)
         self.focus(False)
@@ -775,11 +816,13 @@ class Panel:
             self.now.set_text("Doing it")
         self.set_state("work")
 
-        def go():                                      # the window has the keyboard again before anything is pressed
-            slot[1] = value
-            slot[0].set()
-            return False
-        GLib.timeout_add(150, go)
+        GLib.timeout_add(150, lambda: self.brain.order(answer=value) and False)      # the window has the keyboard again by then
+
+
+def broken(kind, why, trace):
+    """An error in the window: written down, and said, instead of nothing happening."""
+    sys.__excepthook__(kind, why, trace)
+    subprocess.Popen(["notify-send", "-a", "The hand", "The hand had a problem", f"{kind.__name__}: {why}\nDetails: ~/.local/state/s10/hand.log"])
 
 
 class App(Gtk.Application):
@@ -813,7 +856,8 @@ def check():
     def line(ok, good, bad):
         print(f"  {'✓' if ok else '✗'} {good if ok else bad}")
         return ok
-    fine = [line(BOXED, "locked in: no Documents, no Downloads, no internet", "the lock-box did not close (needs Linux 6.7 or newer)"),
+    boxed = subprocess.run([sys.executable, BRAIN, "--box"]).returncode == 0
+    fine = [line(boxed, "locked in: no Documents, no Downloads, no internet", "the lock-box did not close (needs Linux 6.7 or newer)"),
             line(Path(brain.SERVER).exists(), "the hand is installed", "niri-computer-use is missing"),
             line(Ear.there(), "the ears are installed", "no ears yet: s10-hand-setup")]
     try:
@@ -824,4 +868,5 @@ def check():
 
 
 if __name__ == "__main__":
+    sys.excepthook = broken
     sys.exit(check() if "--check" in sys.argv else App().run(sys.argv))

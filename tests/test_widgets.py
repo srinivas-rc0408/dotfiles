@@ -777,6 +777,26 @@ class HandTests(unittest.TestCase):
             agent.run("answer Asha")
         self.assertNotIn("activate_element", [c[0] for c in agent.hand.calls])
 
+    def test_the_second_time_needs_no_ai(self):
+        rows = ('e1 button "Compose" ("click") 10,10,80,30', 'e2 button "Send" ("click") 10,50,80,30')
+        agent = self.agent([{"action": "click", "number": 1}, {"action": "click", "number": 2}, {"action": "done", "text": "ok"}, {"action": "done", "text": "ok"}], rows)
+        agent.run("send it")
+        first = len(agent.mind.prompts)
+        agent.hand.calls.clear()
+        self.assertEqual(agent.run("Send it, please"), "Done, the same way as last time.")
+        self.assertEqual([c[1]["element"] for c in agent.hand.calls if c[0] == "activate_element"], ["e1", "e2"])
+        self.assertEqual(len(agent.mind.prompts) - first, 1)      # only the check at the end
+        self.assertEqual(len(agent.view.asked), 2)         # remembered or not: it asks before it sends
+        move = {"action": "click", "role": "button", "name": "Gone"}
+        self.assertEqual(agent.again(move, ""), ("click", "not there"))
+
+    def test_your_own_commands(self):
+        agent = self.agent([])
+        self.assertIn("now means", agent.run("When I say study mode, open code and set volume to 20"))
+        agent.run("Study mode.")
+        self.assertIn(("niri", "msg", "action", "spawn", "--", "gtk-launch", "code-oss"), self.ran)
+        self.assertIn(("pactl", "set-sink-volume", "@DEFAULT_SINK@", "20%"), self.ran)
+
     def test_enter_in_a_chat_is_sending(self):
         for step in ({"action": "type", "text": "hi", "enter": True}, {"action": "key", "keys": "Return"}):
             agent = self.agent([step], app="org.telegram.desktop", yes=False)

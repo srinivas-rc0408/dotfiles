@@ -132,11 +132,12 @@ off. They stay in the log. It changes only the main entry, keeps a copy, and `--
 the AI. For the rest a local model (Ollama) picks one step at a time from a short list of moves, using the names of the buttons on
 the screen, and `niri-computer-use` presses them. You see the hand go there first.
 
-- **Private**: speech and thinking run on the laptop. A kernel lock-box (Landlock) shuts the program out of Documents, Downloads and
+- **Private**: speech and thinking run on the laptop. A kernel lock-box (Landlock) shuts the parts that think and hear out of Documents, Downloads and
   the internet; it can only talk to the model on port 11434. What the opened apps do online is up to them.
 - **It asks** before it sends, deletes, buys or posts. It never types passwords or into terminals. `Win+Shift+Esc` stops it at once
   (`niri-computer-use resume` allows it again), `Win+H` or Esc stops the task.
-- **It learns**: tasks that worked become examples for the next time; "That was wrong" removes one; "remember that ..." adds a fact.
+- **It learns**: ask the same again and it repeats what worked, without the AI choosing the steps. "That was wrong" removes a task and
+  asks what you wanted instead. "Remember that ..." adds a fact; "when I say study mode, open code and set volume to 20" makes a command.
   Your standing instructions are behind the gear. All of it is in `~/.local/share/s10-hand`, as plain files.
 - `s10-hand-setup` installs the speech model and lets every installed model do an exam; the best one is used.
   `s10-hand-setup --exam qwen3.5:4b` tries one more. Names it hears wrong go into `my-words.txt`, one per line.
