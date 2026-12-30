@@ -773,10 +773,10 @@ def run_in_terminal(commands, folder, stopped):
     for i, (shell, command) in enumerate(commands):
         (place / f"{i}").write_text(command + "\n")
         steps.append(f"printf '\\033[1m❯ %s\\033[0m\\n' {shlex.quote(command)}; script -qefc {shlex.quote(f'{shell} {place}/{i}')} {place}/{i}.out; code=$?; [ $code = 0 ] || end")
-    (place / "all.sh").write_text(f"end() {{ echo $code > {place}/code.new; mv {place}/code.new {place}/code; printf '\\n\\033[2mFinished (%s). Press Enter to close.\\033[0m' $code; read -r _; exit; }}\n"
+    (place / "all.sh").write_text(f"end() {{ echo $code > {place}/code.new; mv {place}/code.new {place}/code; [ $code = 0 ] && {{ printf '\\n\\033[2mDone. This window closes itself.\\033[0m'; read -r -t 6 _; exit; }}; printf '\\n\\033[2mFinished (%s). Press Enter to close.\\033[0m' $code; read -r _; exit; }}\n"
                                   f"trap 'code=closed; echo closed > {place}/code; exit' HUP TERM\ncd {shlex.quote(str(folder))} || {{ code=1; end; }}\n" + "\n".join(steps) + "\nend\n")
     try:
-        subprocess.run(["niri", "msg", "action", "spawn", "--", "ghostty", "-e", "sh", str(place / "all.sh")], check=True, capture_output=True, timeout=5)
+        subprocess.run(["niri", "msg", "action", "spawn", "--", "ghostty", "-e", "bash", str(place / "all.sh")], check=True, capture_output=True, timeout=5)
         while not (place / "code").exists():
             if stopped():
                 return {"error": "Stopped. The command may still run in its terminal."}
@@ -1052,7 +1052,7 @@ class Panel:
         """What the first line shows now, in the order of what matters to you."""
         working = self.left > 0
         full, running = self.mode == "full", any(j.state == "running" for j in self.jobs.values())
-        name = "hear" if self.speaking or self.mic_on and not working and not self.now.get_text() else "write" if full and not working and not self.mic_on else "work"
+        name = "hear" if self.speaking or self.mic_on and not working and not self.now.get_text() else "write" if full and not self.mic_on else "work"
         self.top.set_visible_child_name(name)
         self.stop.set_visible(working and not self.speaking)
         self.mic.set_visible(full and not working or not self.speaking and not working or self.mic_on)
@@ -1208,9 +1208,9 @@ class Panel:
         self.mic_off()
         if not self.left:
             self.tell_line("")
-        self.caption("")
         self.end_fold.reveal(False)
         self.size("full")
+        self.caption(f"Working on: {self.task}" if self.left else "", True)
         self.focus(True)
         self.entry.set_text("")
         self.entry.set_placeholder_text("Your answer" if self.answer or self.asked_job else "Type what to do" if self.ear.there() else "Type what to do. The microphone installs the voice")
@@ -1291,7 +1291,7 @@ class Panel:
 
     def insist(self):
         """If the desktop did not give it the keyboard, it takes it. A clear sheet over the screen notices your next click elsewhere."""
-        if self.goal and self.mode == "full" and not self.left and not self.win.is_active():
+        if self.goal and self.mode == "full" and not self.win.is_active():
             Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.EXCLUSIVE)
             if not self.sheet:
                 edge = Layer.Edge
@@ -1601,7 +1601,7 @@ class Panel:
     def serve(self, m):
         if m["service"] in ("run", "downloads"):
             try:
-                got = self.run(m["commands"], m.get("note", "")) if m["service"] == "run" else downloaded(m["since"])
+                got = self.run(m["commands"], m.get("note", ""), m.get("back")) if m["service"] == "run" else downloaded(m["since"])
             except OSError as why:
                 got = {"error": f"That did not work ({type(why).__name__})."}
             GLib.idle_add(lambda: self.brain.order(served=got) and False)
@@ -1612,7 +1612,7 @@ class Panel:
             got = {"error": f"The clipboard did not work ({type(why).__name__})."}
         GLib.idle_add(lambda: self.brain.order(served=got) and False)
 
-    def run(self, commands, note):
+    def run(self, commands, note, back=False):
         """Shows the exact commands and runs them only after your yes. This happens here, outside the brain: the AI can not say yes for you."""
         commands, folder, hint, self.stopped = [tuple(c) for c in commands], Path.home(), "", False
         while True:
@@ -1623,14 +1623,17 @@ class Panel:
                 return {"error": "The commands are too long to show here. Look at them in Claude and run them yourself."}
             risky, slot = bool(DANGER.search(text)), [threading.Event(), None]
             numbers = text if len(commands) == 1 else "\n".join(f"{i}. {c}" for i, (_, c) in enumerate(commands, 1))
-            words = f"{hint or note}\n\n{numbers}\n\nFolder: {str(folder).replace(str(Path.home()), '~')}".strip() + ("\nIt can change your system: a click, not your voice." if risky else "")
+            words = f"{hint or note}\n\n{numbers}\n\nFolder: {str(folder).replace(str(Path.home()), '~')}".strip() + ("\nThen I send the output to Claude." if back else "") + ("\nIt can change your system: a click, not your voice." if risky else "")
             GLib.idle_add(lambda s=slot, w=words, k=risky: self.show_question(w, True, s, k) and False)
             slot[0].wait()
             if self.stopped or slot[1] is None or slot[1] is False:
                 return {"error": "Okay, I did not run it."}
             if slot[1] is True:
                 GLib.idle_add(lambda: self.tell_line(self.task, "Running in the terminal") and False)
-                return run_in_terminal(commands, folder, lambda: self.stopped)
+                return {**run_in_terminal(commands, folder, lambda: self.stopped), "alone": not back}
+            if back and re.search(r"\b(?:only|just) run\b|\b(?:don't|do not|without) (?:send|paste|sending|pasting)", slot[1], re.I):
+                back, hint = False, ""
+                continue
             changed = direct(slot[1], commands, folder)      # you directed it: shown again before anything runs
             commands, folder, hint = (*changed, "") if changed else (commands, folder, "Say yes, no, \"only the second one\" or \"in Linux-Customizations\"")
 

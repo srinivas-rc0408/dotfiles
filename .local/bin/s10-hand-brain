@@ -212,9 +212,10 @@ def handoff(t):
     wait = re.search(r"\b(?:after|when|once|wait|until|till)\b[^.]*\b(?:claude|cloud|clod|clauude|it|he)\b[^.]*\b(?:finish\w*|finhies|done|complete\w*|stops?|ready|answer\w*|respon\w*|repl\w*)\b", t, re.I)
     if re.search(r"\b(?:last|previous) (?:\w+ )?commands?\b", t, re.I) or not (run or fetch and wait):
         return None
-    back = re.search(r"\b(?:paste|send|give|copy|put|bring)\b[^.]*\b(?:back|output|result)\b", t, re.I)
-    parts = [("files", fetch), ("run", run), ("back", run and back), ("enter", run and back and re.search(r"\b(?:press|hit|and|then) (?:the )?(?:enter|send)\b|\bsend it\b", t, re.I)),
-             ("again", re.search(r"\b(?:keep|repeat|loop|again and again|every time|each time|until (?:it|everything|all)(?:'s| is)? (?:works|working|done|fixed))\b", t, re.I))]
+    # the way back is part of the job, however you word it. The card says so before you say yes. Only "just run it" leaves it out.
+    alone = re.search(r"\b(?:only|just) (?:run|execute|do)\b|\bwithout (?:pasting|sending)\b|\bnothing else\b", t, re.I)
+    once = alone or re.search(r"\b(?:once|one time|one round|a single time)\b", re.sub(r"\bonce (?=(?:the )?(?:claude|cloud|clod|it|he)\b)", "", t, flags=re.I), re.I)
+    parts = [("files", fetch), ("run", run), ("back", run and not alone), ("again", run and not once)]
     return "handoff", " ".join(name for name, on in parts if on)
 
 
@@ -329,7 +330,7 @@ def reflex(text):
         return re.fullmatch(pattern, t, re.I)
     if hit := m(r"(?:when|if|whenever) i say ['\"]?(.+?)['\"]?(?:, ?| )(?:then |you should |i mean |do |please )+(.+)|(?:when|if|whenever) i say ['\"]?([^,]+?)['\"]?, (.+)"):
         return "teach", clean(hit[1] or hit[3]) + "\n" + clean(hit[2] or hit[4])
-    if found := handoff(t) or watch(t) or daily(m):
+    if found := handoff(text.strip(" .!")) or watch(t) or daily(m):
         return found
     if hit := m(r"(?:play|open|click(?: on)?|start|watch) (?:the )?(first|second|third|fourth|fifth|sixth|top|1st|2nd|3rd) (?:video|song|clip|result|link|one)"):
         return "pick", str(ORDER[hit[1].lower()])
@@ -1016,6 +1017,9 @@ def parse_elements(data):
     return found
 
 
+ROUNDS = 12                                         # Claude, terminal, Claude, ...: each one asks you before it runs anything
+
+
 class Agent:
     """view: say(text), hand(x, y, w, h), round(n, of), tap(), ghost(on), confirm(text) -> bool, ask(text) -> str. All are called from the worker's thread."""
 
@@ -1028,6 +1032,7 @@ class Agent:
         self.clip, self.spots = None, {}              # the text it copied in this task; where the text boxes were
         self.before, self.hints = [], []              # what you asked just before; what you say while it works
 
+    meanwhile = staticmethod(lambda: False)           # does what waits in line while this one only waits for Claude
     hold = threading.Event()                          # set while you are talking: nothing is pressed until you have finished
 
     @staticmethod
@@ -1293,12 +1298,17 @@ class Agent:
 
     def handoff(self, parts=""):
         """Waits for Claude's answer, reads all of it, shows you what it wants to do, does it after your yes, and brings the result back."""
-        parts, done = parts.split(), ""
-        for turn in range(8 if "again" in parts else 1):
-            self.bring("claude")
+        parts, done, before, turn = parts.split(), "", None, 0
+        while turn < (ROUNDS if "again" in parts else 1):
+            if not turn:
+                self.bring("claude")
             foot = self.finished()
             self.bring("claude")                      # you may have worked in another window meanwhile
             answer = self.answer_text(foot)
+            if answer == before:                      # still the answer from before: Claude has not begun yet
+                self.halt.wait(3)
+                continue
+            before, turn = answer, turn + 1
             todo, files = code(answer) if "run" in parts else [], ""
             if "files" in parts:
                 files = self.fetch(foot)
@@ -1306,20 +1316,18 @@ class Agent:
             if "run" not in parts:
                 return files
             if not todo:
-                return done and f"{done} Claude's new answer has nothing to run, so I'm finished." or f"I read Claude's answer: there is no command in it. {files}".strip()
+                return done and "Finished. Claude's last answer has nothing more to run." or f"I read Claude's answer: there is no command in it. {files}".strip()
             self.view.say("Read it. Waiting for your yes")
-            got = self.view.service("run", patience=3 * 3600, commands=todo, note=files)      # the window asks you, not I: nothing runs without your yes
+            got = self.view.service("run", patience=3 * 3600, commands=todo, note=files, back="back" in parts)      # the window asks you, not I: nothing runs without your yes
             self.check()
             if got.get("error"):
                 raise (Stopped if got["error"].startswith(("Okay", "Stopped")) else Trouble)(got["error"])
             ended = "It worked." if got.get("code") == 0 else f"It ended with error {got.get('code')}."
-            if "back" not in parts:
+            if "back" not in parts or got.get("alone"):
                 return f"{ended} {files}".strip()
             self.clip = got["text"]
             self.view.service("clipboard", text=got["text"])
             said = self.paste("claude")
-            if "enter" not in parts:
-                return f"{ended} {said}"
             if "can't check" in said:
                 return f"{ended} {said} I did not press Enter, because I could not see it."
             here = self.front()[1]
@@ -1327,8 +1335,9 @@ class Agent:
             if self.hand.call("key", keys=["Return"], expect={"window_id": here["id"]} if here else "none")[0].get("observed") != "sent":
                 raise Trouble("The output is in Claude, but Enter did not go through.")
             done = f"{ended} The output is sent to Claude."
+            self.view.say(done)
             self.halt.wait(4)                         # Claude has to begin before I can wait for its end
-        return done
+        return done if turn < 2 else f"{done} That was round {turn}. Say it again to go on."
 
     def finished(self):
         """The line under Claude's answer, once it is there and the text has stood still. It is only there when Claude has finished."""
@@ -1336,10 +1345,13 @@ class Agent:
         self.view.say("Waiting for Claude to finish")
         while True:
             self.check()
+            if self.meanwhile():                      # you asked for something else: that comes first, the waiting goes on after it
+                self.view.say("Waiting for Claude to finish")
+                still, last = 0, None
             state = self.hand.call("desktop_state")[0]
             open_now = {w.get("id") for w in state.get("workspaces", []) if w.get("is_active")}
             if not any("claude" in str(w.get("app_id")).lower() and (not open_now or w.get("workspace_id") in open_now) for w in state.get("windows", [])):
-                self.view.say("Waiting. I can see Claude only while its workspace is open")
+                self.view.say("Open Claude's tab so I can see")
                 still, last = 0, None
                 self.halt.wait(2)
                 continue
@@ -2208,7 +2220,7 @@ class Jobs:
         self.desk, self.screen, self.control = desk, screen, control      # two agents; control(letter): the helper
         self.next, self.todo, self.waiting, self.now, self.away = 0, queue.Queue(), {}, None, False
         self.ready = set()                            # waiting jobs you said yes to: "when I'm away"
-        self.busy = threading.Lock()                  # your screen: one worker at a time
+        self.busy = threading.RLock()                 # your screen: one worker at a time
         threading.Thread(target=self.work, daemon=True).start()
 
     def add(self, text):
@@ -2387,12 +2399,13 @@ def serve():
     jobs, rest = Jobs(desk, agent, control), None
     tell(ready=True, boxed=boxed)
 
-    line, doing, recent = queue.Queue(), threading.Event(), []      # what you asked for and is not done yet; the last minutes
+    inside, line, doing, recent = [], queue.Queue(), threading.Event(), []      # what you asked for and is not done yet; the last minutes
 
     def work(text):
         with jobs.busy:
             agent.last, agent.memory, began = None, Memory(), time.monotonic()      # the panel may have changed the file
             agent.trail, agent.hints[:] = [], []
+            inside.append(text)
             try:
                 said, good = agent.run(text), True
                 agent.memory.used(text)
@@ -2407,10 +2420,29 @@ def serve():
             note(text, "screen", {True: "done", None: "stopped"}.get(good, "failed"), said, getattr(agent, "trail", []), time.monotonic() - began)
         tell(done=said, good=good, learned=bool(good and agent.last), goal=text, left=line.qsize())
 
+    def aside():
+        """What you ask while a job only waits for Claude is done now; then the waiting goes on."""
+        if len(inside) != 1 or line.empty():
+            return False
+        clip, spots, task = agent.clip, agent.spots, inside[0]
+        one(line.get())
+        inside[:] = [task]
+        agent.clip, agent.spots = clip, spots
+        agent.halt.wait(1.6)                          # you can read its result first
+        tell(begin=task, left=line.qsize())
+        return True
+    agent.meanwhile = aside
+
     def queue_up():
         """One request after the other. What you say meanwhile waits in line, nothing is lost."""
         while True:
-            text = line.get()
+            inside.clear()
+            one(line.get())
+            if line.empty():
+                doing.clear()
+
+    def one(text):
+        if text:
             doing.set()
             tell(begin=text, left=line.qsize())
             text, now = again(text, recent[-1][1] if recent else None), time.monotonic()
@@ -2422,8 +2454,6 @@ def serve():
                 log(why)
                 tell(done=f"Something went wrong ({type(why).__name__}).", good=False, learned=False, goal=text, left=line.qsize())
             recent.append((time.monotonic(), text))
-            if line.empty():
-                doing.clear()
 
     def warm():
         eyes.warm()
@@ -2495,7 +2525,7 @@ def serve():
         elif "release" in order and not busy:         # it keeps your permission for ten minutes: one Allow, not one per command
             if rest:
                 rest.cancel()
-            rest = threading.Timer(600, lambda: jobs.busy.locked() or jobs.ready or agent.hand.release())
+            rest = threading.Timer(600, lambda: doing.is_set() or jobs.ready or agent.hand.release())
             rest.daemon = True
             rest.start()
     agent.hand.release()

@@ -934,8 +934,12 @@ class HandTests(unittest.TestCase):
         r = self.b.reflexes
         said = ("for the ai agent that after the claude finishes the process read it and download the files and copy paste the command in the terminal and after the terminal gives output "
                 "paste back to claude and press enter and only download files after the claude finishes the chat")
-        self.assertEqual(r(said), [("handoff", "files run back enter")])
-        self.assertEqual(r("Run Claude's command"), [("handoff", "run")])
+        self.assertEqual(r(said), [("handoff", "files run back again")])
+        self.assertEqual(r("Run Claude's command"), [("handoff", "run back again")])
+        for wording in ("After the cloud completes the processing of the chat, copy the command and run it in the terminal", "once claude is done run its command in the terminal and give the result to claude"):
+            self.assertEqual(r(wording), [("handoff", "run back again")], wording)
+        self.assertEqual(r("just run Claude's command"), [("handoff", "run")])
+        self.assertEqual(r("run claude's command once"), [("handoff", "run back")])
         self.assertEqual(r("Wait until Claude finishes and download the files"), [("handoff", "files")])
         self.assertEqual([k for k, _ in r("copy the output from terminal and paste it in claude and press enter")], ["copy", "paste", "keys"])
         self.assertEqual(self.b.code("Run:\n```fish\n$ bash ~/x\n```\n```python\nx = 1\n```\n```\nnot marked\n```\n"), [("fish", "bash ~/x")])
@@ -949,14 +953,25 @@ class HandTests(unittest.TestCase):
         agent.paste = lambda _name: steps.append(("paste", agent.clip)) or "Pasted in Claude. Not sent."
         answers = {"run": {"text": "❯ ls\nx", "code": 0}}
         agent.view.service = lambda what, **more: steps.append((what, more.get("commands"))) or answers.get(what, {})
-        self.assertEqual(agent.do("handoff", "files run back enter"), "It worked. The output is sent to Claude.")
+        self.assertEqual(agent.do("handoff", "files run back"), "It worked. The output is sent to Claude.")
         self.assertEqual(steps, ["waited", "read", "files", ("run", [("fish", "ls")]), ("clipboard", None), ("paste", "❯ ls\nx")])
         self.assertEqual([a["keys"] for t, a in agent.hand.calls if t == "key"], [["Return"]])
         steps.clear()
         answers["run"] = {"error": "Okay, I did not run it."}
         with self.assertRaises(self.b.Stopped):
-            agent.do("handoff", "run back enter")
+            agent.do("handoff", "run back")
         self.assertEqual(steps[-1][0], "run")                 # after a no nothing is pasted or sent
+
+    def test_round_and_round_until_nothing_is_left(self):
+        """Claude, terminal, Claude, terminal: until an answer holds no command."""
+        agent, ran = self.agent([]), []
+        texts = ["```fish\nls\n```", "```fish\nls\n```", "Now this:\n```bash\npwd\n```", "All good, you are done."]      # the second: Claude has not begun yet
+        agent.bring, agent.paste = lambda name: name, lambda _name: "Pasted in Claude. Not sent."
+        agent.finished, agent.answer_text = lambda: {"box": (1, 1, 1, 1)}, lambda _foot: texts.pop(0)
+        agent.view.service = lambda what, **more: ran.append(more["commands"][0][1]) or {"text": "x", "code": 0} if what == "run" else {}
+        self.assertEqual(agent.do("handoff", "run back again"), "Finished. Claude's last answer has nothing more to run.")
+        self.assertEqual((ran, texts), (["ls", "pwd"], []))
+        self.assertEqual(sum(t == "key" for t, _ in agent.hand.calls), 2)
 
     def test_commands_run_in_a_terminal_you_see(self):
         import contextlib  # noqa: F401
@@ -982,7 +997,7 @@ class HandTests(unittest.TestCase):
             return
         real = part["subprocess"].run
         with tempfile.TemporaryDirectory() as folder:
-            part["subprocess"] = type("Niri", (), {"run": staticmethod(lambda call, **_: real(call[call.index("sh"):], stdin=-3, capture_output=True, timeout=20)), "SubprocessError": OSError})
+            part["subprocess"] = type("Niri", (), {"run": staticmethod(lambda call, **_: real(call[call.index("bash"):], stdin=-3, capture_output=True, timeout=20)), "SubprocessError": OSError})
             got = part["run_in_terminal"]([("bash", "pwd; echo 'it''s fine'"), ("bash", "echo no; exit 3"), ("bash", "echo never")], folder, lambda: False)
         self.assertEqual(got["code"], 3)
         self.assertIn(folder, got["text"])
