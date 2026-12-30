@@ -201,6 +201,95 @@ def watch(t):
     return None
 
 
+SECONDS = {"second": 1, "sec": 1, "minute": 60, "min": 60, "hour": 3600}
+FOLDERS = {"downloads": "Downloads", "download": "Downloads", "documents": "Documents", "pictures": "Pictures", "photos": "Pictures", "videos": "Videos", "music": "Music", "desktop": "Desktop", "home": "."}
+MORE = r"(?:increase|raise|turn up|bring up|boost|put up)"
+LESS = r"(?:decrease|reduce|lower|turn down|bring down|drop|put down)"
+
+
+def nth(word):
+    """"two", "2nd" or "second" as 2, "last" as 9, or None."""
+    low = word.lower()
+    return 9 if low == "last" else ORDER.get(low) or {"seventh": 7, "eighth": 8}.get(low) or number(re.sub(r"(?<=\d)(?:st|nd|rd|th)$", "", low))
+
+
+def daily(m):
+    """The small things of every day, said in any of the usual ways."""
+    thing, by = r"(?:the |my )?(volume|sound|brightness)(?: level)?", r"(?: (by|to) ([\w-]+(?: \w+)??)(?: ?%| per ?cent)?)?(?: a (little|bit|lot))?"
+    for way, words in (("up", MORE), ("down", LESS)):
+        if hit := m(rf"{words} {thing}{by}"):
+            kind, n = "brightness" if hit[1].lower() == "brightness" else "volume", number(hit[3] or "")
+            if hit[3] and n is None:
+                return None
+            return (kind, str(max(1 if kind == "brightness" else 0, min(100, n)))) if hit[2] and hit[2].lower() == "to" else (kind, f"{way} {n or (25 if (hit[4] or '').lower() == 'lot' else 10)}")
+    if hit := m(r"(?:set |make |put )?(?:the )?(full|max|maximum|half|minimum|lowest) (volume|sound|brightness)"):
+        kind, much = "brightness" if hit[2].lower() == "brightness" else "volume", hit[1].lower()
+        return kind, "50" if much == "half" else "100" if much.startswith(("full", "max")) else "5"
+    if hit := m(r"(mute|unmute) (?:it|this|that|the video)"):
+        return "mute", "0" if hit[1].lower() == "unmute" else "1"
+    if m(r"(?:pause|resume|continue|stop) (?:it|this|that|the playback|playing)|(?:play|put on|start) (?:some |any |the |my )?(?:music|songs?)|continue"):
+        return "media", "play-pause"
+    if m(r"skip (?:this |the |that )?ads?"):
+        return "click", "skip"
+    if hit := m(r"(?:scroll |go )?(?:all the way )?(?:back )?(?:to )?(?:the )?(top|bottom|end|start|beginning)(?: of (?:the |this )?(?:page|chat|screen|document))?"):
+        return "keys", "ctrl+End" if hit[1].lower() in ("bottom", "end") else "ctrl+Home"
+    if m(r"(?:exit|leave|close|end|stop) (?:the )?full ?screen(?: mode)?"):
+        return "fullscreen", ""
+    if m(r"(?:maximi[sz]e|make) (?:this|the|it)?(?: ?window)?(?: big| bigger| wide| larger| full width)?") and not m(r"make (?:this|the|it)?(?: window)?"):
+        return "niri", "maximize-column"
+    if m(r"(?:close|quit) all (?:the |my )?tabs"):
+        return "sorry", "I don't close everything at once. Say: close this tab, or: close Brave."
+    if m(r"minimi[sz]e .*|hide (?:this|the) window"):
+        return "sorry", "Windows can't be minimised on this desktop. Say: move this window to workspace 3, or: close it."
+    if hit := m(r"(?:go to |switch to |open |show )?(?:the )?(?:tab (?:number )?(\w+)|(\w+) tab)(?: screen)?"):
+        if n := nth(hit[1] or hit[2]):
+            return "tabno", str(n)
+    if hit := m(r"(?:go to |switch to |open |show )?(?:the )?(\w+) (?:workspace|screen|desktop)"):
+        if (n := nth(hit[1])) and n < 9:
+            return "workspace", str(n)
+    if hit := m(r"(?:go to |switch to )?(?:the )?(next|previous|last) (?:workspace|screen|desktop)"):
+        return "niri", "focus-workspace-down" if hit[1].lower() == "next" else "focus-workspace-up"
+    if hit := m(r"(?:move|send|put|take) (?:this|the|it|that)(?: ?window| app)? (?:to|on|in) (?:the )?(?:(?:workspace|screen|desktop|tab) (?:number )?(\w+)|(\w+) (?:workspace|screen|desktop|tab))"):
+        if (n := nth(hit[1] or hit[2])) and n < 9:
+            return "niri", f"move-window-to-workspace {n}"
+    if m(r"(?:take (?:a )?)?screen ?shot (?:of )?(?:this|the|my)(?: current| active)? window"):
+        return "niri", "screenshot-window"
+    if hit := m(r"(?:turn |switch )(on|off) (?:the |my )?(blue ?tooth|wi-?\s?fi|wireless)|(?:turn |switch )(?:the |my )?(blue ?tooth|wi-?\s?fi|wireless) (on|off)|(disable|enable) (?:the |my )?(blue ?tooth|wi-?\s?fi|wireless)"):
+        on = (hit[1] or hit[4] or {"enable": "on", "disable": "off"}[(hit[5] or "enable").lower()]).lower()
+        return "radio", ("bluetooth " if "blue" in (hit[2] or hit[3] or hit[6]).lower() else "wifi ") + on
+    if m(r"what(?:'s| is)? (?:the )?time(?: is it)?(?: now)?|tell me the time|what time is it(?: now)?"):
+        return "fact", "time"
+    if m(r"what(?:'s| is)? (?:the |today'?s )?(?:date|day)(?: is it)?(?: today)?|what day is it(?: today)?"):
+        return "fact", "date"
+    if m(r"(?:what(?:'s| is) (?:the |my )?|how much |how is (?:the |my )?|check (?:the |my )?)battery(?: (?:level|percentage|status|life))?(?: (?:is )?(?:left|now|do i have|remaining))*"):
+        return "fact", "battery"
+    if m(r"(?:shut ?down|power off|turn off|switch off|restart|reboot|log ?out|sleep|suspend)(?: (?:of )?(?:the |my |this )?(?:laptop|computer|pc|system|machine))?"):
+        return "power", ""
+    if hit := m(r"(?:open|show|go to)(?: me)? (?:the |my )?(\w+) (?:folder|directory)|(?:open|show)(?: me)? (?:the |my )(downloads|documents|pictures|photos|videos)"):
+        if place := FOLDERS.get((hit[1] or hit[2]).lower()):
+            return "folder", place
+    if hit := m(r"(?:open |start |create )?(?:a )?new (?:chat|conversation)(?: (?:in|on|with) (?:the )?(\w[\w ]*?))?(?: app)?"):
+        return "newchat", hit[1] or "claude"
+    if hit := m(r"(?:set |start )?(?:a |an )?(?:timer|alarm)(?: for)? (\w+(?: \w+)??) (second|sec|minute|min|hour)s?(?: timer)?|(\w+) (second|sec|minute|min|hour)s? timer"):
+        if n := {"a": 1, "an": 1, "half an": .5}.get((hit[1] or hit[3]).lower()) or number(hit[1] or hit[3]):
+            return "timer", f"{int(n * SECONDS[(hit[2] or hit[4]).lower()])}\nTime is up"
+    if hit := m(r"remind me (?:in|after) (\w+(?: \w+)??) (second|sec|minute|min|hour)s? (?:to |about |that )?(.+)|remind me (?:to |about |that )?(.+) (?:in|after) (\w+(?: \w+)??) (second|sec|minute|min|hour)s?"):
+        if n := {"a": 1, "an": 1, "half an": .5}.get((hit[1] or hit[5]).lower()) or number(hit[1] or hit[5]):
+            return "timer", f"{int(n * SECONDS[(hit[2] or hit[6]).lower()])}\n{hit[3] or hit[4]}"
+    return None
+
+
+DOING = {"scrolling": "scroll", "refreshing": "refresh", "reloading": "reload", "clicking": "click", "pressing": "press", "skipping": "skip", "playing": "play", "checking": "check", "looking": "look",
+         "trying": "try", "searching": "search", "typing": "type", "going": "go", "opening": "open"}
+
+
+def again(text, last):
+    """"do it again", "repeat that three times": your last request, with what you added. last: that request, or None."""
+    hit = re.fullmatch(r"(?:(?:do|run|try|repeat|play|say|open|copy|paste)(?: (?:it|that|this|the same(?: thing)?|the last (?:one|task|command)))?(?: once)?(?: again| more| once more)|repeat(?: (?:it|that|this|the last (?:one|task)))?"
+                       r"|(?:do )?the same(?: thing)?(?: again)?|again|once more|one more time)(?:[, ]+(\w+ times|every .+|until .+|till .+))?", clean(text), re.I)
+    return text if not hit or not last else f"{clean(last)} {hit[1]}" if hit[1] else last
+
+
 def reflex(text):
     """One plain command as (kind, value), or None when it needs thinking."""
     t = clean(text)
@@ -210,9 +299,9 @@ def reflex(text):
         return re.fullmatch(pattern, t, re.I)
     if hit := m(r"(?:when|if|whenever) i say ['\"]?(.+?)['\"]?(?:, ?| )(?:then |you should |i mean |do |please )+(.+)|(?:when|if|whenever) i say ['\"]?([^,]+?)['\"]?, (.+)"):
         return "teach", clean(hit[1] or hit[3]) + "\n" + clean(hit[2] or hit[4])
-    if found := watch(t):
+    if found := watch(t) or daily(m):
         return found
-    if hit := m(r"(?:play|open|click(?: on)?|start|watch) (?:the )?(first|second|third|fourth|fifth|sixth|top|1st|2nd|3rd) (?:video|song|clip)"):
+    if hit := m(r"(?:play|open|click(?: on)?|start|watch) (?:the )?(first|second|third|fourth|fifth|sixth|top|1st|2nd|3rd) (?:video|song|clip|result|link|one)"):
         return "pick", str(ORDER[hit[1].lower()])
     if hit := m(r"(?:open|go to|switch to|show)(?: me)? (?:the |my )?(?:existing |already open |open(?:ed)? )?([\w .-]{2,30}?) tab(?: (?:in|on) (?:the |my )?(?:brave|browser|chrome))?"):
         if hit[1].lower() not in ("a", "new", "a new", "next", "the next", "previous", "last", "closed"):
@@ -272,6 +361,8 @@ def reflex(text):
         return "search", "google\n" + hit[1]
     if hit := m(r"(?:open|go to|visit|show me)(?: the)?(?: website| site| page)? ((?:https?://)?(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/\S*)?)"):
         return "url", hit[1] if "://" in hit[1] else "https://" + hit[1]
+    if (hit := m(r"(?:play|watch|put on) (?!the |a |an |it$|that$|this$)(.{3,80})")) and not re.search(r"\b(?:game|games|on spotify)\b", low):
+        return "watch", f"{hit[1]}\n1\n"
     if hit := m(r"(?:open|launch|start|run|show)(?: up)?(?: the| my)? ([\w .&+-]{2,40}?)(?: app| application| program)?"):
         return "app", hit[1]
     if hit := m(r"(?:type|enter) ['\"]?(.+?)['\"]? (?:in|into) (?:the )?(.+?)(?: field| box| bar)"):
@@ -364,10 +455,28 @@ def loop(text):
     forever = re.match(r"(?:loop|repeat|keep (?:on )?repeating)[: ]+(?:this[: ]+)?", t, re.I) or re.search(r"[, ]+(?:again and again|over and over(?: again)?|in a loop)$", t, re.I)
     if forever:
         t = t[:forever.start()] + t[forever.end():]
+    if going := re.match(r"(?:keep(?: on)?|continue) (\w+ing)\b", t, re.I):      # "keep scrolling down": until you say stop
+        if verb := DOING.get(going[1].lower()):
+            t, forever = verb + t[going.end():], forever or not plan["until"]
+            if reflexes(t) is None and not (plan["every"] or plan["times"] or plan["until"]):
+                return None
     t = re.sub(r"^(?:keep(?: on)?|continue)(?: trying to)? ", "keep ", t, flags=re.I)
     if not t or DONT.match(t) or not (plan["every"] or plan["times"] > 1 or plan["until"] or forever):
         return None
     return {"task": t, **plan}
+
+
+def fact(what):
+    if what == "time":
+        return f"It is {time.strftime('%-I:%M %p')}."
+    if what == "date":
+        return f"It is {time.strftime('%A, %-d %B %Y')}."
+    for cell in Path("/sys/class/power_supply").glob("BAT*"):
+        try:
+            return f"{(cell / 'capacity').read_text().strip()}%, {(cell / 'status').read_text().strip().lower()}."
+        except OSError:
+            pass
+    return "I can't read the battery."
 
 
 def best_app(want, apps):
@@ -391,7 +500,7 @@ def best_app(want, apps):
 
 # ------------------------------------------------------------------ where a request belongs
 HERE = re.compile(r"\b(?:this|these|here|current|selected|existing|already open|open(?:ed)? tab|play|watch|my (?:own )?screen|the screen|on screen|active window|in front)\b", re.I)
-STAY = re.compile(r"\b(?:open|go|switch|show|play|watch|launch|start|search|find|look|visit|focus|stay|workspace|desktop|new tab|close)\b", re.I)      # you want to be where it ends
+STAY = re.compile(r"\b(?:open|go|switch|show|play|watch|launch|start|search|find|look|visit|focus|stay|workspace|desktop|new tab|new chat|close)\b", re.I)      # you want to be where it ends
 BEHIND = re.compile(r"[, ]*\b(?:in|on) (?:the |a |an )?(?:background|(?:new|other|another|second|separate|different) (?:screen|window|workspace|desktop|desk|page))\b[, ]*", re.I)
 BROWSERS = ("brave", "firefox", "chrom", "zen", "vivaldi", "opera", "edge")
 
@@ -739,18 +848,12 @@ class Eyes:
     def there(self):
         return Path(self.command[0]).exists()
 
-    def read(self, png):
+    def read(self, png, zone=None):
         """[[text, x, y, width, height], ...] or [] when it cannot see."""
         if not self.there():
             return []
         with self.lock:
-            return self.read_one(png)
-
-    def differ(self, old, new, area):
-        """Is there something new in this part of the picture (more than a blinking cursor)? None: cannot say."""
-        with self.lock:
-            got = self.read_one(new, old=old, area=area)
-        return got > 150 if isinstance(got, int) else None
+            return self.read_one(png, **({"zone": zone} if zone else {}))
 
     def warm(self):
         """Loads the reader while you are still speaking."""
@@ -890,6 +993,7 @@ class Agent:
         self.eyes, self.read_all, self.panel, self.shot, self.away = eyes or Eyes(), False, (0, 0, 0, 0), None, False
         self.quick, self.calm, self.told = True, False, False           # quick: on your screen; calm: Enter in a search field sends nothing
         self.wrote = ""                               # the last thing it wrote: shown when it asks to send
+        self.clip, self.spots = None, {}              # the text it copied in this task; where the text boxes were
         self.before, self.hints = [], []              # what you asked just before; what you say while it works
 
     hold = threading.Event()                          # set while you are talking: nothing is pressed until you have finished
@@ -917,8 +1021,38 @@ class Agent:
         here = HOME / ".local/bin"
         if kind == "app":
             return self.open_app(value)
-        if kind == "sum":
+        if kind in ("sum", "sorry"):
             return value
+        if kind == "niri":
+            self.must("niri", "msg", "action", *value.split())
+            return "Done."
+        if kind == "tabno":
+            here = next((w for w in self.windows() if w.get("is_focused")), {})
+            if any(b in str(here.get("app_id")).lower() for b in BROWSERS):
+                return self.do("keys", f"ctrl+{min(9, int(value))}")
+            return self.do("workspace", value)
+        if kind == "radio":
+            what, on = value.split()
+            self.must("niri", "msg", "action", "spawn", "--", *(("bluetoothctl", "power", on) if what == "bluetooth" else ("nmcli", "radio", "wifi", on)))
+            return f"{'Bluetooth' if what == 'bluetooth' else 'Wi-Fi'} is {on}."
+        if kind == "fact":
+            return fact(value)
+        if kind == "power":
+            self.must("niri", "msg", "action", "spawn", "--", str(here / "s10-power"))
+            return "Here is the power menu. You choose."
+        if kind == "folder":
+            self.go_to(str(HOME / value))
+            return f"Opening {value if value != '.' else 'your home folder'}."
+        if kind == "timer":
+            seconds, words = value.split("\n", 1)
+            alarm = threading.Timer(int(seconds), lambda: tell(alarm=words))
+            alarm.daemon = True
+            alarm.start()
+            return f"I'll tell you at {time.strftime('%-I:%M %p', time.localtime(time.time() + int(seconds)))}."
+        if kind == "newchat":
+            self.hand.take()
+            self.bring(value)
+            return self.click("new chat")
         if kind == "read":
             return self.tell(value)
         if kind == "teach":
@@ -929,13 +1063,14 @@ class Agent:
             self.memory.remember(value)
             return "I'll remember that."
         if kind in ("volume", "brightness"):
-            if value in ("up", "down"):
-                self.must(str(here / ("s10-vol" if kind == "volume" else "s10-bright")), value, "10")
+            if value.startswith(("up", "down")):
+                way, _, much = value.partition(" ")
+                self.must(str(here / ("s10-vol" if kind == "volume" else "s10-bright")), way, much or "10")
             elif kind == "volume":
                 self.must("pactl", "set-sink-volume", "@DEFAULT_SINK@", value + "%")
             else:
                 self.must(str(here / "s10-bright"), "set", value)
-            return f"{kind.capitalize()} {value if value in ('up', 'down') else value + '%'}."
+            return f"{kind.capitalize()} {value.replace(' ', ' by ') if value.startswith(('up', 'down')) else value + '%'}."
         if kind == "search":
             site, words = value.split("\n", 1)
             self.go_to(SITES[site] + urllib.parse.quote_plus(words))
@@ -1004,7 +1139,7 @@ class Agent:
             got = self.view.service("terminal", **part)
             if got.get("error"):
                 raise Trouble(got["error"])
-            many = got.get("commands") or 0
+            self.clip, many = got.get("text"), got.get("commands") or 0
             return f"Copied {got['lines']} line{'s' * (got['lines'] != 1)}" + (f" of {many} command{'s' * (many != 1)}." if many else " from the terminal.")
         if source and not re.match(r"(?:this|here|the (?:page|screen|window)|page|screen)\b", source, re.I):
             self.bring(source)
@@ -1022,57 +1157,104 @@ class Agent:
             return "Copied the text of the page."
         raise Unsure
 
-    COMPOSER = re.compile(r"(?:reply(?: to \w+)?|how can i help.*|what(?:'s| is) on your mind.*|write (?:a |your )?(?:message|reply|prompt).*|type (?:a |your )?(?:message|here).*|type / .*"
+    COMPOSER = re.compile(r"[| ]*(?:reply(?: to \w+)?|how can i help.*|what(?:'s| is) on your mind.*|write (?:a |your )?(?:message|reply|prompt).*|type (?:a |your )?(?:message|here).*|type / .*"
                           r"|message(?: \w+)?|ask (?:anything|\w+).*|send a message.*|start typing.*|enter a prompt.*|describe .*|add a follow.?up.*)[ .…?|]*", re.I)
+    CHIP = re.compile(r"\bpasted\b|\b\d+ lines?\b|\.txt\b|\b\d+(?:\.\d+)? ?kb\b", re.I)      # long text becomes a little card in many chats
 
     def paste(self, target):
-        """Clicks in the box you write in, pastes, and looks whether it arrived."""
+        """Clicks in the box you write in, pastes, reads that box again, and tries other ways until the text is there."""
         name = target if re.fullmatch(r"(?:here|this|it)", target, re.I) else self.bring(target)
-        windows, here, elements, _ = self.look()
-        expect = {"window_id": here["id"]} if here else "none"
+        here = self.front()[1]
+        if not here:
+            raise Trouble(f"I see no window of {name}.")
+        expect, clip, elements = {"window_id": here["id"]}, self.clip, self.list(here["id"])
         fields = [e for e in elements if "editable" in e["states"] and e["box"]]
         talk = [e for e in fields if re.search(r"message|prompt|chat|reply|ask|write|type|compose|comment", e["name"], re.I)]
-        sure = next((e for e in fields if "focused" in e["states"]), None)
-        box = sure or max(talk or fields, key=lambda e: e["box"][1], default=None)      # the box you write in is the lowest one
-        if not box and self.eyes.there():             # many apps, Claude too, do not name it: read the grey words in it
-            self.view.say(f"Looking for the text box of {name}")
-            box = max((e for e in self.see() if self.COMPOSER.fullmatch(e["name"].strip())), key=lambda e: e["box"][1], default=None)
-        for turn in range(2):
+        ready = next((e for e in fields if "focused" in e["states"]), None)
+        box = ready or max(talk or fields, key=lambda e: e["box"][1], default=None) or self.composer(here, name)      # the box you write in is the lowest one
+
+        def click():
+            left, top, wide, high = box["box"]
+            self.view.hand(left + wide / 2, top + high / 2, wide, high)
+            self.view.tap()
+            self.press_seen(box)
+            self.view.clear()                         # my own pointer must not look like something new in the box
+            self.halt.wait(.12)
+
+        def through(tool, **values):
+            data = self.hand.call(tool, expect=expect, **values)[0]
+            why = str(data.get("error") or "")
+            if "app_denied" in why:
+                raise Trouble("I never paste into a terminal.")
+            return data
+        ways = [("keys", lambda: through("key", keys=["ctrl+v"])), ("insert", lambda: through("key", keys=["shift+Insert"])),
+                ("window", lambda: self.view.service("paste", window=here["id"]))]
+        if clip:
+            ways.insert(0, ("text", lambda: through("type_text", text=clip, via="paste", paste_keys="ctrl+v")))
+        before = None
+        for turn, (way, press) in enumerate(ways):
             self.check()
-            if box and (box is not sure or turn):
-                left, top, wide, high = box["box"]
-                self.view.hand(left + wide / 2, top + high / 2, wide, high)
-                self.view.tap()
-                self.press_seen(box)
-                self.halt.wait(.12)
-            before = self.picture()
-            data = self.hand.call("key", keys=["ctrl+v"], expect=expect)[0]
-            if "error" in data:
-                raise Trouble(f"I could not paste ({str(data['error'])[:80]}).")
-            for wait in (.25, .5, .9):
+            if box and (box is not ready or turn):
+                click()
+            before = before if turn and before is not None else self.around(box)
+            data = press()
+            read = (data.get("paste") or {}).get("read")
+            fresh = False
+            for wait in (.12, .25, .5, .8) if before is not None else ():
                 self.halt.wait(wait)
-                new = self.changed(before, box)
-                if new is None:                       # it cannot look: say so instead of claiming it
-                    return f"Pasted in {name}, but I can't check it. Not sent."
-                if new:
-                    return f"Pasted in {name}. Not sent."
-            if not box:
-                break
-        raise Trouble(f"It is copied, but {name} did not take it. Click in its text box and press Ctrl+V.")
+                if fresh := self.arrived(before, self.around(box), clip):
+                    break
+            print(time.strftime("%F %T"), f"paste {turn + 1}: way={way} observed={data.get('observed')} read={read} seen={fresh if before is not None else 'cannot look'} "
+                  f"error={str(data.get('error') or '')[:60]}", file=sys.stderr, flush=True)      # never the text itself
+            if fresh:
+                self.spots[here["id"]] = (self.size(here), box["box"])
+                return f"Pasted in {name[:1].upper()}{name[1:]}. Not sent."
+            if before is None and data.get("observed") == "sent" and read is not False:      # nothing to compare with: say so instead of claiming it
+                return f"Pasted in {name}, but I can't check it. Not sent."
+        self.spots.pop(here["id"], None)
+        raise Trouble(f"It is copied, but {name[:1].upper()}{name[1:]} did not take it. Click in its text box and press Ctrl+V.")
 
-    def picture(self):
-        shot, _, png = self.hand.call("screenshot", target="focused_output", max_width=960, format="png")
-        return (shot, png) if png else None
+    @staticmethod
+    def size(window):
+        return tuple((window.get("layout") or {}).get("window_size") or ())
 
-    def changed(self, before, box):
-        """Did something appear around this box since that picture? None: no way to tell."""
-        now = self.picture() if before and box and self.eyes.there() else None
-        if not now:
+    def composer(self, here, name):
+        """The box you write in, found by its grey words, because the app does not name it. The place of last time is looked at first: that takes no time."""
+        if not self.eyes.there():
             return None
-        (left, top), scale = self.origin(now[0]), now[0].get("scale") or 1
+        size, place = self.spots.get(here["id"], (None, None))
+        if place and size == self.size(here):
+            old = {"ref": None, "role": "seen", "name": "text box", "states": "", "box": place, "can": True}
+            if any(self.COMPOSER.fullmatch(t) for t in self.around(old) or ()):
+                return old
+        self.view.say(f"Looking for the text box of {name}")
+        left, middle, right = (0, .6, .5, .4), (.25, .6, .5, .4), (.5, .6, .5, .4)
+        column = ((here.get("layout") or {}).get("pos_in_scrolling_layout") or (1,))[0]
+        zones = [middle, left, right] if (size or (0,))[0] > 1200 else [left, right, middle] if column % 2 else [right, left, middle]
+        for zone in (*zones, (.25, .25, .5, .4), None):      # nearly always at the bottom; half a screen at a time, so that faint grey words stay sharp
+            found = [e for e in self.see(zone) if self.COMPOSER.fullmatch(e["name"].strip())]
+            if found:
+                return max(found, key=lambda e: e["box"][1])
+        return None
+
+    def around(self, box):
+        """The words in and right above this box now, or None when it cannot look."""
+        if not box or not box["box"] or not self.eyes.there():
+            return None
         x, y, w, h = box["box"]
-        area = [round((x - 60 - left) * scale), round((y - 220 - top) * scale), round((w + 460) * scale), round((h + 300) * scale)]
-        return self.eyes.differ(before[1], now[1], area)
+        left, top = max(0, x - 40), max(0, y - 230)
+        shot, _, png = self.hand.call("screenshot", target="region", region={"x": left, "y": top, "width": max(160, min(w + 520, 1920 - left)), "height": min(h + 250, 1080 - top)}, format="png")
+        return [line[0] for line in self.eyes.read(png)] if png else None
+
+    def arrived(self, before, now, clip):
+        """Is there something of the pasted text in the box? Words count, not pixels: a blinking cursor or a glow is nothing."""
+        if now is None:
+            return False
+        new, grey = [t for t in now if t not in before], [t for t in before if self.COMPOSER.fullmatch(t.strip())]
+        if grey and new and not any(self.COMPOSER.fullmatch(t.strip()) or self.memory.key(grey[-1]) in self.memory.key(t) for t in now):
+            return True                               # the grey words are gone and something else stands there
+        words = {w for w in re.findall(r"[a-z0-9]{3,}", (clip or "").lower()[-20000:] + (clip or "").lower()[:20000])}
+        return any(self.CHIP.search(t) or len(words & set(re.findall(r"[a-z0-9]{3,}", t.lower()))) >= min(2, max(1, len(words))) for t in new)
 
     def find(self, name, elements, fields=False):
         """The number of the one element that is called this, or Unsure."""
@@ -1172,6 +1354,8 @@ class Agent:
             if not here or not any(b in str(here.get("app_id")).lower() for b in BROWSERS):
                 raise Unsure
             found = self.videos(self.list(here["id"]), words)
+            if not found and turn > 2 and "youtube" not in str(here.get("title")).lower():
+                raise Unsure                          # not a page with videos: a result of another site
             if len(found) < n and turn > 1 and self.eyes.there():      # the page names nothing: read it. A title stands right above its "12K views"
                 seen = self.see()
                 rows = [e for e in seen if re.search(r"\bviews\b", e["name"], re.I)]
@@ -1270,14 +1454,14 @@ class Agent:
         ranked = sorted(range(len(texts)), key=lambda i: (-len(want & self.memory.words(texts[i])), i))
         return [texts[i] for i in sorted(ranked[:WORDS])]
 
-    def see(self):
-        """The text on the screen as things that can be clicked."""
+    def see(self, zone=None):
+        """The text on the screen as things that can be clicked. zone: only this part of it, as (left, top, width, height) from 0 to 1."""
         shot, _, png = self.hand.call("screenshot", target="focused_output", max_width=1920, format="png")
         if not png or not shot.get("screenshot_ref"):
             return []
         shot["taken"] = time.monotonic()
         (left, top), scale, found, (px, py, pw, ph) = self.origin(shot), shot.get("scale") or 1, [], self.panel
-        for text, x, y, w, h in self.eyes.read(png):
+        for text, x, y, w, h in self.eyes.read(png, zone):
             box = (round(left + x / scale), round(top + y / scale), round(w / scale), round(h / scale))
             cx, cy = box[0] + box[2] / 2, box[1] + box[3] / 2
             if cy > 44 and not (px <= cx <= px + pw and py <= cy <= py + ph):      # not the bar, not my own panel
@@ -1367,6 +1551,7 @@ class Agent:
             self.sh("niri", "msg", "action", *(("focus-window", "--id", str(home[0])) if home[0] else ("focus-workspace", str(home[2]))))
 
     def run_there(self, request):
+        self.clip = None
         request = self.memory.meant(" ".join(request.split()))
         plan = loop(request)
         return self.rounds(**plan) if plan else self.once(request)
@@ -1449,7 +1634,7 @@ class Agent:
         """"open the second result" sounds like an app but is not one: that needs thinking."""
         if kind == "app":
             return value.lower() in HOMES or bool(best_app(value, self.list_apps()))
-        return kind not in ("focus", "quit") or bool(self.window(value)) or kind == "focus" and bool(best_app(value, self.list_apps()))
+        return kind not in ("focus", "quit") or bool(self.window(value)) or kind == "focus" and (value.lower() in HOMES or bool(best_app(value, self.list_apps())))
 
     def window(self, name):
         for part in ("app_id", "title"):              # the app itself before a page that only mentions it
@@ -1829,6 +2014,10 @@ class Line:
     def tap(self):
         tell(tap=True)
 
+    def clear(self):
+        """Takes my pointer off the screen at once, before I look at it."""
+        tell(clear=True)
+
     def ghost(self, on):
         tell(ghost=on)
         time.sleep(.06)
@@ -1869,7 +2058,7 @@ class JobLine(Line):
 
     def hand(self, *_):
         pass
-    tap = ghost = hand
+    tap = ghost = clear = hand
 
     def question(self, text, choice):
         self.answer = slot = [threading.Event(), None]
@@ -2023,7 +2212,7 @@ class Borrowed(JobLine):
 
     def __init__(self, line, job):
         super().__init__()
-        self.job, self.hand, self.tap, self.ghost = job, line.hand, line.tap, line.ghost
+        self.job, self.hand, self.tap, self.ghost, self.clear = job, line.hand, line.tap, line.ghost, line.clear
 
 
 def log(why):
@@ -2093,8 +2282,8 @@ def serve():
             text = line.get()
             doing.set()
             tell(begin=text, left=line.qsize())
-            now = time.monotonic()
-            recent[:] = [(at, said) for at, said in recent if now - at < 180][-3:]
+            text, now = again(text, recent[-1][1] if recent else None), time.monotonic()
+            recent[:] = [(at, said) for at, said in recent if now - at < 600][-3:]
             agent.before = desk.before = [said for _, said in recent]
             try:
                 new(text)

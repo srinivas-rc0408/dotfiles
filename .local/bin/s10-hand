@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -396,6 +397,15 @@ class Pointer:
             self.last = time.monotonic()
             self.tick = self.win.add_tick_callback(self.frame)
 
+    def gone(self):
+        """Off the screen at once."""
+        if self.timer:
+            GLib.source_remove(self.timer)
+        if self.tick:
+            self.win.remove_tick_callback(self.tick)
+        self.timer, self.tick, self.goal, self.shown = 0, 0, 0., 0.
+        self.win.hide()
+
     def leave(self):
         self.timer, self.goal = 0, 0.
         if not self.tick:
@@ -713,8 +723,17 @@ def my_words():
 
 
 def clip(text):
-    subprocess.run(["wl-copy"], input=text, text=True, check=True, timeout=3)
-    return {"lines": len(text.splitlines())}
+    subprocess.run(["wl-copy", "--type", "text/plain;charset=utf-8"], input=text, text=True, check=True, timeout=3)
+    return {"lines": len(text.splitlines()), **({"text": text} if len(text.encode()) < 900_000 else {})}
+
+
+def press_paste(window):
+    """The last way to paste: Ctrl+V, and only Ctrl+V, into the window the brain has just clicked in. Never into a terminal."""
+    here = json.loads(subprocess.run(["niri", "msg", "-j", "focused-window"], capture_output=True, text=True, timeout=3).stdout or "null") or {}
+    if here.get("id") != window or re.search(r"ghostty|konsole|alacritty|kitty|foot|term", str(here.get("app_id")), re.I):
+        return {"error": "another window is in front"}
+    done = subprocess.run(["wtype", "-M", "ctrl", "-s", "20", "-k", "v", "-s", "20", "-m", "ctrl"], capture_output=True, timeout=3)
+    return {"observed": "sent"} if not done.returncode else {"error": "wtype failed"}
 
 
 PROMPT = re.compile(r"^\s*[❯➜λ]\s?(.*)$|^\S*[$#] (.*)$")
@@ -1370,7 +1389,7 @@ class Panel:
         """A short command that is complete as it stands: no need to wait whether more comes."""
         plain = brain.reflexes(text)
         return brain.Memory.key(text) in STOP | (YES | NO if self.answer else set()) or bool(plain) and all(
-            k in ("volume", "brightness", "mute", "media", "screenshot", "workspace", "fullscreen", "paste", "pick", "sum") or k == "watch" and v.split("\n")[1] != "0" for k, v in plain)
+            k in ("volume", "brightness", "mute", "media", "screenshot", "workspace", "fullscreen", "paste", "pick", "sum", "niri", "tabno", "radio", "fact", "sorry") or k == "watch" and v.split("\n")[1] != "0" for k, v in plain)
 
     def spoken(self, text):
         """A sentence of yours. While it works, it can be a stop, a correction, or the next task."""
@@ -1469,6 +1488,11 @@ class Panel:
                 self.face.feel("act")
         elif "hand" in message:
             self.pointer.go(*message["hand"])
+        elif "alarm" in message:
+            self.note(message["alarm"][:1].upper() + message["alarm"][1:], "Your timer", stay=True)
+            subprocess.Popen(["canberra-gtk-play", "-i", "alarm-clock-elapsed"], stderr=subprocess.DEVNULL) if shutil.which("canberra-gtk-play") else None
+        elif "clear" in message:
+            self.pointer.gone()
         elif "tap" in message:
             self.pointer.tap()
         elif "round" in message:
@@ -1496,7 +1520,7 @@ class Panel:
     # ---- what the brain may not do itself: it sits in the lock-box
     def serve(self, m):
         try:
-            got = terminal_text(**{k: m[k] for k in ("last", "lines", "whole") if k in m}) if m["service"] == "terminal" else clip(m["text"])
+            got = terminal_text(**{k: m[k] for k in ("last", "lines", "whole") if k in m}) if m["service"] == "terminal" else press_paste(m["window"]) if m["service"] == "paste" else clip(m["text"])
         except (OSError, ValueError, subprocess.SubprocessError) as why:
             got = {"error": f"The clipboard did not work ({type(why).__name__})."}
         GLib.idle_add(lambda: self.brain.order(served=got) and False)

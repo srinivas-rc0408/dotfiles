@@ -2,7 +2,7 @@
 """s10-hand-see — reads the text in a picture of the screen, on this laptop. Started by s10-hand-brain, inside its lock-box.
 
 stdin: {"png": base64} per line        stdout: {"lines": [[text, x, y, width, height], ...]} in pixels of the picture
-With "old" (an earlier picture) and "area" [x, y, width, height]: {"lines": how many pixels there have changed}.
+With "zone" [left, top, width, height] from 0 to 1 it reads only that part.
 Lines that look the same as last time are not read again, so the second look at a screen is several times faster.
 """
 import base64
@@ -63,15 +63,6 @@ def picture(data):
     return cv2.imdecode(np.frombuffer(base64.b64decode(data), np.uint8), cv2.IMREAD_COLOR)
 
 
-def changed(old, new, area):
-    """Pixels of this part that look different now."""
-    x, y, w, h = area
-    parts = [p[max(0, y):max(0, y + h), max(0, x):max(0, x + w)] for p in (old, new)]
-    if old.shape != new.shape or not parts[0].size:
-        return None
-    return int((cv2.absdiff(*parts).max(axis=2) > 24).sum())
-
-
 def main():
     reader = Reader()
     if sys.argv[1:] == ["--check"]:
@@ -86,8 +77,12 @@ def main():
             break
         try:
             asked = json.loads(line)
-            now = picture(asked["png"])
-            print(json.dumps({"lines": changed(picture(asked["old"]), now, asked["area"]) if "old" in asked else reader.read(now)}), flush=True)
+            now, left, top = picture(asked["png"]), 0, 0
+            if zone := asked.get("zone"):
+                high, wide = now.shape[:2]
+                left, top = int(zone[0] * wide), int(zone[1] * high)
+                now = now[top:top + int(zone[3] * high) + 1, left:left + int(zone[2] * wide) + 1].copy()
+            print(json.dumps({"lines": [[text, x + left, y + top, w, h] for text, x, y, w, h in reader.read(now)]}), flush=True)
         except Exception as why:  # noqa: BLE001 — one bad picture must not end the reading
             print(json.dumps({"lines": [], "error": type(why).__name__}), flush=True)
     return 0

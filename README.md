@@ -150,6 +150,8 @@ the screen, and `niri-computer-use` presses them. You see the hand go there firs
   Nothing is ever typed in a terminal: Ghostty hands over its text on one fixed shortcut (`write_screen_file` in its config).
 - **From another workspace**: it goes to the app, does it and brings you back. It looks whether pasted text arrived and says so if not.
   "Copy the output from terminal and ask claude to explain it" also presses Enter, because you asked it to.
+- **Every day**: "increase the volume", "go to tab 2", "scroll to the top", "play lofi beats", "turn off bluetooth", "how much battery is left", "open downloads folder",
+  "remind me in 10 minutes to drink water", "new chat in claude", "do it again", "repeat that three times", "keep scrolling down" (until you say stop).
 - **It keeps going**: "press refresh 3 times", "check my mail every 5 minutes until Asha answers", "keep looking for a phone under
   15000 until you find one", "next song again and again". "Stop" ends it; it also stops after 6 hours or three failures in a row.
 - **It asks** before it sends, deletes, buys or posts. It never types passwords or into terminals. `Win+Shift+Esc` stops it at once

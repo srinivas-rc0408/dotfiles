@@ -718,7 +718,7 @@ class HandTests(unittest.TestCase):
 
             def say(self, *_):
                 pass
-            hand = tap = ghost = round = say
+            hand = tap = ghost = round = clear = say
 
         class Hand:
             calls = []
@@ -733,7 +733,7 @@ class HandTests(unittest.TestCase):
                 if tool == "elements":
                     test.assertEqual(args["format"], "json")
                     return listing, "", None
-                return {"accepted": True}, "", None
+                return {"accepted": True, **({"observed": "sent"} if tool == "key" else {})}, "", None
 
         class Mind:
             can, name, prompts = (), "fake", []
@@ -869,26 +869,74 @@ class HandTests(unittest.TestCase):
         self.assertEqual(calls, [("focus", {"window_id": 1}), ("key", {"keys": ["ctrl+v"], "expect": {"window_id": 1}})])
         self.assertEqual(pressed, ["Message Claude"])
 
-    def paste_agent(self, *news):
-        """Claude names nothing to other programs: its box is found by its grey word. news: does something appear after each look?"""
-        agent, news = self.agent([], (), app="claude-desktop", title="Claude"), list(news)
+    def paste_agent(self, works, box="Reply"):
+        """Claude names nothing to other programs: its box is found by its grey word. works: the ways of pasting that this app reacts to."""
+        agent, state = self.agent([], (), app="claude-desktop", title="Claude"), {"text": [box]}
         agent.windows = lambda: [{"id": 7, "app_id": "com.mitchellh.ghostty", "title": "fish", "workspace_id": 1}, {"id": 1, "app_id": "claude-desktop", "title": "Claude", "workspace_id": 1}]
-        agent.eyes = type("Sees", (), {"there": lambda _: True, "differ": lambda *_: news.pop(0)})()
-        agent.see = lambda: [{"ref": None, "role": "seen", "name": n, "states": "", "box": (144, y, 60, 24), "can": True} for n, y in (("Reply", 300), ("Claude is AI and can make mistakes.", 626), ("Reply", 934))]
-        agent.picture = lambda: ({"scale": .5}, "png")
-        self.clicked = []
+        agent.eyes = type("Sees", (), {"there": lambda _: True, "read": lambda *_: [[t, 9, 9, 50, 20] for t in state["text"]]})()
+        agent.see = lambda zone=None: [{"ref": None, "role": "seen", "name": n, "states": "", "box": (144, y, 60, 24), "can": True} for n, y in ((box, 300), ("Claude is AI and can make mistakes.", 626), (box, 934))]
+        self.ways, self.clicked, call = [], [], agent.hand.call
+
+        def act(way):
+            self.ways.append(way)
+            if way in works:
+                state["text"] = ["  107 tests passed"]
+            return {"observed": "sent", "paste": {"read": way in works}}, "", None
+
+        def hand(tool, wait=0, **a):
+            if tool in ("key", "type_text"):
+                return act("text" if tool == "type_text" else a["keys"][0])
+            return ({}, "", "png") if tool == "screenshot" else call(tool, wait, **a)
+        agent.hand.call = hand
+        agent.view.service = lambda what, **more: act("window")[0] if what == "paste" else {"lines": 2, "commands": 1, "text": "107 tests passed\npushed to GitHub"}
         agent.press_seen = lambda e: self.clicked.append(e["box"][1]) or {}
         return agent
 
-    def test_paste_finds_the_box_and_looks_whether_it_arrived(self):
-        """It said "pasted" and nothing was there."""
-        agent = self.paste_agent(False, True)
-        self.assertEqual(agent.run("Paste the output from the terminal to Claude"), "Pasted in Claude. Not sent.")
-        self.assertEqual(self.clicked, [934])
-        agent = self.paste_agent(*[False] * 6)
-        with self.assertRaisesRegex(self.b.Trouble, "did not take it"):
-            agent.run("paste the output from the terminal to claude which is in the first tab")
-        self.assertEqual((self.clicked, agent.mind.prompts), ([934, 934], []))
+    def test_paste_goes_on_until_the_text_is_there(self):
+        """It said "pasted" and nothing was there. Twice."""
+        import contextlib
+        import io
+        with contextlib.redirect_stderr(io.StringIO()) as log:
+            agent = self.paste_agent(["text"])
+            self.assertEqual(agent.run("Paste the output from the terminal to Claude"), "Pasted in Claude. Not sent.")
+            self.assertEqual((self.clicked, self.ways), ([934], ["text"]))
+            agent = self.paste_agent(["window"])
+            self.assertEqual(agent.run("copy the output from the terminal and paste it in claude"), "Pasted in Claude. Not sent.")
+            self.assertEqual(self.ways, ["text", "ctrl+v", "shift+Insert", "window"])
+            agent = self.paste_agent([])
+            with self.assertRaisesRegex(self.b.Trouble, "did not take it"):
+                agent.run("paste the output from the terminal to claude which is in the first tab")
+            self.assertEqual(agent.mind.prompts, [])
+        self.assertIn("way=text", log.getvalue())
+        self.assertNotIn("tests passed", log.getvalue())       # the log never holds your text
+
+    def test_what_counts_as_arrived(self):
+        agent, clip = self.agent([]), "niri config valid\n107 tests passed"
+        for now, want in ((["Reply"], False), (["Reply", "|"], False), (["| Reply"], False), ([], False), (["107 tests passed"], True), (["PASTED", "Reply"], True), (None, False),
+                          (["Reply", "some video title"], False)):
+            self.assertEqual(agent.arrived(["Reply"], now, clip), want, now)
+        self.assertTrue(agent.arrived(["Reply"], ["ok 5"], "ok 5"))
+
+    def test_everyday_commands_need_no_ai(self):
+        for said, want in {
+            "Increase the volume": ("volume", "up 10"), "Decrease volume to 20": ("volume", "20"), "Full brightness": ("brightness", "100"), "Unmute it": ("mute", "0"),
+            "Scroll to the bottom": ("keys", "ctrl+End"), "Go to the first tab": ("tabno", "1"), "Go to tab two": ("tabno", "2"), "Go to the next workspace": ("niri", "focus-workspace-down"),
+            "Move this window to workspace 2": ("niri", "move-window-to-workspace 2"), "Turn off Bluetooth": ("radio", "bluetooth off"), "What time is it?": ("fact", "time"),
+            "How much battery is left?": ("fact", "battery"), "Open downloads folder": ("folder", "Downloads"), "Open a new chat in Claude": ("newchat", "Claude"),
+            "Remind me in 10 minutes to drink water": ("timer", "600\ndrink water"), "Play Believer by Imagine Dragons": ("watch", "Believer by Imagine Dragons\n1\n"),
+            "Skip this ad": ("click", "skip"), "Play some music": ("media", "play-pause"), "Shut down the laptop": ("power", ""), "Open the first result": ("pick", "1"),
+            "Next tab": ("keys", "ctrl+Tab"), "New tab": ("keys", "ctrl+t"), "Play the next song": ("media", "next"), "Go to the YouTube tab": ("tab", "youtube"),
+        }.items():
+            self.assertEqual(self.b.reflexes(said), [want], said)
+
+    def test_it_repeats(self):
+        again, loop = self.b.again, self.b.loop
+        self.assertEqual(again("Do it again.", "Refresh the page"), "Refresh the page")
+        self.assertEqual(loop(again("Repeat that three times", "refresh the page.")), {"task": "refresh the page", "every": 0, "times": 3, "until": ""})
+        self.assertEqual(loop("Keep scrolling down"), {"task": "scroll down", "every": 0, "times": 0, "until": ""})
+        self.assertEqual(again("play it", "x"), "play it")
+        self.assertEqual(again("open brave", "x"), "open brave")
+        self.assertEqual(again("do it again", None), "do it again")
 
     def test_every_way_to_say_it(self):
         for said, more in {"take the last two commands output in the terminal and put that in the claude which is in first tab": [], "from the terminal copy everything and paste to the claude": [],
@@ -1106,7 +1154,7 @@ class HandTests(unittest.TestCase):
         agent = self.agent([{"action": "click", "number": 2}, {"action": "done", "text": "ok"}], (), app="org.telegram.desktop")
         call, shot = agent.hand.call, {"screenshot_ref": "s1", "scale": .5, "width": 960, "height": 540, "output_origin": {"x": 0, "y": 0}}
         agent.hand.call = lambda tool, wait=0, **a: (agent.hand.calls.append((tool, a)) or (dict(shot), "", "png")) if tool == "screenshot" else call(tool, **a)
-        agent.eyes = type("Eyes", (), {"there": lambda _: True, "read": lambda _, png: [["cpu 4%", 300, 5, 40, 10], ["Tell me", 480, 40, 60, 20],
+        agent.eyes = type("Eyes", (), {"there": lambda _: True, "read": lambda _, png, zone=None: [["cpu 4%", 300, 5, 40, 10], ["Tell me", 480, 40, 60, 20],
                                                                                       ["Asha", 50, 200, 40, 20], ["Rahul K", 50, 240, 60, 20]]})()
         agent.panel = (676, 0, 568, 170)
         self.assertEqual([e["name"] for e in agent.look("open Rahul")[2]], ["Asha", "Rahul K"])      # not the bar, not its own panel
