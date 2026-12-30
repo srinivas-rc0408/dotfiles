@@ -712,6 +712,10 @@ class HandTests(unittest.TestCase):
             def ask(self, _text):
                 return ""
 
+            def service(self, what, **more):
+                test.served.append((what, more))
+                return {"lines": 42}
+
             def say(self, *_):
                 pass
             hand = tap = ghost = round = say
@@ -743,7 +747,7 @@ class HandTests(unittest.TestCase):
         View.asked, Hand.calls, Mind.prompts = [], [], []
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.ran = []
+        self.ran, self.served = [], []
         made = b.Agent(View(), Hand(), Mind(), b.Memory(Path(folder.name) / "memory.json"), run=lambda *a: test.ran.append(a) or True,
                        apps=lambda: [("brave-browser.desktop", "Brave Web Browser", "internet"), ("code-oss.desktop", "Code - OSS", ""), ("org.kde.kcalc.desktop", "KCalc", "math")])
         made.halt.wait = lambda *_: False
@@ -818,7 +822,8 @@ class HandTests(unittest.TestCase):
         old, b.tell = b.tell, lambda **m: said.append(m)
         self.addCleanup(setattr, b, "tell", old)
         self.addCleanup(setattr, b, "note", b.note)
-        b.note = lambda *_: None
+        self.addCleanup(setattr, b, "clock", b.clock)
+        b.note = b.clock = lambda *_: None
 
         class Fake:
             last, away, address = None, False, lambda _: ""
@@ -850,6 +855,61 @@ class HandTests(unittest.TestCase):
         jobs.set_away(True)
         until(lambda: any(m.get("state") == "done" for m in said))
         self.assertEqual([m["said"] for m in said if m.get("state") == "done"], ["Sent."])
+
+    def test_copy_from_the_terminal_and_paste(self):
+        """The request that went wrong: it copied out of Claude, because it cannot see into a terminal."""
+        agent = self.agent([], ('e1 entry "Search chats" [editable] ("activate") 10,60,200,30', 'e2 entry "Message Claude" [editable] ("activate") 600,900,700,60'),
+                           app="claude-desktop", title="Claude")
+        agent.windows = lambda: [{"id": 7, "app_id": "com.mitchellh.ghostty", "title": "claude"}, {"id": 1, "app_id": "claude-desktop", "title": "Claude"}]
+        pressed = []
+        agent.press_seen = lambda e: pressed.append(e["name"]) or {}
+        said = agent.run("Copy the output from terminal and paste it in Claude chat.")
+        self.assertEqual((said, self.served, agent.mind.prompts), ("Pasted in Claude. Not sent.", [("terminal", {"whole": False})], []))
+        calls = [c for c in agent.hand.calls if c[0] in ("focus", "key")]
+        self.assertEqual(calls, [("focus", {"window_id": 1}), ("key", {"keys": ["ctrl+v"], "expect": {"window_id": 1}})])
+        self.assertEqual(pressed, ["Message Claude"])
+
+    def test_the_last_output_of_a_terminal(self):
+        import re
+        source = (Path(__file__).resolve().parents[1] / ".local/bin/s10-hand").read_text()
+        part = {"re": re}
+        exec(source[source.index("PROMPT = re.compile"):source.index("def terminal_text")], part)
+        text = "\n~ took 5s\n❯ ls\na\nb\n\n~\n❯ make\nok 1\n\nok 2\n\n~/x took 2s\n❯ \n"
+        self.assertEqual(part["last_output"](text), "ok 1\n\nok 2")
+        self.assertEqual(part["last_output"]("no prompt\nhere\n"), "no prompt\nhere")
+        self.assertEqual(part["last_output"]("user@pc:~$ date\nMonday\n"), "Monday")
+
+    def test_buttons_by_name_need_no_ai(self):
+        rows = ('e1 button "Compose" ("click") 10,10,80,30', 'e2 button "Send" ("click") 10,50,80,30', 'e3 button "Send feedback" ("click") 10,90,80,30')
+        agent = self.agent([], rows)
+        self.assertEqual(agent.run("click on compose"), "Pressed Compose.")
+        self.assertEqual(agent.run("press the send button"), "Pressed Send.")
+        self.assertEqual((agent.view.asked, agent.mind.prompts), ([], []))      # you said the name of the button yourself
+        agent = self.agent([{"action": "ask", "text": "Which one?"}], ('e1 button "Reply" ("click") 1,1,9,9', 'e2 button "Reply" ("click") 1,50,9,9'))
+        with self.assertRaises(self.b.Unsure):
+            agent.find("reply", self.b.parse_elements({"elements": [self.row(x) for x in ('e1 button "Reply" ("click") 1,1,9,9', 'e2 button "Reply" ("click") 1,50,9,9')]}))
+
+    def test_what_is_worth_a_question(self):
+        for name in ("Send", "Pay now", "Delete chat", "Place your order", "Apply now", "Post", "Unsubscribe"):
+            self.assertTrue(self.b.RISKY.search(name), name)
+        for name in ("Format", "Find and replace", "Sort order", "View post", "Apply filters", "Reset filters"):
+            self.assertFalse(self.b.RISKY.search(name), name)
+
+    def test_no_allow_changes_only_this_program(self):
+        b = self.b
+        with tempfile.TemporaryDirectory() as home:
+            old = b.HOME, b.STORE
+            self.addCleanup(lambda: (setattr(b, "HOME", old[0]), setattr(b, "STORE", old[1])))
+            b.HOME, b.STORE = Path(home), Path(home) / "store"
+            yours = b.HOME / ".config/niri-computer-use/policy.toml"
+            yours.parent.mkdir(parents=True)
+            b.STORE.mkdir()
+            yours.write_text('confirm_lease = true\ndeny_input_app_ids = ["com.mitchellh.ghostty"]\n')
+            self.assertIsNone(b.screen_env())                # you did not ask for it: your file counts
+            (b.STORE / "no-allow").touch()
+            own = Path(b.screen_env()["XDG_CONFIG_HOME"]) / "niri-computer-use/policy.toml"
+            self.assertEqual(own.read_text(), 'confirm_lease = false\nnotify_on_lease = false\ndeny_input_app_ids = ["com.mitchellh.ghostty"]\n')
+            self.assertIn("confirm_lease = true", yours.read_text())
 
     def test_long_notifications_are_cut(self):
         import json

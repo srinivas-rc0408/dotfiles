@@ -12,6 +12,7 @@ presses. Your instructions, facts and examples are plain files in ~/.local/share
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -562,6 +563,67 @@ def my_words():
         return []
 
 
+def clip(text):
+    subprocess.run(["wl-copy"], input=text, text=True, check=True, timeout=3)
+    return {"lines": len(text.splitlines())}
+
+
+PROMPT = re.compile(r"^\s*[❯➜λ]\s?(.*)$|^\S*[$#] (.*)$")
+
+
+def last_output(text):
+    """The output of the last command in the text of a terminal, without the prompts around it. All of it when there is no prompt."""
+    lines = text.rstrip().splitlines()
+    marks = [(i, (hit[1] or hit[2] or "").strip()) for i, line in enumerate(lines) if (hit := PROMPT.match(line))]
+    asked = [i for i, command in marks if command]
+    if not asked:
+        return "\n".join(lines[-200:]).strip("\n")
+    first = asked[-1]
+    end = next((i for i, command in marks if i > first), len(lines))
+    out = lines[first + 1:end]
+    if end < len(lines) and out:                       # the line above a prompt belongs to it: "~ took 5s"
+        out = out[:-1]
+    return "\n".join(out).strip("\n") or lines[first]
+
+
+def terminal_text(whole=False):
+    """Copies the terminal's text. Ghostty writes its history to a file on one fixed shortcut (config: write_scrollback_file).
+    That shortcut is the only thing ever pressed in a terminal, and only by this function."""
+    ask = lambda *a: json.loads(subprocess.run(["niri", "msg", "-j", *a], capture_output=True, text=True, timeout=3).stdout or "null")      # noqa: E731
+    windows = [w for w in ask("windows") or [] if "ghostty" in str(w.get("app_id")).lower()]
+    if not windows:
+        return {"error": "No Ghostty terminal is open."}
+
+    def used(w):
+        t = w.get("focus_timestamp") or {}
+        return w.get("is_focused", False), t.get("secs", 0), t.get("nanos", 0)
+    window = max(windows, key=used)
+    subprocess.run(["niri", "msg", "action", "focus-window", "--id", str(window["id"])], capture_output=True, timeout=3)
+    for _ in range(25):
+        if (ask("focused-window") or {}).get("id") == window["id"]:
+            break
+        time.sleep(.02)
+    else:
+        return {"error": "The terminal did not come to the front."}
+    began = time.time()
+    try:
+        done = subprocess.run(["wtype", "-M", "ctrl", "-M", "shift", "-M", "alt", "-k", "F12", "-m", "alt", "-m", "shift", "-m", "ctrl"], capture_output=True, timeout=3)
+    except FileNotFoundError:
+        return {"error": "wtype is missing. Run: s10-hand-setup"}
+    if done.returncode:
+        return {"error": "The terminal could not be asked for its text."}
+    for _ in range(50):
+        time.sleep(.03)
+        name = subprocess.run(["wl-paste", "-n"], capture_output=True, text=True, timeout=2).stdout.strip()
+        path = Path(name) if name.startswith("/") and "\n" not in name else None
+        if path and path.is_file() and path.stat().st_uid == os.getuid() and path.stat().st_mtime > began - 2:
+            text = path.read_text(errors="replace")
+            path.unlink(missing_ok=True)                # your history does not stay in /tmp
+            text = text.strip("\n") if whole else last_output(text)
+            return clip(text) if text.strip() else {"error": "The terminal is empty."}
+    return {"error": "The terminal did not give its text. Open a new terminal window once, so that it reads its new settings."}
+
+
 # ------------------------------------------------------------------ the brain (its own process)
 class Brain:
     def __init__(self, on):
@@ -1016,6 +1078,8 @@ class Panel:
                     job.view.show_picture(message["peek"])
         elif "allow" in message:
             self.add_line("Click Allow on the notification: once, for this session")
+        elif "service" in message:
+            threading.Thread(target=self.serve, args=(message,), daemon=True).start()
         elif "say" in message:
             self.add_line(message["say"])
         elif "hand" in message:
@@ -1042,6 +1106,14 @@ class Panel:
             if self.state == "work":
                 self.finish("My brain stopped. Try again: it starts fresh.", False, False)
         return False
+
+    # ---- what the brain may not do itself: it sits in the lock-box
+    def serve(self, m):
+        try:
+            got = terminal_text(m.get("whole")) if m["service"] == "terminal" else clip(m["text"])
+        except (OSError, ValueError, subprocess.SubprocessError) as why:
+            got = {"error": f"The clipboard did not work ({type(why).__name__})."}
+        GLib.idle_add(lambda: self.brain.order(served=got) and False)
 
     # ---- the background
     def job(self, m):

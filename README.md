@@ -141,6 +141,9 @@ the screen, and `niri-computer-use` presses them. You see the hand go there firs
   Sign in once with gear, "Sign in to websites". Say "in the background" or "on my screen" to choose yourself.
 - **It sees**: buttons by the names the app gives them, and where an app gives none (Telegram, games, pictures) `s10-hand-see` reads
   the text on the screen. "What is on my screen?" or "summarise this page" answers in words.
+- **Plain steps need no AI** and take about a second: "copy the output from terminal and paste it in claude chat", "click compose",
+  "new tab", "go back", "type hello in the search box", "copy the link and paste it in telegram". It pastes, it does not send.
+  Nothing is ever typed in a terminal: Ghostty hands over its text on one fixed shortcut (`write_scrollback_file` in its config).
 - **It keeps going**: "press refresh 3 times", "check my mail every 5 minutes until Asha answers", "keep looking for a phone under
   15000 until you find one", "next song again and again". Win+H stops it; it also stops after 6 hours or three failures in a row.
 - **It asks** before it sends, deletes, buys or posts. It never types passwords or into terminals. `Win+Shift+Esc` stops it at once
@@ -149,6 +152,7 @@ the screen, and `niri-computer-use` presses them. You see the hand go there firs
   asks what you wanted instead. "Remember that ..." adds a fact; "when I say study mode, open code and set volume to 20" makes a command.
   Your standing instructions are behind the gear. All of it is in `~/.local/share/s10-hand`, as plain files.
 - What it did, step by step, is in `history.jsonl` there (the last 60 tasks).
+- `s10-hand-setup --allow off` drops the Allow click for this program only (`on` brings it back).
 - `s10-hand-setup` installs the speech model and lets every installed model do an exam; the best one is used.
   `s10-hand-setup --exam qwen3.5:4b` tries one more. Names it hears wrong go into `my-words.txt`, one per line.
 

@@ -54,7 +54,7 @@ import numpy as np  # noqa: E402
 import sherpa_onnx  # noqa: E402
 
 HERE = Path(sys.argv[1])                              # ~/.local/share/s10-hand/ear
-PAUSE, WAIT, LONGEST = .85, 7., 28.                   # seconds: silence that ends a sentence; patience for the first word; the most the model can take at once
+PAUSE, WAIT, LONGEST = .62, 7., 28.                   # seconds: silence that ends a sentence; patience for the first word; the most the model can take at once
 
 
 def say(**what):

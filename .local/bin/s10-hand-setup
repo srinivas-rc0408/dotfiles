@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # s10-hand-setup — installs what the hand (Win+H) needs, once. Safe to run again: it does only what is missing.
 #   s10-hand-setup             ears, eyes, the model, the background desk, a check
+#   s10-hand-setup --allow off no Allow click for Win+H (on: ask again). It still asks before it sends, pays or deletes
 #   s10-hand-setup --exam      let every installed Ollama model do the hand's exam, and use the best
 #   s10-hand-setup --exam X    try one more: X is a name for "ollama pull", for example qwen3.5:4b or hf.co/user/model
 # The internet is used here, for the downloads, and never by the hand itself.
@@ -70,6 +71,18 @@ ollama_home() {
   fi
 }
 
+if [ "${1:-}" = --allow ]; then
+  case "${2:-}" in
+    off) touch "$STORE/no-allow"; ok "Win+H starts without the Allow click. Other AI programs, like Claude Code, still ask." ;;
+    on)  rm -f "$STORE/no-allow"; ok "Win+H asks for Allow again" ;;
+    *)   die "say: s10-hand-setup --allow off   or   --allow on" ;;
+  esac
+  command -v wtype >/dev/null || sudo pacman -S --needed wtype      # to ask the terminal for its text
+  pkill -f "^/usr/bin/python3 .*/s10-hand( --warm)?$" 2>/dev/null || true
+  setsid -f /usr/bin/python3 "$BIN/s10-hand" --warm >/dev/null 2>&1
+  exit
+fi
+
 command -v ollama >/dev/null || die "Ollama is not installed:  sudo pacman -S ollama"
 if [ "${1:-}" = --exam ]; then
   [ -z "${2:-}" ] || ollama pull "$2"
@@ -81,7 +94,7 @@ fi
 
 say "1. What has to be there"
 [ -x "$BIN/niri-computer-use" ] || die "niri-computer-use is missing"
-for need in "uv uv" "parec libpulse" "curl curl"; do
+for need in "uv uv" "parec libpulse" "curl curl" "wtype wtype" "wl-copy wl-clipboard"; do
   command -v "${need% *}" >/dev/null || die "${need% *} is missing:  sudo pacman -S ${need#* }"
 done
 ok "everything"
