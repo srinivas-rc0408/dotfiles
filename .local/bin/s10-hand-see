@@ -7,6 +7,7 @@ Lines that look the same as last time are not read again, so the second look at 
 """
 import base64
 import json
+import os
 import select
 import sys
 from collections import OrderedDict
@@ -22,7 +23,8 @@ KEEP, SURE = 3000, .62
 class Reader:
     def __init__(self):
         self.engine = RapidOCR(params={"Global.use_cls": False, "Global.log_level": "critical", "Det.limit_type": "max", "Det.limit_side_len": 1280,
-                                       "Rec.rec_batch_num": 8})
+                                       "Rec.rec_batch_num": 8,
+                                       "EngineConfig.onnxruntime.intra_op_num_threads": max(2, min(4, len(os.sched_getaffinity(0))))})
         page = np.full((90, 420, 3), 255, np.uint8)
         cv2.putText(page, "Hello screen", (20, 60), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 0, 0), 3)
         self.engine(page)                              # it loads its second half at the first full read

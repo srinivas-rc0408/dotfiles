@@ -1040,6 +1040,30 @@ class HandTests(unittest.TestCase):
         for text in ("open the terminal", "Don't copy the terminal to Claude", "copy the command from claude to the terminal"):
             self.assertNotEqual([k for k, _ in self.b.reflexes(text) or []][:2], ["copy", "paste"], text)
 
+    def test_no_wrong_guesses(self):
+        """Found by reading 130 sentences aloud: these went to the wrong place."""
+        for said, want in {
+            "Search for Python tutorials and open the first one": [("search", "google\nPython tutorials"), ("pick", "1")], "Search my mail for the invoice": [("url", "https://mail.google.com/mail/u/0/#search/invoice")],
+            "Watch out": None, "Play it again": None, "Type my name in the first field": None, "Open YouTube in a new tab": [("url", "https://www.youtube.com")],
+            "Ask Claude to explain transformers": [("ask", "explain transformers")], "Ask Claude how to run this command": [("ask", "how to run this command")],
+            "Show me the weather": [("search", "google\nweather ")], "Put this window on the right": [("niri", "move-column-right")], "Mute the microphone": [("mic", "1")],
+            "Search lofi and play the first video": [("watch", "lofi\n1\n")],
+        }.items():
+            self.assertEqual(self.b.reflexes(said), want, said)
+        for said in ("open the terminal and run ls", "clear the terminal", "type rm in the terminal"):
+            self.assertEqual(self.b.reflexes(said)[0][0], "sorry", said)
+        kind, value = self.b.reflexes("Set an alarm for 7 am")[0]
+        self.assertTrue(kind == "timer" and 0 < int(value.split()[0]) <= 86400)
+
+    def test_any_words_in_any_order_are_safe(self):
+        import random
+        words = "open copy the terminal claude paste and then run command . , after finishes 5 % \" ( [ \\ * play search my mail 7 am tab ನಮಸ್ಕಾರ हाँ to in".split()
+        dice = random.Random(4)
+        for _ in range(1500):
+            text = " ".join(dice.choices(words, k=dice.randint(1, 25)))
+            for look in (self.b.reflexes, self.b.loop, self.b.begin, self.b.wanted):
+                look(text)
+
     def test_the_model_only_translates(self):
         """Other words for something it knows: one question, and the answer may not bring in anything you did not say."""
         agent = self.agent([{"command": "volume down"}])

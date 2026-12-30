@@ -210,7 +210,7 @@ def watch(t):
         if not rest:
             return ("tab", "youtube") if tab[1] or tab[2] else None
     hit = re.fullmatch(rf"(?:search(?: for)?|find|look up|look for|type) (.+?)(?: (?:on|in) (?:the |my )?(existing |open |current |same )?youtube( tab)?)?{THEN} (?:then )?(?:play|open|click(?: on)?|start|watch|put on) (?:on )?{NTH}", rest, re.I)
-    if hit and (tab or hit[4] or "youtube" in t.lower()) and not re.search(r" (?:on|in) (?:google|amazon|github|linkedin|wikipedia|maps|the web)$", hit[1], re.I):
+    if hit and (tab or "youtube" in t.lower() or re.search(r"\b(?:video|song|clip)$|\b(?:play|watch) \S+(?: \S+){0,2}$", rest, re.I)) and not re.search(r" (?:on|in) (?:google|amazon|github|linkedin|wikipedia|maps|the web)$", hit[1], re.I):
         there = tab and (tab[1] or tab[2]) or hit[2] or hit[3]
         return "watch", f"{hit[1]}\n{ORDER.get((hit[4] or 'first').lower(), 1)}\n{'tab' if there else ''}"
     if hit := re.fullmatch(r"(?:play|watch|put on) (.+?)(?: videos?| songs?)? (?:on|in|from) (?:the |my )?(existing |open |current )?youtube( tab)?", rest, re.I):
@@ -225,7 +225,8 @@ def watch(t):
 def handoff(t):
     """"when Claude finishes, download the files, run the command in the terminal and paste the output back and press enter" as ("handoff", its parts), or None.
     A longer request is one job with an order; it is never cut down to the one part that sounds familiar."""
-    if not re.search(r"\b(?:claude|cloud|clod|clauude)\b", t, re.I) or re.search(r"\b(?:don't|do not|never)\b", t, re.I):
+    if not re.search(r"\b(?:claude|cloud|clod|clauude)\b", t, re.I) or re.search(r"\b(?:don't|do not|never)\b", t, re.I) \
+            or re.match(rf"(?:please |can you |hey )*(?:ask|tell) {TARGET}", t, re.I):
         return None
     run = re.search(r"\b(?:run|execute|do)\b[^.]*\b(?:commands?|code|script|what (?:claude|cloud) (?:says?|said|gives?|gave|wrote))\b|\bcommands?\b[^.]*\b(?:in|into|to|on) (?:the |my )?(?:terminal|console|shell)\b"
                     r"|\b(?:claude|cloud|clod)(?:'s)? (?:commands?|script)\b[^.]*\b(?:run|execute)|\b(?:run|execute)\b[^.]*\b(?:claude|cloud|clod)(?:'s)? (?:commands?|script)\b", t, re.I)
@@ -267,6 +268,40 @@ def nth(word):
 
 def daily(m):
     """The small things of every day, said in any of the usual ways."""
+    if hit := m(rf"(?:(?:open|go to) (?:the )?{TARGET}(?: chat| app)?(?:,| and| then)+ (?:ask|tell) (?:it|him|{TARGET})|(?:ask|tell) (?:it|{TARGET})(?: chat| app)?)(?: to| that| about)? (.{{3,}})"):
+        return "ask", hit[1]
+    if hit := m(r"(?:search|look|check)(?: in| through)? (?:my |the )?(?:mails?|emails?|gmail|inbox) for (?:the |a )?(.+)|(?:search|look|find) (?:for )?(?:the |a )?(.+) in (?:my |the )?(?:mails?|emails?|gmail|inbox)"):
+        return "url", "https://mail.google.com/mail/u/0/#search/" + urllib.parse.quote(hit[1] or hit[2])
+    if hit := m(r"open (?:the )?(\w[\w .]*?) in (?:a |the )?new tab"):
+        if site := HOMES.get(hit[1].lower()) or (hit[1] if "." in hit[1] else None):
+            return "url", "https://" + site
+    if hit := m(r"(?:what(?:'s| is) |show(?: me)? |check |how is )?(?:the )?weather(?: like)?(?: (?:in|at|for) (.+?))?(?: (today|tomorrow|now))?"):
+        return "search", "google\nweather " + " ".join(filter(None, (hit[1], hit[2])))
+    if m(r"(?:make|increase) (?:the )?(?:text|font|page|letters)(?: size)?(?: bigger| larger)?|zoom in(?: a (?:bit|little))?"):
+        return "keys", "ctrl+plus"
+    if m(r"(?:make|decrease|reduce) (?:the )?(?:text|font|page|letters)(?: size)?(?: smaller)?|zoom out(?: a (?:bit|little))?"):
+        return "keys", "ctrl+minus"
+    if hit := m(r"(next|previous|last) (page|slide)"):
+        ahead = hit[1].lower() == "next"
+        return "keys", ("Page_Down" if ahead else "Page_Up") if hit[2].lower() == "page" else "Right" if ahead else "Left"
+    if hit := m(r"(?:move|put|shift) (?:this|the|it)(?: ?window)? (?:to|on) (?:the )?(left|right)(?: side)?"):
+        return "niri", f"move-column-{hit[1].lower()}"
+    if hit := m(r"make (?:this|the|it)(?: ?window)? (smaller|narrower|bigger|wider)"):
+        return "niri", "set-column-width " + ("+10%" if hit[1].lower() in ("bigger", "wider") else "-10%")
+    if m(r"(?:switch|change|other|next|previous|last) windows?|go to (?:the )?(?:other|previous|last) window"):
+        return "niri", "focus-window-previous"
+    if hit := m(r"(mute|unmute|turn off|turn on) (?:the |my )?(?:mic|microphone)"):
+        return "mic", "1" if hit[1].lower() in ("mute", "turn off") else "0"
+    if m(r"what do you (?:remember|know)(?: about me)?|what did i tell you(?: to remember)?"):
+        return "fact", "memory"
+    if hit := m(r"(?:take a note|make a note|note down|write down)(?: that| saying)?[: ]+(.+)"):
+        return "remember", hit[1]
+    if m(r"(?:clear|clean) (?:the |my )?terminal|(?:open (?:the |a )?terminal(?:,| and| then)+ )?(?:type|run|execute|write) (?!.*\bclaude\b).+ in (?:the |my )?terminal|open (?:the |a )?(?:new )?terminal(?:,| and| then)+ (?:run|type|execute) .+"):
+        return "sorry", "I don't turn speech into terminal commands: one misheard letter can delete files. Ask Claude for the command, then say: run Claude's command."
+    if hit := m(r"(?:set |start )?(?:an? |the )?(?:alarm|timer)(?: for| at)? (\d{1,2})(?:[:. ](\d{2}))? ?([ap])\.? ?m\.?|(?:wake me|remind me) (?:up )?at (\d{1,2})(?:[:. ](\d{2}))? ?([ap])\.? ?m\.?(?: (?:to|that|about) (.+))?"):
+        hour, minute, half = int(hit[1] or hit[4]) % 12 + 12 * ((hit[3] or hit[6]).lower() == "p"), int(hit[2] or hit[5] or 0), time.localtime()
+        away = ((hour - half.tm_hour) * 60 + minute - half.tm_min) * 60 - half.tm_sec
+        return "timer", f"{away if away > 0 else away + 86400}\n{hit[7] or 'Time is up'}"
     thing, by = r"(?:the |my )?(volume|sound|brightness)(?: level)?", r"(?: (by|to) ([\w-]+(?: \w+)??)(?: ?%| per ?cent)?)?(?: a (little|bit|lot))?"
     for way, words in (("up", MORE), ("down", LESS)):
         if hit := m(rf"{words} {thing}{by}"):
@@ -415,13 +450,13 @@ def reflex(text):
         return "search", "google\n" + hit[1]
     if hit := m(r"(?:open|go to|visit|show me)(?: the)?(?: website| site| page)? ((?:https?://)?(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/\S*)?)"):
         return "url", hit[1] if "://" in hit[1] else "https://" + hit[1]
-    if (hit := m(r"(?:play|watch|put on) (?!the |a |an |it$|that$|this$)(.{3,80})")) and not re.search(r"\b(?:game|games|on spotify)\b", low):
+    if (hit := m(r"(?:play|watch|put on) (?!the |a |an |it\b|that\b|this\b|out\b|with\b|for\b|again\b)(.{3,80})")) and not re.search(r"\b(?:game|games|on spotify)\b", low):
         return "watch", f"{hit[1]}\n1\n"
     if hit := m(r"(?:open|launch|start|run|show)(?: up)?(?: the| my)? ([\w .&+-]{2,40}?)(?: app| application| program)?"):
         return "app", hit[1]
-    if hit := m(r"(?:type|enter) ['\"]?(.+?)['\"]? (?:in|into) (?:the )?(.+?)(?: field| box| bar)"):
+    if hit := m(r"(?:type|enter) (?!my |the same|his |her |their )['\"]?(.+?)['\"]? (?:in|into) (?:the )?(.+?)(?: field| box| bar)"):
         return "fill", hit[1] + "\n" + hit[2]
-    if hit := m(r"type (.+?)( and (?:press|hit) enter)?"):
+    if (hit := m(r"type (.+?)( and (?:press|hit) enter)?")) and not re.search(r"\bin(?:to)? the .*\b(?:field|box|bar)$", low):
         return "type", hit[1] + ("\n" if hit[2] else "")
     if hit := m(r"(?:press|hit) ((?:(?:ctrl|control|alt|shift)[ +]+)*(?:[a-z0-9]|f\d\d?|enter|escape|esc|tab|space|backspace|page up|page down|home|end|up|down|left|right))"):
         keys = hit[1].lower().replace("control", "ctrl").replace("page up", "Page_Up").replace("page down", "Page_Down")
@@ -537,7 +572,7 @@ def fact(what):
 
 def best_app(want, apps):
     """apps: [(id, name, keywords)]. The one that is clearly meant, or None."""
-    key = re.sub(r"[^a-z0-9]+", " ", want.lower()).strip()
+    key = re.sub(r"^(?:a |an |the |my )?(?:new |another )?", "", re.sub(r"[^a-z0-9]+", " ", want.lower()).strip())
     aka = {"browser": "brave", "chrome": "google chrome", "files": "dolphin", "file manager": "dolphin", "vs code": "visual studio code",
            "vscode": "visual studio code", "code": "visual studio code", "terminal": "ghostty", "cloud": "claude", "clod": "claude", "calc": "kcalc", "calculator": "kcalc",
            "text editor": "kate", "editor": "kate", "notes": "obsidian", "settings": "system settings", "whatsapp": "whatsapp"}
@@ -1112,7 +1147,21 @@ class Agent:
             self.must("niri", "msg", "action", "spawn", "--", *(("bluetoothctl", "power", on) if what == "bluetooth" else ("nmcli", "radio", "wifi", on)))
             return f"{'Bluetooth' if what == 'bluetooth' else 'Wi-Fi'} is {on}."
         if kind == "fact":
+            if value == "memory":
+                facts = self.memory.data["facts"]
+                return "You told me: " + ". ".join(facts[-12:]) + "." if facts else "Nothing yet. Say: remember that ..."
             return fact(value)
+        if kind == "mic":
+            self.must("pactl", "set-source-mute", "@DEFAULT_SOURCE@", value)
+            return "The microphone is off for all programs." if value == "1" else "The microphone is on."
+        if kind == "ask":
+            self.hand.take()
+            self.clip = value[:1].upper() + value[1:]
+            said = self.paste("claude")
+            here = self.front()[1]
+            self.halt.wait(.2)
+            self.hand.call("key", keys=["Return"], expect={"window_id": here["id"]} if here else "none")
+            return "Asked Claude." if "can't check" not in said else "Asked Claude, but I can't check it."
         if kind == "power":
             self.must("niri", "msg", "action", "spawn", "--", str(here / "s10-power"))
             return "Here is the power menu. You choose."
@@ -1383,7 +1432,7 @@ class Agent:
 
     def finished(self):
         """The line under Claude's answer, once it is there and the text has stood still. It is only there when Claude has finished."""
-        zones, still, last, looked = [(0, .3, .5, .7), (.5, .3, .5, .7), (.25, .3, .5, .7)], 0, None, 0
+        zones, still, last, looked = [(0, .4, .5, .5), (.5, .4, .5, .5), (.25, .4, .5, .5)], 0, None, 0
         self.view.say("Waiting for Claude to finish")
         while True:
             self.check()
@@ -1406,12 +1455,12 @@ class Agent:
                     break
             text = [e["name"] for e in seen if e["box"][1] < foot["box"][1]] if foot else None
             still = still + 1 if foot and text == last else 0
-            if still >= 2:
+            if still:                                 # seen twice, two seconds apart, and nothing moved
                 return foot
             last, looked = text, looked + (not foot)
-            if looked == 400:
+            if looked == 700:
                 raise Trouble("I waited a long time and did not see Claude finish. Scroll to the end of its answer and ask again.")
-            self.halt.wait(1.2)
+            self.halt.wait(1.8 if foot or looked < 30 else 3.5)      # a long wait must not heat your laptop
 
     def answer_text(self, foot):
         """All of Claude's last answer, exactly, through its own copy button. Reading a command from a picture could change a letter in it."""
