@@ -703,7 +703,7 @@ class HandTests(unittest.TestCase):
 
             def say(self, *_):
                 pass
-            hand = tap = ghost = say
+            hand = tap = ghost = round = say
 
         class Hand:
             calls = []
@@ -733,6 +733,7 @@ class HandTests(unittest.TestCase):
         made = b.Agent(View(), Hand(), Mind(), b.Memory(Path(folder.name) / "memory.json"), run=lambda *a: test.ran.append(a) or True,
                        apps=lambda: [("brave-browser.desktop", "Brave Web Browser", "internet"), ("code-oss.desktop", "Code - OSS", ""), ("org.kde.kcalc.desktop", "KCalc", "math")])
         made.halt.wait = lambda *_: False
+        made.eyes = type("Blind", (), {"there": lambda _: False})()
         made.memory.wishes = lambda: ""
         made.windows = lambda: []
         return made
@@ -790,6 +791,51 @@ class HandTests(unittest.TestCase):
         move = {"action": "click", "role": "button", "name": "Gone"}
         self.assertEqual(agent.again(move, ""), ("click", "not there"))
 
+    def test_it_counts_itself(self):
+        self.assertEqual([self.b.sums(t) for t in ("what is 48 times 12", "15 percent of 240", "9 x 9", "2026-12-30", "what is this", "1/0", "9**9")],
+                         ["48 × 12 = 576", "15% of 240 = 36", "9 × 9 = 81", None, None, None, None])
+
+    def test_loops_are_understood(self):
+        want = {"check my mail every 5 minutes until Asha answers": ("check my mail", 300, 0, "Asha answers"), "press refresh 3 times": ("press refresh", 0, 3, ""),
+                "skip the song again and again": ("skip the song", 0, 0, ""), "reload the page every 1 second": ("reload the page", 5, 0, "")}
+        for text, (task, every, times, until) in want.items():
+            self.assertEqual(self.b.loop(text), {"task": task, "every": every, "times": times, "until": until}, text)
+        for text in ("open brave", "set volume to 40", "when I say x, press refresh 3 times", "remember that I run every day", "type it three times"):
+            self.assertIsNone(self.b.loop(text), text)
+
+    def test_loops_end(self):
+        agent = self.agent([])
+        self.assertEqual(agent.run("volume 40 3 times"), "Done 3 times.")
+        self.assertEqual(len(self.ran), 3)
+        said = [False, False, True]                        # true in the third round
+        agent = self.agent([])
+        agent.true_now = lambda what: said.pop(0)
+        self.assertEqual(agent.run("next song every 5 seconds until the song is Kesariya"), "The song is Kesariya: yes, after 3 rounds.")
+        agent = self.agent([])
+        agent.sh = lambda *_: False
+        with self.assertRaises(self.b.Trouble):            # it does not run into the wall for hours
+            agent.run("next song again and again")
+
+    def test_it_reads_what_an_app_does_not_name(self):
+        b = self.b
+        agent = self.agent([{"action": "click", "number": 2}, {"action": "done", "text": "ok"}], (), app="org.telegram.desktop")
+        call, shot = agent.hand.call, {"screenshot_ref": "s1", "scale": .5, "width": 960, "height": 540, "output_origin": {"x": 0, "y": 0}}
+        agent.hand.call = lambda tool, wait=0, **a: (agent.hand.calls.append((tool, a)) or (dict(shot), "", "png")) if tool == "screenshot" else call(tool, **a)
+        agent.eyes = type("Eyes", (), {"there": lambda _: True, "read": lambda _, png: [["cpu 4%", 300, 5, 40, 10], ["Tell me", 480, 40, 60, 20],
+                                                                                      ["Asha", 50, 200, 40, 20], ["Rahul K", 50, 240, 60, 20]]})()
+        agent.panel = (676, 0, 568, 170)
+        self.assertEqual([e["name"] for e in agent.look("open Rahul")[2]], ["Asha", "Rahul K"])      # not the bar, not its own panel
+        agent.run("open the chat with Rahul")
+        self.assertEqual([c[1] for c in agent.hand.calls if c[0] == "click"], [{"screenshot_ref": "s1", "x": 80, "y": 250}])
+        self.assertEqual(b.Agent.describe([], None, []).count("ELEMENTS"), 1)
+
+    def test_typed_text_finds_its_field(self):
+        fields = [{"name": "Inbox", "states": ""}, {"name": "Search mail", "states": "editable"}, {"name": "Body", "states": "editable"}]
+        fix = self.b.Agent.straighten
+        self.assertEqual(fix({"action": "type", "text": "bank"}, fields)["number"], 2)
+        fields[2]["states"] = "editable,focused"
+        self.assertEqual(fix({"action": "type", "text": "bank"}, fields)["action"], "type")
+
     def test_your_own_commands(self):
         agent = self.agent([])
         self.assertIn("now means", agent.run("When I say study mode, open code and set volume to 20"))
@@ -838,7 +884,7 @@ class HandTests(unittest.TestCase):
         self.assertLess(self.b.exam(Lazy())[0], 6)
         for goal, _done, (_w, _h, elements, texts), good in self.b.EXAM:      # every right answer exists on its screen
             for action, word in good:
-                if action in ("click", "write") and word not in ("usb", "srinivas", "s@example.com"):
+                if action in ("click", "write") and word not in ("usb", "srinivas", "s@example.com", "15000"):
                     self.assertTrue(any(word in e["name"].lower() for e in elements), goal)
 
     def test_the_lock_box(self):

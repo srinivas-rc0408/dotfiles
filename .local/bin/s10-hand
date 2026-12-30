@@ -64,6 +64,10 @@ CSS = b"""
 .hand textview, .hand textview text { background-color: transparent; color: #ececf0; caret-color: #ffffff; font: 500 13px "Inter", sans-serif; }
 .hand .paper { background-color: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.10); border-radius: 14px; padding: 10px 12px; }
 .hand button.live { background-color: rgba(255,255,255,.26); box-shadow: 0 0 0 2px rgba(255,255,255,.75); }
+.hand button.chip { background-color: rgba(255,255,255,.055); padding: 6px 12px; border-radius: 99px; }
+.hand button.chip label { font-weight: 500; color: #b9b9c4; }
+.hand button.chip:hover { background-color: rgba(255,255,255,.14); }
+.hand button.chip:hover label { color: #ffffff; }
 .hand button.hear { min-width: 40px; min-height: 40px; padding: 0; border-radius: 20px; }
 """
 
@@ -160,6 +164,40 @@ class Face(kit.Canvas):
             cr.restore()
 
 
+class Wave(kit.Canvas):
+    """Your voice as it comes in: the newest sound on the right, rounded bars that breathe while it is quiet."""
+    fps, BARS, STEP = 60, 26, 5
+
+    def __init__(self):
+        super().__init__(self.BARS * self.STEP, 34)
+        self.bars, self.aim, self.t, self.slide = [0.] * (self.BARS + 1), 0., 0., 0.
+        self.set_valign(Gtk.Align.CENTER)
+
+    def hear(self, level):
+        self.aim = level
+
+    def step(self, dt):
+        self.t += dt
+        self.slide += dt * 17
+        self.bars[-1] = follow(self.bars[-1], self.aim, dt, 24)
+        while self.slide >= 1:
+            self.slide -= 1
+            self.bars = self.bars[1:] + [self.bars[-1]]
+        return True
+
+    def paint(self, cr):
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.set_line_width(2.6)
+        for i, level in enumerate(self.bars):
+            x = (i - self.slide) * self.STEP + 2
+            rest = 1.4 + .8 * math.sin(self.t * 3.2 + i * .55)
+            high = rest + 13 * min(1., level) ** .8
+            cr.move_to(x, 17 - high)
+            cr.line_to(x, 17 + high)
+            cr.set_source_rgba(1, 1, 1, min(1., max(0., i / 9)) * (.35 + .6 * min(1., level * 2.2)))
+            cr.stroke()
+
+
 # ------------------------------------------------------------------ the hand on the screen
 class Pointer:
     """Glides to what it is going to press, so you always see it before it happens. Clicks go through it."""
@@ -170,6 +208,7 @@ class Pointer:
         Layer.set_exclusive_zone(self.win, -1)
         Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.NONE)
         self.x = self.y = self.gx = self.gy = self.vx = self.vy = None
+        self.box, self.frame_in = (0., 0.), 0.
         self.shown, self.goal, self.press, self.tick, self.last, self.timer = 0., 0., 9., 0, 0., 0
         self.win.connect("draw", lambda _w, cr: self.paint(cr))
         self.win.connect("size-allocate", lambda *_: self.through())
@@ -178,7 +217,10 @@ class Pointer:
         if self.win.get_window():
             self.win.get_window().input_shape_combine_region(cairo.Region(), 0, 0)
 
-    def go(self, x, y):
+    def go(self, x, y, w=0, h=0):
+        if self.x is not None:
+            self.dirty()
+        self.box, self.frame_in = (min(w, 900.), min(h, 400.)), 0.
         if self.x is None or not self.goal:
             screen = Gdk.Display.get_default().get_monitor(0).get_geometry()
             self.x, self.y, self.vx, self.vy = screen.width / 2, 120., 0., 0.       # it comes out of the panel
@@ -214,23 +256,27 @@ class Pointer:
         self.dirty()
         for _ in range(4):                             # a spring that arrives without swinging
             h = dt / 4
-            self.vx += ((self.gx - self.x) * 170 - self.vx * 25) * h
-            self.vy += ((self.gy - self.y) * 170 - self.vy * 25) * h
+            self.vx += ((self.gx - self.x) * 460 - self.vx * 42) * h
+            self.vy += ((self.gy - self.y) * 460 - self.vy * 42) * h
             self.x, self.y = self.x + self.vx * h, self.y + self.vy * h
         self.shown = follow(self.shown, self.goal, dt, 12)
         self.press += dt
+        self.frame_in = follow(self.frame_in, 1., dt, 13)
         self.dirty()
         if self.shown == 0 and not self.goal:
             self.win.hide()
             self.tick = 0
             return False
-        if self.shown == 1 and self.goal and self.press > .7 and math.hypot(self.gx - self.x, self.gy - self.y) < .3 and abs(self.vx) + abs(self.vy) < 2:
+        if self.shown == 1 and self.frame_in == 1 and self.goal and self.press > .7 and math.hypot(self.gx - self.x, self.gy - self.y) < .3 and abs(self.vx) + abs(self.vy) < 2:
             self.tick = 0                              # arrived: nothing is drawn until it moves again
             return False
         return True
 
     def dirty(self):
         self.win.queue_draw_area(int(self.x) - 60, int(self.y) - 60, 120, 120)
+        if self.gx is not None and self.box[0]:
+            w, h = self.box
+            self.win.queue_draw_area(int(self.gx - w / 2) - 24, int(self.gy - h / 2) - 24, int(w) + 48, int(h) + 48)
 
     def paint(self, cr):
         cr.set_operator(cairo.OPERATOR_SOURCE)
@@ -239,6 +285,20 @@ class Pointer:
         cr.set_operator(cairo.OPERATOR_OVER)
         if self.x is None or not self.shown:
             return
+        w, h = self.box
+        if w and h:                                    # a frame closes around the thing it is about to press
+            gap = 5 + 14 * (1 - self.frame_in)
+            left, top, right, low, r = self.gx - w / 2 - gap, self.gy - h / 2 - gap, self.gx + w / 2 + gap, self.gy + h / 2 + gap, min(12., h / 2 + gap)
+            cr.new_path()
+            for x, y, turn in ((right - r, top + r, -.5), (right - r, low - r, 0), (left + r, low - r, .5), (left + r, top + r, 1)):
+                cr.arc(x, y, r, turn * math.pi, (turn + .5) * math.pi)
+            cr.close_path()
+            cr.set_line_width(5)
+            cr.set_source_rgba(.05, .05, .07, .62 * self.frame_in * self.shown)
+            cr.stroke_preserve()
+            cr.set_line_width(2)
+            cr.set_source_rgba(1, 1, 1, .92 * self.frame_in * self.shown)
+            cr.stroke()
         cr.translate(self.x, self.y)
         t = self.press / .6
         if t < 1:                                      # the press: a ring that opens
@@ -373,6 +433,7 @@ class Panel:
         self.app, self.stage = app, SimpleNamespace(app=app)
         self.goal, self.tick, self.last, self.state, self.timer, self.answer = 0., 0, 0., "idle", 0, False
         self.model, self.memory, self.goal_said, self.lesson = None, brain.Memory(), "", ""
+        self.choice, self.task = False, ""
         self.win = kit.Stage.layer(self.stage, Layer.Edge.TOP)
         Layer.set_namespace(self.win, "s10-hand")
         self.win.set_size_request(WIDTH + 2, -1)
@@ -384,7 +445,9 @@ class Panel:
         self.build()
         self.pointer = Pointer(self.stage)
         self.ear = Ear(self.heard)
-        self.brain = Brain(self.told)
+        self.brain, self.spot, self.past, self.back = Brain(self.told), None, [], 0
+        self.card.connect("size-allocate", self.sized)
+        self.sheet = None
         self.brain.start()
         self.talk = self.over = False                  # over: the last task is done and your window has the keyboard
 
@@ -394,7 +457,8 @@ class Panel:
                 for i in Gio.AppInfo.get_all() if i.should_show()]
 
     def build(self):
-        self.face = Face()
+        self.face, self.wave = Face(), Wave()
+        self.wave.set_no_show_all(True)
         self.entry = Gtk.Entry(placeholder_text="Say it, or type it", has_frame=False, hexpand=True)
         kit.on_enter(self.entry, lambda: self.go(self.entry.get_text()))
         self.entry.connect("changed", self.typed)
@@ -420,6 +484,10 @@ class Panel:
         row.pack_start(self.top, True, True, 0)
         for b in (self.stop, self.mic, self.gear):
             row.pack_start(b, False, False, 0)
+        row.pack_start(self.wave, False, False, 0)
+        row.reorder_child(self.wave, 2)
+        self.chips = kit.box(False, 8)
+        self.chip_fold = kit.Slide(self.chips)
         self.log = kit.box(True, 5)
         self.log_fold = kit.Slide(self.log)
         self.asks = kit.label("", "asks", wrap=True)
@@ -443,15 +511,33 @@ class Panel:
         end.pack_start(self.bad, False, False, 0)
         self.end_fold = kit.Slide(end)
         self.more = kit.Slide(self.make_settings())
-        for fold in (self.log_fold, self.ask_fold, self.end_fold):
+        for fold in (self.chip_fold, self.log_fold, self.ask_fold, self.end_fold):
             fold.get_child().set_margin_top(10)
             fold.get_child().set_margin_start(10)
             fold.get_child().set_margin_end(6)
-        page = kit.add_class(kit.box(True, 0, row, self.log_fold, self.ask_fold, self.end_fold, self.more), "page")
+        page = kit.add_class(kit.box(True, 0, row, self.chip_fold, self.log_fold, self.ask_fold, self.end_fold, self.more), "page")
         page.set_size_request(WIDTH, -1)
         frame = kit.add_class(kit.add_class(kit.box(True, 0, page), "card"), "hand")
         page.get_style_context().add_class("hand-page")
         self.card.add(frame)
+
+    def show_chips(self):
+        """What you used last and the commands you taught it, one click away. Examples until there are any."""
+        for child in self.chips.get_children():
+            child.destroy()
+        memory = brain.Memory().data
+        self.past = memory["recent"]
+        offer = list(memory["phrases"])[-2:] + self.past[::-1] + ["What is on my screen?", "Open Brave", "Volume 40"]
+        shown, room = [], 54
+        for text in offer:
+            if text.lower() not in shown and len(text) <= 30 and len(text) + 4 <= room and len(shown) < 4:
+                shown.append(text.lower())
+                room -= len(text) + 4
+                chip = kit.button(text[:1].upper() + text[1:], lambda t=text: self.go(t), "chip")
+                chip.set_can_focus(False)
+                self.chips.pack_start(chip, False, False, 0)
+        self.chips.show_all()
+        self.chip_fold.reveal(True)
 
     # ---- settings: your words, in your files
     def make_settings(self):
@@ -477,7 +563,7 @@ class Panel:
         if on:
             self.hush()
             self.quiet_timer()
-            for fold in (self.log_fold, self.end_fold):
+            for fold in (self.chip_fold, self.log_fold, self.end_fold):
                 fold.reveal(False)
             self.memory = brain.Memory()
             self.wishes.get_buffer().set_text(self.memory.wishes())
@@ -543,9 +629,12 @@ class Panel:
         self.win.show_all()
         self.stop.hide()
         self.bad.hide()
+        self.wave.hide()
         self.focus(True)
         self.entry.set_text("")
         self.entry.grab_focus()
+        self.back = 0
+        self.show_chips()
         self.animate()
         self.brain.order(apps=self.apps())             # with what you installed since
         self.brain.order(warm=True)                    # loads the model while you are still speaking
@@ -554,6 +643,7 @@ class Panel:
         else:
             self.set_state("idle")
             self.entry.set_placeholder_text("Type what to do")
+            self.mic.set_tooltip_text("Voice is being installed" if list(brain.STORE.glob("ear-new.*")) else "Install voice")
 
     def close(self):
         if self.goal:
@@ -565,7 +655,49 @@ class Panel:
                 self.brain.order(release=True)         # closed: it lets go of the desktop
 
     def focus(self, on):
-        Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.EXCLUSIVE if on else Layer.KeyboardMode.NONE)
+        """Takes the keyboard without locking it: a click on any window gives it back, and the panel stays."""
+        mode = Layer.KeyboardMode
+        if self.sheet:
+            self.sheet.hide()
+        if not on:
+            Layer.set_keyboard_mode(self.win, mode.NONE)
+            return
+        if self.win.get_mapped() and self.win.is_active():
+            return
+        shown = self.win.get_visible()
+        self.win.hide()                                # niri gives the keyboard to a panel at the moment it appears
+        Layer.set_keyboard_mode(self.win, mode.ON_DEMAND)
+        self.win.show()
+        if shown:
+            self.animate()
+        GLib.timeout_add(260, self.insist)
+
+    def insist(self):
+        """If the desktop did not give it the keyboard, it takes it. A clear sheet over the screen notices your next click elsewhere."""
+        if self.goal and self.state != "work" and not self.over and not self.win.is_active():
+            Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.EXCLUSIVE)
+            if not self.sheet:
+                edge = Layer.Edge
+                self.sheet = kit.Stage.layer(self.stage, edge.TOP, edge.BOTTOM, edge.LEFT, edge.RIGHT)
+                Layer.set_layer(self.sheet, Layer.Layer.TOP)      # above your windows, below the panel
+                self.sheet.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+                self.sheet.connect("button-press-event", self.relax)
+            self.sheet.show()
+        return False
+
+    def relax(self, *_):
+        self.sheet.hide()
+        Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.ON_DEMAND)
+        return True
+
+    def sized(self, *_):
+        """Tells the brain where the panel is, so it does not read or press its own window."""
+        size = self.card.get_allocation()
+        screen = Gdk.Display.get_default().get_monitor(0).get_geometry()
+        spot = [(screen.width - WIDTH) // 2 - 4, 0, WIDTH + 8, size.height + 70]
+        if spot != self.spot:
+            self.spot = spot
+            self.brain.order(panel=spot)
 
     def animate(self):
         if not self.tick:
@@ -585,6 +717,12 @@ class Panel:
         return True
 
     def key(self, _w, ev):
+        if Gdk.keyval_name(ev.keyval) in ("Up", "Down") and self.past and self.state != "work" and not self.more.get_reveal_child():
+            self.back = max(0, min(len(self.past), self.back + (1 if Gdk.keyval_name(ev.keyval) == "Up" else -1)))
+            self.hush()
+            self.entry.set_text(self.past[-self.back] if self.back else "")
+            self.entry.set_position(-1)
+            return True
         if Gdk.keyval_name(ev.keyval) == "Escape":
             if self.answer:
                 self.reply(False)
@@ -615,6 +753,10 @@ class Panel:
             self.entry.set_placeholder_text("Your answer" if self.answer else "Say it, or type it")
 
     def mic_click(self, *_):
+        if not Ear.there():
+            self.close()
+            subprocess.Popen(["niri", "msg", "action", "spawn", "--", "ghostty", "-e", "bash", str(Path(BRAIN).with_name("s10-hand-setup"))])
+            return
         if self.state == "listen":
             self.ear.stop("done")
         else:
@@ -628,15 +770,26 @@ class Panel:
             self.hush()
 
     def heard(self, message):
-        if "end" in message:
+        if "end" in message and not self.choice:
             self.entry.set_placeholder_text("Got it")
             self.face.feel("think")
         if "level" in message:
             self.face.hear(message["level"])
-        if "error" in message:
+            self.wave.hear(message["level"])
+        if "error" in message and not (self.answer and self.choice):
             self.set_state("ask" if self.answer else "idle")
             self.entry.set_placeholder_text(message["error"])
         if "heard" in message:
+            if self.answer and self.choice:            # yes or no, by voice; anything else is not an answer
+                words = brain.Memory.key(message["heard"])
+                if words in ("yes", "yes do it", "do it", "yeah", "yep", "ok", "okay", "sure", "go ahead", "send it", "yes send it", "haan", "ha"):
+                    self.reply(True)
+                elif words in ("no", "nope", "stop", "cancel", "do not", "don t", "nahi", "beda"):
+                    self.reply(False)
+                else:
+                    self.now.set_text("Say yes or no, or click")
+                    self.ear.listen()
+                return
             self.set_state("ask" if self.answer else "idle")
             if message["heard"]:
                 self.entry.set_text(message["heard"])
@@ -666,7 +819,9 @@ class Panel:
             return
         self.talk = spoken
         self.clear()
-        self.now.set_text(text[:1].upper() + text[1:])
+        self.task = text[:1].upper() + text[1:]
+        self.now.set_text(self.task)
+        self.now.set_tooltip_text(self.task)
         self.set_state("work")
         self.more.reveal(False)
         self.focus(False)                              # your windows get the keyboard back: that is where it types
@@ -680,6 +835,8 @@ class Panel:
             self.pointer.go(*message["hand"])
         elif "tap" in message:
             self.pointer.tap()
+        elif "round" in message:
+            self.now.set_text(f"Round {message['round']}" + (f" of {message['times']}" if message["times"] else "") + f": {self.task}")
         elif "ghost" in message:
             self.ghost(message["ghost"])
         elif "question" in message:
@@ -744,13 +901,14 @@ class Panel:
         self.face.feel({"work": "think"}.get(state, state))
         self.top.set_visible_child_name("work" if state == "work" else "write")
         self.stop.set_visible(state == "work")
-        self.mic.set_visible(state != "work" and self.ear_there())
+        self.mic.set_visible(state != "work")
+        self.wave.set_visible(state == "listen")
+        if state != "listen":
+            self.wave.hear(0.)
+        if state == "work":
+            self.chip_fold.reveal(False)
         self.gear.set_visible(state != "work" and not self.answer)
         kit.add_class(self.mic, "live", state == "listen")
-
-    @staticmethod
-    def ear_there():
-        return Ear.there()
 
     def clear(self):
         for child in self.log.get_children():
@@ -784,16 +942,18 @@ class Panel:
             self.win.queue_draw()
 
     def show_question(self, text, choice):
-        self.answer = True
+        self.answer, self.choice = True, choice
         self.asks.set_text(text)
         for b in (self.yes, self.no):
             b.set_visible(choice)
         self.ask_fold.reveal(True)
-        self.focus(True)
-        if choice:
+        if choice:                                     # a click, or your voice: what you are typing elsewhere is never an answer
             self.now.set_text("Waiting for your yes")
-            self.no.grab_focus()                       # Enter by accident means no
+            Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.ON_DEMAND)
+            if self.talk and Ear.there():
+                self.ear.listen()
         else:
+            self.focus(True)
             self.set_state("ask")
             self.stop.show()
             self.entry.set_text("")
@@ -807,6 +967,7 @@ class Panel:
         if not self.answer:
             return
         self.answer = False
+        self.ear.stop()
         self.hush()
         self.ask_fold.reveal(False)
         self.focus(False)

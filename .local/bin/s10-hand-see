@@ -1,0 +1,82 @@
+#!/usr/bin/python3
+"""s10-hand-see — reads the text in a picture of the screen, on this laptop. Started by s10-hand-brain, inside its lock-box.
+
+stdin: {"png": base64} per line        stdout: {"lines": [[text, x, y, width, height], ...]} in pixels of the picture
+Lines that look the same as last time are not read again, so the second look at a screen is several times faster.
+"""
+import base64
+import json
+import select
+import sys
+from collections import OrderedDict
+
+import cv2
+import numpy as np
+from rapidocr import RapidOCR
+from rapidocr.ch_ppocr_rec import TextRecInput
+
+KEEP, SURE = 3000, .62
+
+
+class Reader:
+    def __init__(self):
+        self.engine = RapidOCR(params={"Global.use_cls": False, "Global.log_level": "critical", "Det.limit_type": "max", "Det.limit_side_len": 1280,
+                                       "Rec.rec_batch_num": 8})
+        page = np.full((90, 420, 3), 255, np.uint8)
+        cv2.putText(page, "Hello screen", (20, 60), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 0, 0), 3)
+        self.engine(page)                              # it loads its second half at the first full read
+        self.words, self.known, self.last = self.engine.text_rec, OrderedDict(), (None, [])
+
+    def read(self, picture):
+        mark = hash(picture.tobytes())
+        if mark == self.last[0]:
+            return self.last[1]
+        found = self.engine(picture, use_det=True, use_rec=False, use_cls=False)
+        spots, new = [], []
+        for box in found.boxes if found.boxes is not None else ():
+            x1, y1 = max(0, int(box[:, 0].min())), max(0, int(box[:, 1].min()))
+            x2, y2 = int(box[:, 0].max()) + 1, int(box[:, 1].max()) + 1
+            crop = picture[y1:y2, x1:x2]
+            if crop.size and x2 - x1 > 5 and y2 - y1 > 5:
+                key = hash((crop.shape, crop.tobytes()))
+                spots.append((key, x1, y1, x2 - x1, y2 - y1))
+                if key not in self.known:
+                    new.append((key, crop))
+        if new:
+            answer = self.words(TextRecInput(img=[c for _, c in new]))
+            for (key, _), text, sure in zip(new, answer.txts, answer.scores):
+                self.known[key] = text.strip() if sure > SURE else ""
+        lines = []
+        for key, *place in spots:
+            self.known.move_to_end(key)
+            if self.known[key]:
+                lines.append([self.known[key], *place])
+        while len(self.known) > KEEP:
+            self.known.popitem(last=False)
+        lines.sort(key=lambda s: (s[2] // 12, s[1]))
+        self.last = mark, lines
+        return lines
+
+
+def main():
+    reader = Reader()
+    if sys.argv[1:] == ["--check"]:
+        page = np.full((120, 640, 3), 24, np.uint8)
+        cv2.putText(page, "Reply to Asha", (30, 70), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (240, 240, 240), 2, cv2.LINE_AA)
+        text = " ".join(s[0] for s in reader.read(page))
+        print(text)
+        return 0 if "Asha" in text else 1
+    while select.select([sys.stdin], [], [], 600)[0]:      # ten minutes without work: gives its memory back
+        line = sys.stdin.readline()
+        if not line:
+            break
+        try:
+            picture = cv2.imdecode(np.frombuffer(base64.b64decode(json.loads(line)["png"]), np.uint8), cv2.IMREAD_COLOR)
+            print(json.dumps({"lines": reader.read(picture)}), flush=True)
+        except Exception as why:  # noqa: BLE001 — one bad picture must not end the reading
+            print(json.dumps({"lines": [], "error": type(why).__name__}), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

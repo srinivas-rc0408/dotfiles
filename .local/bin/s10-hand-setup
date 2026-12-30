@@ -18,7 +18,11 @@ mkdir -p "$STORE"; chmod 700 "$STORE"
 
 models() { ollama list 2>/dev/null | awk 'NR>1 && !/embed/ {print $1}'; }
 exam() {
-  say "The exam: 20 screens, one right move each. Nothing is clicked."
+  if models | grep -q '^qwen3.5:4b' && ! models | grep -q '^s10-hand:'; then      # a lighter copy; it shares its files, so it takes no space
+    if /usr/bin/python3 "$BIN/s10-hand-brain" --lighten 2>/dev/null; then ok "made a lighter copy of qwen3.5:4b, without the picture part, for your 4 GB card"
+    else echo "  (no lighter copy: qwen3.5:4b is used as it is)"; fi
+  fi
+  say "The exam: 22 screens, one right move each. Nothing is clicked."
   local results="" one line
   for one in $(models); do
     echo "  $one"
@@ -27,15 +31,17 @@ exam() {
   done
   results=$(printf '%s' "$results" | sort -k1,1nr -k2,2n)
   [ -n "$results" ] || die "no model could answer. Is Ollama running?  systemctl status ollama"
-  echo; printf '%s\n' "$results" | awk '{printf "  %2d of 20 right, %4s s per answer   %s\n", $1, $2, $3}'
+  echo; printf '%s\n' "$results" | awk '{printf "  %2d of 22 right, %4s s per answer   %s\n", $1, $2, $3}'
   one=$(printf '%s\n' "$results" | awk 'NR==1{print $3}')
   printf '%s\n' "$one" >"$STORE/model"
   ok "the hand now thinks with $one"
+  ollama run "$one" "" >/dev/null 2>&1 || true
+  ollama ps | awk 'NR==2 {for (i=1; i<=NF; i++) if ($i ~ /PU/) print "  it runs on: " $(i-1), $i}'
 }
 
 # Ollama runs as its own user. Your home folder is closed to other users (s10-privacy), so its models may not live in there.
 ollama_home() {
-  local new=/var/lib/ollama old="$HOME/.ollama/models" drop=/etc/systemd/system/ollama.service.d/z-s10.conf i
+  local new=/var/lib/ollama old="$HOME/.ollama/models" drop=/etc/systemd/system/ollama.service.d/z-s10.conf
   if ! ollama list >/dev/null 2>&1 || ! [ -e "$drop" ]; then
     systemctl cat ollama >/dev/null 2>&1 || die "Ollama has no service:  sudo pacman -S ollama"
     echo "  giving Ollama its own folder ($new), your models move along. This needs your password."
@@ -52,7 +58,7 @@ ollama_home() {
     sudo systemctl reset-failed ollama 2>/dev/null || true
     sudo systemctl enable -q ollama
     sudo systemctl restart ollama
-    for i in $(seq 40); do ollama list >/dev/null 2>&1 && break; sleep .5; done
+    for _ in $(seq 40); do ollama list >/dev/null 2>&1 && break; sleep .5; done
     ollama list >/dev/null 2>&1 || { journalctl -u ollama -b --no-pager -n 8; die "Ollama still does not start: send me the lines above. Your models are untouched in $old"; }
   fi
   ok "Ollama answers, with $(models | wc -l) model(s)"
@@ -99,15 +105,23 @@ fi
 "$EAR/bin/python" "$BIN/s10-hand-ear" "$EAR" --check >/dev/null 2>&1 || die "the ears do not work:  $EAR/bin/python $BIN/s10-hand-ear $EAR --check"
 ok "it understands speech"
 
-say "3. The mind"
+say "3. Eyes (reads the text on the screen, 70 MB, once)"
+if ! "$EAR/bin/python" "$BIN/s10-hand-see" --check >/dev/null 2>&1; then
+  uv pip install -q -p "$EAR/bin/python" rapidocr==3.10.1 onnxruntime==1.32.0 numpy==2.6.0
+  uv pip uninstall -q -p "$EAR/bin/python" opencv-python 2>/dev/null || true
+  uv pip install -q --reinstall -p "$EAR/bin/python" opencv-python-headless==5.1.0.95      # the variant without windows
+  "$EAR/bin/python" "$BIN/s10-hand-see" --check >/dev/null 2>&1 || die "the eyes do not work:  $EAR/bin/python $BIN/s10-hand-see --check"
+fi
+ok "it can read the screen"
+
+say "4. The mind"
 models | sed 's/^/  you have: /'
 if ! models | grep -q '^qwen3.5:4b' && ask "Also download qwen3.5:4b (3.4 GB)? It can see pictures of the screen too."; then
   ollama pull qwen3.5:4b || echo "  not downloaded; going on with what you have (an old Ollama cannot load it)"
 fi
 exam
-ollama ps | awk 'NR==2 {for (i=1; i<=NF; i++) if ($i ~ /PU/) print "  it runs on: " $(i-1), $i}'
 
-say "4. Start"
+say "5. Start"
 pkill -f "^/usr/bin/python3 .*/s10-hand( --warm)?$" 2>/dev/null || true
 /usr/bin/python3 "$BIN/s10-hand" --check || die "see above"
 setsid -f /usr/bin/python3 "$BIN/s10-hand" --warm >/dev/null 2>&1

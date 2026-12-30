@@ -134,6 +134,10 @@ the screen, and `niri-computer-use` presses them. You see the hand go there firs
 
 - **Private**: speech and thinking run on the laptop. A kernel lock-box (Landlock) shuts the parts that think and hear out of Documents, Downloads and
   the internet; it can only talk to the model on port 11434. What the opened apps do online is up to them.
+- **It sees**: buttons by the names the app gives them, and where an app gives none (Telegram, games, pictures) `s10-hand-see` reads
+  the text on the screen. "What is on my screen?" or "summarise this page" answers in words.
+- **It keeps going**: "press refresh 3 times", "check my mail every 5 minutes until Asha answers", "keep looking for a phone under
+  15000 until you find one", "next song again and again". Win+H stops it; it also stops after 6 hours or three failures in a row.
 - **It asks** before it sends, deletes, buys or posts. It never types passwords or into terminals. `Win+Shift+Esc` stops it at once
   (`niri-computer-use resume` allows it again), `Win+H` or Esc stops the task.
 - **It learns**: ask the same again and it repeats what worked, without the AI choosing the steps. "That was wrong" removes a task and
