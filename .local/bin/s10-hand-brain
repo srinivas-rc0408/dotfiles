@@ -1228,6 +1228,7 @@ class Agent:
         self.clip, self.spots = None, {}              # the text it copied in this task; where the text boxes were
         self.before, self.hints = [], []              # what you asked just before; what you say while it works
 
+    young = False                                     # it has just opened the app it is going to write in
     marks, marked = {}, (None, "")                    # the numbers on the screen now, and in which window
     pasted = None                                     # (window id, the box, its text, name) of what it pasted in this task and has not sent yet
     brisk, asked, picked = False, "", ("", "1", [])      # picked: the last search for a video, which one, and what you had already
@@ -1393,6 +1394,7 @@ class Agent:
                 self.halt.wait(.4)                    # the workspace slides in: nothing is where it will be yet
         else:
             self.open_app(name)
+            self.young = True
             for _ in range(40):                       # as soon as its window is there, not after a fixed time
                 self.halt.wait(.15)
                 self.check()
@@ -1445,6 +1447,15 @@ class Agent:
         talk = [e for e in fields if re.search(r"message|prompt|chat|reply|ask|write|type|compose|comment", e["name"], re.I)]
         ready = next((e for e in fields if "focused" in e["states"]), None)
         box = ready or max(talk or fields, key=lambda e: e["box"][1], default=None) or self.composer(here, name)      # the box you write in is the lowest one
+        for _ in range(10 if self.young and self.eyes.there() else 0):      # the app has only just started: its box is not there yet
+            if box:
+                break
+            self.view.say(f"Waiting for {name} to start")
+            self.halt.wait(.8)
+            self.check()
+            here = self.front()[1] or here
+            expect, box = {"window_id": here["id"]}, self.composer(here, name)
+        self.young = False
 
         def click():
             left, top, wide, high = box["box"]
@@ -3478,7 +3489,7 @@ if __name__ == "__main__":
         sys.exit(0)
     if sys.argv[1:2] == ["--lighten"]:
         try:
-            lighten()
+            lighten(*sys.argv[2:4])
         except Trouble as why:
             sys.exit(str(why))
         sys.exit(0)

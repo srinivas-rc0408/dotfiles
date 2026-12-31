@@ -4,6 +4,8 @@
 #   s10-hand-setup --allow off no Allow click for Win+H (on: ask again). It still asks before it sends, pays or deletes
 #   s10-hand-setup --exam      let every installed Ollama model do the hand's exam, and use the best
 #   s10-hand-setup --exam X    try one more: X is a name for "ollama pull", for example qwen3.5:4b or hf.co/user/model
+#   s10-hand-setup --swap [X]  another model (without X: Ornith 1.5 9B, abliterated): downloads it, lets old and new do the exam,
+#                              you choose, and only then it asks for every old model whether it may go
 # The internet is used here, for the downloads, and never by the hand itself.
 set -euo pipefail
 STORE="${XDG_DATA_HOME:-$HOME/.local/share}/s10-hand"; EAR="$STORE/ear"; BIN="$HOME/.local/bin"
@@ -40,6 +42,49 @@ exam() {
     printf '  speed: %s s per answer, now %s s\n' "${speeds% *}" "${speeds#* }"
   fi
   ollama ps | awk 'NR==2 {for (i=1; i<=NF; i++) if ($i ~ /PU/) print "  it runs on: " $(i-1), $i}'
+}
+
+row() { /usr/bin/python3 "$BIN/s10-hand-brain" --exam "$1" 2>/dev/null | tail -1; }      # "right seconds name"
+
+swap() {
+  local new="$1" old light root free size answer a b one use
+  old=$(cat "$STORE/model" 2>/dev/null || true)
+  root=/var/lib/ollama; [ -d "$root" ] || root="$HOME"
+  free=$(( $(df --output=avail -k "$root" | tail -1) / 1048576 ))
+  if ! ollama show "$new" >/dev/null 2>&1; then
+    [ "$free" -ge 10 ] || die "only $free GB free where the models are ($root); this needs 10. Nothing was changed."
+    say "1. The download (about 6.5 GB, $free GB are free). The old model stays until the new one is tested."
+    ollama pull "$new" || die "the download did not work. Nothing was changed."
+  fi
+  light="s10-$(printf '%s' "${new##*/}" | tr '[:upper:]' '[:lower:]' | sed 's/-gguf.*//; s/[^a-z0-9.]/-/g'):latest"
+  if /usr/bin/python3 "$BIN/s10-hand-brain" --lighten "$new" "$light" 2>/dev/null; then ok "made a copy without the picture part: it needs less memory, and no extra space"
+  else light="$new"; fi
+
+  say "2. The exam: 22 screens each. Nothing is clicked. The big one is slow, give it a few minutes."
+  a=""; [ -z "$old" ] || a=$(row "$old") || true
+  b=$(row "$light") || true
+  printf '%s\n' "$a" "$b" | awk 'NF {printf "  %2d of 22 right, %5s s per answer   %s\n", $1, $2, $3}'
+  [[ $b =~ ^[0-9]+\ [0-9.]+\ .+$ ]] || die "the new model could not do the exam (memory full? close your browser and run this again). Your old one is still in use."
+  if [ -n "$a" ] && [ "$light" != "$old" ]; then
+    if [ "$(awk -v a="$a" -v b="$b" 'BEGIN {split(a, x); split(b, y); print (y[1] + 0 < x[1] + 0 || y[2] > 2.5 * x[2] + .5)}')" = 1 ]; then
+      echo "  My advice: keep the old one for Win+H. The new one is slower or makes more mistakes in this job."
+    fi
+    if ask "Use the new one for Win+H?"; then use="$light"; else use="$old"; fi
+  else use="$light"; fi
+  printf '%s\n' "$use" >"$STORE/model"
+  /usr/bin/python3 "$BIN/s10-hand-brain" --tune >/dev/null 2>&1 || true
+  ok "the hand now thinks with $use"
+
+  say "3. The others. Nothing goes without your y."
+  while read -r one size; do
+    [ "$one" != "$use" ] || continue
+    answer="Delete $one ($size)?"
+    if grep -qrsF -- "${one%:latest}" "$HOME/.config/fish/config.fish" "$HOME/.config/fish/functions"; then answer="Delete $one ($size)? CAREFUL: your fish config uses it, so it may be one you made yourself."
+    elif [ "$one" = "$new" ] && [ "$use" = "$light" ]; then answer="Delete $one? It is the download the new one was made from. The new one keeps its own files, so this only drops the picture part (0.9 GB)."
+    elif [[ $one == *embed* ]]; then answer="Delete $one ($size)? It is for searching in documents; another project of yours may use it."; fi
+    if ask "$answer"; then ollama rm "$one" >/dev/null && ok "$one is gone"; else echo "  kept: $one"; fi
+  done < <(ollama list | awk 'NR>1 {print $1, $3 $4}')
+  free=$(( $(df --output=avail -k "$root" | tail -1) / 1048576 )); ok "$free GB free now"
 }
 
 # Ollama runs as its own user. Your home folder is closed to other users (s10-privacy), so its models may not live in there.
@@ -89,6 +134,14 @@ if [ "${1:-}" = --exam ]; then
   exam
   pkill -f "^/usr/bin/python3 .*/s10-hand( --warm)?$" 2>/dev/null || true
   setsid -f /usr/bin/python3 "$BIN/s10-hand" --warm >/dev/null 2>&1      # with the new model
+  exit
+fi
+
+if [ "${1:-}" = --swap ]; then
+  ollama list >/dev/null 2>&1 || die "Ollama does not answer:  systemctl status ollama"
+  swap "${2:-hf.co/teddy19032/Ornith-1.5-9B-heretic-GGUF:Q4_K_M}"
+  pkill -f "^/usr/bin/python3 .*/s10-hand( --warm)?$" 2>/dev/null || true
+  setsid -f /usr/bin/python3 "$BIN/s10-hand" --warm >/dev/null 2>&1
   exit
 fi
 

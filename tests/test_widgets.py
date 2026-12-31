@@ -948,6 +948,30 @@ class HandTests(unittest.TestCase):
         for said, keys in (("copy the last two commands output and send it to claude", True), ("copy the output from terminal and paste it to claude", False)):
             self.assertEqual(("keys", "Return") in self.b.reflexes(said), keys, said)
 
+    def test_a_model_is_only_used_when_its_name_is_complete(self):
+        """The hand looks for the exact name: without ":latest" it would quietly go on with the old model."""
+        setup = (Path(__file__).resolve().parents[1] / ".local/bin/s10-hand-setup").read_text()
+        self.assertIn('/-/g\'):latest"', setup)
+        self.assertLess(setup.index('ollama pull "$new"'), setup.index("ollama rm"))      # nothing goes before the new one is there
+        self.assertEqual(setup.count("ollama rm"), 1)
+        self.assertIn('if ask "$answer"; then ollama rm', setup)
+
+    def test_an_app_that_has_just_started(self):
+        """Claude was closed: it opened it and pasted before there was a box."""
+        import contextlib
+        import io
+        with contextlib.redirect_stderr(io.StringIO()):
+            agent = self.paste_agent(["text"])
+            see, looks = agent.see, []
+            agent.see = lambda zone=None: looks.append(1) or (see(zone) if len(looks) > 12 else [])
+            agent.halt.wait = lambda *_: False
+            open_now, windows = [], agent.windows()
+            agent.windows = lambda: windows if open_now else windows[:1]
+            agent.open_app = lambda name: open_now.append(name)
+            agent.settle = lambda *_: None
+            self.assertEqual(agent.run("copy the output from the terminal and paste it in claude"), "Pasted in Claude. Not sent.")
+        self.assertEqual((self.ways, open_now), (["text"], ["claude"]))
+
     def test_numbers_on_the_screen(self):
         agent = self.agent([], ('e1 button "Home" ("activate") 10,60,80,30', 'e2 button "Subscriptions" ("activate") 10,120,120,30', 'e3 button "" ("activate") 300,120,30,30'))
         shown = []

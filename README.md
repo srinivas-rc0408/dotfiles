@@ -181,6 +181,7 @@ the screen, and `niri-computer-use` presses them. You see the hand go there firs
 - What it did, step by step, is in `history.jsonl` there (the last 60 tasks).
 - `s10-hand-setup --allow off` drops the Allow click for this program only (`on` brings it back).
 - `s10-hand-setup` installs the speech model and lets every installed model do an exam; the best one is used.
+  `s10-hand-setup --swap` changes to another model safely: download, exam of old and new, you choose, then it asks for every old one whether it may go.
   `s10-hand-setup --exam qwen3.5:4b` tries one more. Names it hears wrong go into `my-words.txt`, one per line.
 
 ## Volume, music, disk space
