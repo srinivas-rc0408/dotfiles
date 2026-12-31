@@ -725,6 +725,7 @@ class HandTests(unittest.TestCase):
 
             def take(self):
                 pass
+            polite = take
 
             def call(self, tool, wait=0, **args):
                 self.calls.append((tool, args))
@@ -760,7 +761,7 @@ class HandTests(unittest.TestCase):
         r = self.b.reflexes
         for text, want in {
             "Set the volume to forty percent.": [("volume", "40")], "volume 35%": [("volume", "35")], "please turn the brightness down": [("brightness", "down")],
-            "open brave and search for lofi on youtube": [("app", "brave"), ("search", "youtube\nlofi")], "go to workspace 3": [("workspace", "3")],
+            "open brave and search for lofi on youtube": [("search", "youtube\nlofi")], "go to workspace 3": [("workspace", "3")],
             "type hello world and press enter": [("type", "hello world\n")], "press control shift t": [("keys", "ctrl+shift+t")], "close this window": [("close", "")],
             "remember that my college is REVA University": [("remember", "my college is REVA University")], "take a screenshot": [("screenshot", "")],
             "open github.com": [("url", "https://github.com")], "play the next song": [("media", "next")], "reply to this mail and say thank you": None,
@@ -1125,6 +1126,75 @@ class HandTests(unittest.TestCase):
         for wrong in (["close brave"], ["play rick astley on youtube"], ["after claude finishes run the command in the terminal"], ["volume 100"], []):
             self.assertEqual(self.planner({"steps": wrong}).plan("nice weather in Mysore today"), [("nice weather in Mysore today", None)], wrong)
         self.assertEqual(len(self.planner({"steps": ["search shoes on amazon"]}).plan("look for red nike running shoes size nine at amazon under 3000")), 1)
+
+    def test_one_browser_and_the_one_you_named(self):
+        """"Open Brave and search ...": Brave opened, and the search opened in another browser."""
+        agent = self.agent([])
+        agent.list_apps = lambda: [("brave-browser.desktop", "Brave", ""), ("firefox.desktop", "Firefox", "")]
+        windows = [{"id": 3, "app_id": "firefox", "is_focused": True}, {"id": 4, "app_id": "brave-browser"}]
+        agent.windows = lambda: windows
+        ran = lambda: [c[4:] for c in self.ran if "spawn" in c]
+        agent.run("open brave and search in youtube the best headset")
+        self.assertEqual(ran(), [("--", "gtk-launch", "brave-browser", "https://www.youtube.com/results?search_query=the+best+headset")])
+        self.assertIn(("niri", "msg", "action", "focus-window", "--id", "4"), self.ran)
+        self.ran.clear()
+        agent.run("search google for brave soldiers")        # no browser named: the one you are in
+        self.assertEqual(ran()[0][2], "firefox")
+        self.ran.clear()
+        agent.run("open brave")                               # open already: it goes there
+        self.assertEqual(self.ran, [("niri", "msg", "action", "focus-window", "--id", "4")])
+        windows.clear()
+        self.ran.clear()
+        agent.run("open github.com")
+        self.assertEqual(ran(), [("--", "xdg-open", "https://github.com")])
+
+    def test_the_right_video(self):
+        import json as js
+        source = (Path(__file__).resolve().parents[1] / ".local/bin/s10-hand").read_text()
+        part = {"json": js, "re": self.b.re, "urllib": self.b.urllib}
+        exec(source[source.index("def results(page):"):source.index("def youtube(")], part)
+
+        def old(number, title, views, length, age):
+            return {"videoRenderer": {"videoId": number, "title": {"runs": [{"text": title}]}, "viewCountText": {"simpleText": views}, "lengthText": {"simpleText": length}, "publishedTimeText": {"simpleText": age}}}
+        new = {"lockupViewModel": {"contentId": "newformat01", "contentType": "LOCKUP_CONTENT_TYPE_VIDEO", "contentImage": {"badge": {"text": "13:10"}}, "metadata": {"lockupMetadataViewModel": {
+            "title": {"content": "Budget"}, "metadata": {"rows": [{"parts": [{"text": {"content": "678K views"}}, {"text": {"content": "4 months ago"}}]}]}}}}}
+        rows = [{"adSlotRenderer": old("advert00001", "Buy", "9,999,999,999 views", "0:30", "1 day ago")}, old("video000001", "First", "1,234 views", "10:00", "2 years ago"), new,
+                {"reelShelfRenderer": old("short000001", "Short", "50M views", "0:20", "1 day ago")}, old("video000002", "Big {x}", "2.3M views", "1:02:03", "3 weeks ago")]
+        page = "<html>var ytInitialData = " + js.dumps({"contents": {"list": rows}}) + ";</script>{}"
+        videos = part["results"](page)
+        self.assertEqual([v["title"] for v in videos], ["First", "Budget", "Big {x}"])
+        pick = lambda which: (part["choose"](videos, which) or {}).get("title")
+        self.assertEqual([pick(w) for w in ("1", "2", "most", "new", "long", "short", "9")], ["First", "Budget", "Big {x}", "Big {x}", "Big {x}", "First", None])
+        self.assertEqual(part["results"]("nothing here"), [])
+        r = self.b.reflexes
+        self.assertEqual(r("Open Brave and search in YouTube the best headset available and play the most viewed video"), [("watch", "the best headset available\nmost\n")])
+        self.assertEqual(r("play the latest video of MKBHD on youtube"), [("watch", "MKBHD\nnew\n")])
+        count = self.b.Agent.seen_by
+        self.assertEqual([count(t) for t in ("46K views · 2mo ago", "2.3M views", "678K  4mo ago", "1,234 views", "12 minutes")], [46000, 2300000, 678000, 1234, 0])
+
+    def test_youtube_opens_the_video_itself(self):
+        agent, opened = self.agent([]), []
+        agent.view.service = lambda what, **more: {"url": "https://www.youtube.com/watch?v=abc", "title": "Best Headset 2026", "views": "2.3M views"} if what == "youtube" else {"state": "playing"}
+        agent.go_to = opened.append
+        agent.windows = lambda: [{"id": 4, "app_id": "brave-browser", "title": "Best Headset 2026 - YouTube"}] if opened else []
+        agent.halt.wait = lambda *_: False
+        self.assertEqual(agent.run("search in youtube the best headset and play the most viewed video"), "Playing Best Headset 2026 (2.3M views).")
+        self.assertEqual(opened, ["https://www.youtube.com/watch?v=abc"])
+        self.assertFalse([t for t, _ in agent.hand.calls if t in ("click", "key", "type_text")])      # no pointer, no keys
+
+    def test_your_typing_comes_first(self):
+        import time
+        hand, still = self.b.Hand.__new__(self.b.Hand), [True]
+        hand.start = lambda: None
+        hand.call_now = lambda tool, wait, **a: (tool, "", None)
+        waited = []
+        hand.yours, hand.on_wait, hand.patience, hand.mine = (lambda: still[0]), (lambda: waited.append(1)), .3, 0.
+        began = time.monotonic()
+        hand.call("screenshot")                               # looking disturbs nobody
+        self.assertLess(time.monotonic() - began, .1)
+        hand.call("key")
+        self.assertGreater(time.monotonic() - began, .25)     # it waited, but not for ever
+        self.assertEqual(waited, [1])
 
     def test_the_plans_of_the_real_model(self):
         """What his model answered on 31 December, and what has to come out of it."""

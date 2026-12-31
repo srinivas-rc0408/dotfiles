@@ -156,6 +156,10 @@ the screen, and `niri-computer-use` presses them. You see the hand go there firs
   the answer, copies all of it with Claude's own button, and shows the exact commands (only marked fish/bash blocks). Nothing runs before your yes; what can change the
   system (sudo, rm, git push, ...) needs a click. They run in a new terminal you see. You can also answer "only the second one", "in Linux-Customizations" or
   "just run it". Then the output goes back to Claude, and it waits for the next answer: round after round, until an answer holds no command. Other requests are done meanwhile.
+- **YouTube**: "search in youtube the best headset and play the most viewed video" (or latest, longest, shortest, second). It asks YouTube for the result list,
+  chooses there and opens that video directly, without pointer or keys. Only the search words go out. `s10-hand --youtube "best headset"` shows what it reads.
+- **One browser**: the one you name, else the one you are in, else the one you used last. An app that is open already is not opened twice.
+- **Your hands first**: while you type or move the mouse it waits before it takes the keyboard, ten seconds per task at most.
 - **Tabs**: "click on the second tab", "click on the YouTube tab", "close tab 3", "next tab". In a browser, or in the one next to you; without a browser on the screen, "tab 2" is workspace 2.
   Names come from the app (`ACCESSIBILITY_ENABLED` in the niri config, read when an app starts), else from Brave's own tab search.
 - **It analyses first.** Known commands run at once. Everything else is first written down as steps, which you see as a list, then done one by one: direct steps
