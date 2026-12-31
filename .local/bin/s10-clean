@@ -2,6 +2,8 @@
 # s10-clean — free disk space without losing anything of yours.
 #   s10-clean           show what can go, ask once, delete it
 #   s10-clean --look    only show
+#   s10-clean --root    the system partition: what is on it, what can go, and what can move to /home. Asks before every step.
+#                       Never touched there: kernels, drivers, firmware, /boot, your Docker containers and volumes. No partition is resized.
 #
 # Deleted: caches that programs rebuild by themselves, old package versions (the newest stays, for a way back), old logs,
 #   trash older than a week, and copies in Downloads that are byte for byte in this repo's history, so none of them is ever the last one.
@@ -13,6 +15,69 @@ size() { du -sc -B1 -- "$@" 2>/dev/null | awk 'END { print $1 + 0 }'; }
 human() { numfmt --to=iec --suffix=B --format=%.1f "$1"; }
 row()  { [ "$2" -gt 0 ] && printf '  %9s  %s\n' "$(human "$2")" "$1"; total=$((total + $2)); }
 total=0
+
+# ---- the system partition
+yes() { local a; printf '  %s [y/N] ' "$1"; read -r a; [[ $a == [yY]* ]]; }
+if [ "${1:-}" = --root ]; then
+  BOOT='^(linux.*|.*-ucode|nvidia.*|lib32-nvidia.*|systemd.*|mkinitcpio.*|dracut|booster|efi.*|sbctl|base|base-devel|sudo|pacman.*|niri|networkmanager|iwd|mesa|lib32-mesa|vulkan-.*|cage|at-spi2-core)$'
+  sudo -v || exit 1
+  for p in pacman yay paru; do pgrep -x "$p" >/dev/null && { echo "  $p is running: let it finish, then run this again."; exit 1; }; done
+  on() { sudo du -sx -B1 -- "$1" 2>/dev/null | awk '{ print $1 + 0 }'; }      # only what really lies on this partition
+  free() { df --output=avail -B1 / | tail -1; }
+  start=$(free)
+  echo "${B}What is on the system partition${N} ${D}($(human "$start") free)${N}"
+  for d in /usr /opt /var/lib/ollama /var/lib/docker /var/lib/containerd /var/lib/flatpak /var/cache /var/log /var/lib/systemd/coredump /var/tmp /timeshift /run/timeshift /root /srv; do
+    n=$(on "$d"); [ "${n:-0}" -gt 104857600 ] && printf '  %9s  %s\n' "$(human "$n")" "$d"
+  done
+  echo; echo "${B}The biggest programs${N} ${D}(yours to decide: sudo pacman -Rns NAME)${N}"
+  LC_ALL=C pacman -Qi | awk -F' : ' '/^Name/ {n = $2} /^Installed Size/ {split($2, a, " "); f = a[2] == "GiB" ? 1024 : a[2] == "MiB" ? 1 : 0; if (a[1] * f > 300) printf "%9.1f GB  %s\n", a[1] * f / 1024, n}' | sort -rn | head -14
+
+  if [ -d /timeshift/snapshots ] && [ -n "$(sudo ls -A /timeshift/snapshots)" ]; then
+    echo; echo "${B}Timeshift backups are on this partition${N} ${D}(your way back after a bad update: keep the newest. Delete old ones in the Timeshift app)${N}"
+    sudo ls /timeshift/snapshots | sed 's/^/  /'
+  fi
+
+  echo; echo "${B}1. Can go${N}"
+  packages=$( { paccache -dvk1; paccache -duvk0; } 2>/dev/null | grep -oE 'disk space saved: [^)]*' | sed 's/.*: //; s/ //; s/iB//' | numfmt --from=iec 2>/dev/null | awk '{ s += $1 } END { print s + 0 }')
+  dumps=$(on /var/lib/systemd/coredump)
+  logs=$(journalctl --disk-usage 2>/dev/null | grep -oE '[0-9.]+[KMGT]' | head -1 | numfmt --from=iec 2>/dev/null || echo 0); logs=$(( ${logs:-0} > 104857600 ? logs - 104857600 : 0 ))
+  old=$(sudo find /var/tmp -xdev -type f -mtime +10 -printf '%b\n' 2>/dev/null | awk '{ s += $1 * 512 } END { print s + 0 }')
+  row "old package files ${D}(the newest of each stays)${N}" "$packages"
+  row "crash dumps" "${dumps:-0}"
+  row "logs beyond 100 MB" "$logs"
+  row "forgotten temporary files ${D}(older than 10 days)${N}" "$old"
+  if [ "$total" -gt 0 ]; then
+    printf '  %9s  %s\n' "$(human $total)" "${B}together${N}"
+    if yes "Delete these?"; then
+      sudo paccache -rk1 >/dev/null; sudo paccache -ruk0 >/dev/null
+      sudo journalctl -q --vacuum-size=100M
+      sudo find /var/lib/systemd/coredump -type f -delete
+      sudo find /var/tmp -xdev -type f -mtime +10 -delete
+    fi
+  else echo "  nothing"; fi
+  if command -v flatpak >/dev/null; then flatpak uninstall --unused || true; fi      # shows them and asks by itself
+
+  echo; echo "${B}2. Packages nothing needs any more${N}"
+  mapfile -t unused < <({ pacman -Qdtq; pacman -Qtq | grep -E -- '-debug$'; } 2>/dev/null | sort -u | grep -vE "$BOOT")
+  if [ ${#unused[@]} -gt 0 ]; then
+    printf '  %s\n' "${unused[*]}"
+    yes "Let pacman remove them? It shows the full list and asks once more." && sudo pacman -Rns "${unused[@]}"
+  else echo "  none"; fi
+
+  n=$(on /var/lib/docker)
+  if [ "${n:-0}" -gt 524288000 ] && sudo docker info >/dev/null 2>&1; then
+    echo; echo "${B}3. Docker${N} ${D}($(human "$n"))${N}"
+    sudo docker system df
+    yes "Remove its build cache and images without a name? Containers, volumes and named images stay." && { sudo docker builder prune -f; sudo docker image prune -f; } | grep -i 'reclaimed'
+  fi
+
+  echo; echo "${B}4. The AI models${N}"
+  if [ -e /etc/systemd/system/ollama.service.d/z-s10-place.conf ]; then echo "  they are on /home already"
+  elif [ -d /var/lib/ollama/models ]; then bash "$HOME/.local/bin/s10-hand-setup" --home
+  else echo "  none here"; fi
+  printf '\n  \e[32m✓\e[0m %s freed. System partition: %s free, was %s\n' "$(human $(( $(free) > start ? $(free) - start : 0 )))" "$(human "$(free)")" "$(human "$start")"
+  exit 0
+fi
 
 # ---- what can go
 copies=()                                            # numbered copies of S10 files: only if git has exactly the same content
@@ -30,7 +95,7 @@ while IFS= read -r -d '' info; do
   name=$(basename "$info" .trashinfo)
   trash+=("$info"); [ -e "$HOME/.local/share/Trash/files/$name" ] && trash+=("$HOME/.local/share/Trash/files/$name")
 done < <(find "$HOME/.local/share/Trash/info" -name '*.trashinfo' -mtime +6 -print0 2>/dev/null)
-packages=$(paccache -dvk1 2>/dev/null | grep -oE 'disk space saved: .*' | sed 's/.*: //; s/ //; s/iB//' | numfmt --from=iec 2>/dev/null || echo 0)
+packages=$(paccache -dvk1 2>/dev/null | grep -oE 'disk space saved: [^)]*' | sed 's/.*: //; s/ //; s/iB//' | numfmt --from=iec 2>/dev/null || echo 0)
 dumps=$(sudo -n du -s -B1 /var/lib/systemd/coredump 2>/dev/null | cut -f1)
 logs=$(journalctl --disk-usage 2>/dev/null | grep -oE '[0-9.]+[KMGT]' | head -1 | numfmt --from=iec 2>/dev/null || echo 0)
 logs=$(( logs > 209715200 ? logs - 209715200 : 0 ))

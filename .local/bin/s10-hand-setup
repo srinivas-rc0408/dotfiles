@@ -6,6 +6,9 @@
 #   s10-hand-setup --exam X    try one more: X is a name for "ollama pull", for example qwen3.5:4b or hf.co/user/model
 #   s10-hand-setup --swap [X]  another model (without X: Ornith 1.5 9B, abliterated): downloads it, lets old and new do the exam,
 #                              you choose, and only then it asks for every old model whether it may go
+#   s10-hand-setup --fresh comb-llm    all in one: models to /home, the new model from Hugging Face, the exam, and then every other model
+#                              goes, except the ones you name here. The old ones go last, so Win+H is never without a mind
+#   s10-hand-setup --home      moves the models from the small system partition to /home
 # The internet is used here, for the downloads, and never by the hand itself.
 set -euo pipefail
 STORE="${XDG_DATA_HOME:-$HOME/.local/share}/s10-hand"; EAR="$STORE/ear"; BIN="$HOME/.local/bin"
@@ -44,14 +47,49 @@ exam() {
   ollama ps | awk 'NR==2 {for (i=1; i<=NF; i++) if ($i ~ /PU/) print "  it runs on: " $(i-1), $i}'
 }
 
+PLACE=${S10_PLACE:-/etc/systemd/system/ollama.service.d/z-s10-place.conf} ROOMY=${S10_ROOMY:-/home/ollama} SMALL=${S10_SMALL:-/var/lib/ollama}      # the S10_ ones: only for tests
+gb() { echo $(( $(df --output=avail -k "$1" | tail -1) / 1048576 )); }
+where() { if [ -e "$PLACE" ]; then echo "$ROOMY"; elif [ -d "$SMALL" ]; then echo "$SMALL"; else echo "$HOME"; fi; }
+answers() { local _; for _ in $(seq 40); do ollama list >/dev/null 2>&1 && return 0; sleep .5; done; return 1; }
+
+# The models are big and the system partition is small. They move to /home, in a folder of their own that belongs to Ollama. For Ollama
+# everything stays where it was (a bind mount in its service). The old files go only when the copy is identical and Ollama has answered with it.
+roomy() {
+  local from="$SMALL/models" before after
+  [ ! -e "$PLACE" ] && [ -d "$from" ] || return 1
+  [ "$(stat -c %d /home)" != "$(stat -c %d "$SMALL")" ] && [ "$(gb /home)" -ge 25 ] || return 1
+  echo "  The models are on your small system partition ($(gb "$SMALL") GB free). /home has $(gb /home) GB free."
+  [ -n "${FRESH:-}" ] || ask "Move the models to /home? Nothing is lost, and your system gets the space back. It needs your password." || return 1
+  before=$(ollama list | awk 'NR>1 {print $1, $2}' | sort)
+  sudo systemctl stop ollama
+  if ! { sudo install -d -o ollama -g ollama -m 750 "$ROOMY" "$ROOMY/models" && sudo cp -a "$from/." "$ROOMY/models/" && sudo diff -rq "$from" "$ROOMY/models"; }; then
+    sudo systemctl start ollama
+    die "the copy did not work. Ollama runs as before, nothing was removed."
+  fi
+  printf '%s\n' "# written by s10-hand-setup: the models are on /home" "[Unit]" "RequiresMountsFor=$ROOMY" "" "[Service]" "BindPaths=$ROOMY/models:$from" | sudo tee "$PLACE" >/dev/null
+  sudo systemctl daemon-reload
+  sudo systemctl start ollama || true
+  after=none
+  if answers; then after=$(ollama list | awk 'NR>1 {print $1, $2}' | sort); fi
+  # does it really read the new folder? If it still read the old one, deleting that would be the end of your models
+  if [ "$after" != "$before" ] || ! sudo grep -q " $from " "/proc/$(systemctl show -p MainPID --value ollama)/mountinfo"; then
+    sudo rm -f "$PLACE"; sudo systemctl daemon-reload; sudo systemctl restart ollama
+    die "Ollama did not find its models in the new place, so it is back to the old one. Nothing was removed."
+  fi
+  sudo find "$from" -mindepth 1 -delete                  # seen from here this is still the old folder; Ollama looks at the new one
+  ollama list >/dev/null 2>&1 && [ "$(ollama list | awk 'NR>1 {print $1, $2}' | sort)" = "$before" ] || die "something is wrong after the move. The models are in $ROOMY/models. Send me this line."
+  ok "moved: $(printf '%s\n' "$before" | grep -c .) model(s). System partition: $(gb "$SMALL") GB free, /home: $(gb /home) GB free"
+}
+
 row() { /usr/bin/python3 "$BIN/s10-hand-brain" --exam "$1" 2>/dev/null | tail -1; }      # "right seconds name"
 
 swap() {
   local new="$1" old light root free size answer a b one use
   old=$(cat "$STORE/model" 2>/dev/null || true)
-  root=/var/lib/ollama; [ -d "$root" ] || root="$HOME"
-  free=$(( $(df --output=avail -k "$root" | tail -1) / 1048576 ))
+  [ -z "${FRESH:-}" ] || roomy || true
+  root=$(where); free=$(gb "$root")
   if ! ollama show "$new" >/dev/null 2>&1; then
+    if [ "$free" -lt 15 ] && roomy; then root=$(where); free=$(gb "$root"); fi
     [ "$free" -ge 10 ] || die "only $free GB free where the models are ($root); this needs 10. Nothing was changed."
     say "1. The download (about 6.5 GB, $free GB are free). The old model stays until the new one is tested."
     ollama pull "$new" || die "the download did not work. Nothing was changed."
@@ -65,7 +103,10 @@ swap() {
   b=$(row "$light") || true
   printf '%s\n' "$a" "$b" | awk 'NF {printf "  %2d of 22 right, %5s s per answer   %s\n", $1, $2, $3}'
   [[ $b =~ ^[0-9]+\ [0-9.]+\ .+$ ]] || die "the new model could not do the exam (memory full? close your browser and run this again). Your old one is still in use."
-  if [ -n "$a" ] && [ "$light" != "$old" ]; then
+  if [ -n "${FRESH:-}" ]; then
+    [ "${b%% *}" -ge 13 ] || die "it got only ${b%% *} of 22, that is too bad for Win+H. Nothing was deleted, your old model stays in use. Send me these lines."
+    use="$light"
+  elif [ -n "$a" ] && [ "$light" != "$old" ]; then
     if [ "$(awk -v a="$a" -v b="$b" 'BEGIN {split(a, x); split(b, y); print (y[1] + 0 < x[1] + 0 || y[2] > 2.5 * x[2] + .5)}')" = 1 ]; then
       echo "  My advice: keep the old one for Win+H. The new one is slower or makes more mistakes in this job."
     fi
@@ -75,6 +116,23 @@ swap() {
   /usr/bin/python3 "$BIN/s10-hand-brain" --tune >/dev/null 2>&1 || true
   ok "the hand now thinks with $use"
 
+  if [ -n "${FRESH:-}" ]; then
+    local gone=() keep name
+    while read -r one; do
+      keep=""
+      for name in $FRESH; do [[ $one != "$name" && $one != "$name":* ]] || keep=1; done      # every version of it
+      [ "$one" = "$use" ] || [ -n "$keep" ] || gone+=("$one")
+    done < <(ollama list | awk 'NR>1 {print $1}')
+    say "3. The old models"
+    for name in $FRESH; do ok "$name stays"; done
+    if [ ${#gone[@]} -gt 0 ]; then
+      printf '  goes: %s\n' "${gone[@]}"
+      echo "  One you made yourself can't be downloaded again. If you see one of yours in this list, say n."
+      if ask "Delete these ${#gone[@]}?"; then for one in "${gone[@]}"; do ollama rm "$one" >/dev/null && ok "$one is gone"; done; else echo "  kept"; fi
+    fi
+    ok "$(gb "$root") GB free where the models are"
+    return
+  fi
   say "3. The others. Nothing goes without your y."
   while read -r one size; do
     [ "$one" != "$use" ] || continue
@@ -84,7 +142,7 @@ swap() {
     elif [[ $one == *embed* ]]; then answer="Delete $one ($size)? It is for searching in documents; another project of yours may use it."; fi
     if ask "$answer"; then ollama rm "$one" >/dev/null && ok "$one is gone"; else echo "  kept: $one"; fi
   done < <(ollama list | awk 'NR>1 {print $1, $3 $4}')
-  free=$(( $(df --output=avail -k "$root" | tail -1) / 1048576 )); ok "$free GB free now"
+  ok "$(gb "$root") GB free now"
 }
 
 # Ollama runs as its own user. Your home folder is closed to other users (s10-privacy), so its models may not live in there.
@@ -137,8 +195,22 @@ if [ "${1:-}" = --exam ]; then
   exit
 fi
 
-if [ "${1:-}" = --swap ]; then
+if [ "${1:-}" = --home ]; then
   ollama list >/dev/null 2>&1 || die "Ollama does not answer:  systemctl status ollama"
+  [ ! -e "$PLACE" ] || { ok "the models are on /home already"; exit; }
+  roomy || echo "  not moved"
+  exit
+fi
+if [ "${1:-}" = --swap ] || [ "${1:-}" = --fresh ]; then
+  ollama list >/dev/null 2>&1 || die "Ollama does not answer:  systemctl status ollama"
+  if [ "$1" = --fresh ]; then
+    [ $# -gt 1 ] || die "say which models stay, for example:  s10-hand-setup --fresh comb-llm"
+    shift; FRESH="$*"; set --
+    for name in $FRESH; do
+      ollama list | awk -v n="$name" 'NR>1 && ($1 == n || index($1, n ":") == 1) {found = 1} END {exit !found}' ||
+        die "there is no model called $name, so I stop before anything is touched. You have: $(ollama list | awk 'NR>1 {printf "%s  ", $1}')"
+    done
+  fi
   swap "${2:-hf.co/teddy19032/Ornith-1.5-9B-heretic-GGUF:Q4_K_M}"
   pkill -f "^/usr/bin/python3 .*/s10-hand( --warm)?$" 2>/dev/null || true
   setsid -f /usr/bin/python3 "$BIN/s10-hand" --warm >/dev/null 2>&1

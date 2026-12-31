@@ -182,6 +182,8 @@ the screen, and `niri-computer-use` presses them. You see the hand go there firs
 - `s10-hand-setup --allow off` drops the Allow click for this program only (`on` brings it back).
 - `s10-hand-setup` installs the speech model and lets every installed model do an exam; the best one is used.
   `s10-hand-setup --swap` changes to another model safely: download, exam of old and new, you choose, then it asks for every old one whether it may go.
+  `s10-hand-setup --fresh comb-llm` does all of it at once and keeps only the new model and the ones you name.
+  When the system partition is nearly full it offers to move the models to `/home/ollama` first (undo: delete `z-s10-place.conf` in `/etc/systemd/system/ollama.service.d` after copying them back).
   `s10-hand-setup --exam qwen3.5:4b` tries one more. Names it hears wrong go into `my-words.txt`, one per line.
 
 ## Volume, music, disk space
@@ -190,7 +192,7 @@ Volume, microphone and brightness keys show one slider (`s10-osd`): drag it, scr
 in steps of 5 and stop at 100 %; Shift + volume up goes on to 150 %. The number is read back from the system each time.
 
 `s10-media` decides what counts as music for the bar, the widget, the dashboard and the lock screen: a browser tab without an
-artist or channel is left out. `s10-clean` (or `tidy`) shows what can go, asks once, and deletes only caches, old package
+artist or channel is left out. `s10-clean --root` does the same for the system partition and offers to move the AI models to `/home`. `s10-clean` (or `tidy`) shows what can go, asks once, and deletes only caches, old package
 versions, trash older than a week and Downloads copies that are identical to files in this repo's history. Your own big folders are only listed.
 
 `s10-btfix` stops the Bluetooth chip from auto-suspending and restarts it when its firmware fails to load

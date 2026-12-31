@@ -948,12 +948,25 @@ class HandTests(unittest.TestCase):
         for said, keys in (("copy the last two commands output and send it to claude", True), ("copy the output from terminal and paste it to claude", False)):
             self.assertEqual(("keys", "Return") in self.b.reflexes(said), keys, said)
 
+    def test_cleaning_the_system_never_touches_the_boot(self):
+        import subprocess
+        clean = (Path(__file__).resolve().parents[1] / ".local/bin/s10-clean").read_text()
+        guard = self.b.re.search(r"BOOT='(.+)'", clean)[1]
+        for name in ("linux", "linux-lts-headers", "linux-firmware", "intel-ucode", "nvidia-open-dkms", "nvidia-utils", "systemd", "mkinitcpio", "efibootmgr", "niri"):
+            self.assertTrue(self.b.re.fullmatch(guard.strip("^$"), name), name)
+        self.assertFalse(self.b.re.fullmatch(guard.strip("^$"), "go"))
+        self.assertNotRegex(clean, r"volume prune|system prune|/boot/")
+        out = subprocess.run(["bash", "-c", "echo '==> finished dry run: 9 candidates (disk space saved: 3.21 GiB)' | grep -oE 'disk space saved: [^)]*' | sed 's/.*: //; s/ //; s/iB//' | numfmt --from=iec"],
+                             capture_output=True, text=True).stdout
+        self.assertGreater(int(out), 3_000_000_000)
+
     def test_a_model_is_only_used_when_its_name_is_complete(self):
         """The hand looks for the exact name: without ":latest" it would quietly go on with the old model."""
         setup = (Path(__file__).resolve().parents[1] / ".local/bin/s10-hand-setup").read_text()
         self.assertIn('/-/g\'):latest"', setup)
         self.assertLess(setup.index('ollama pull "$new"'), setup.index("ollama rm"))      # nothing goes before the new one is there
-        self.assertEqual(setup.count("ollama rm"), 1)
+        self.assertEqual(setup.count("ollama rm"), 2)
+        self.assertIn('if ask "Delete these ${#gone[@]}?"; then for one in', setup)      # the list is shown first
         self.assertIn('if ask "$answer"; then ollama rm', setup)
 
     def test_an_app_that_has_just_started(self):
