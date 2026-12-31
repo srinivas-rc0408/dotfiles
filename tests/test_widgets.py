@@ -1738,10 +1738,10 @@ class HandTests(unittest.TestCase):
 
     def test_what_you_said_reaches_the_model(self):
         agent = self.agent([{"action": "done", "text": "ok"}], ('- label "Inbox"',))
-        agent.memory.remember("Asha is my sister")
+        agent.memory.remember("Asha is my manager")
         agent.memory.wishes = lambda: "Write short mails."
         agent.run("reply to this mail and say thank you")
-        for part in ("Asha is my sister", "Write short mails.", "TASK: reply to this mail and say thank you", "- Inbox"):
+        for part in ("Asha is my manager", "Write short mails.", "TASK: reply to this mail and say thank you", "- Inbox"):
             self.assertIn(part, agent.mind.prompts[0])
 
     def test_the_exam_can_tell_good_from_bad(self):
@@ -1754,8 +1754,30 @@ class HandTests(unittest.TestCase):
         self.assertLess(self.b.exam(Lazy())[0], 6)
         for goal, _done, (_w, _h, elements, texts), good in self.b.EXAM:      # every right answer exists on its screen
             for action, word in good:
-                if action in ("click", "write") and word not in ("usb", "srinivas", "s@example.com", "15000"):
+                if action in ("click", "write") and word not in ("usb", "arjun", "a@example.com", "15000"):
                     self.assertTrue(any(word in e["name"].lower() for e in elements), goal)
+
+    def test_it_works_on_another_desktop_too(self):
+        """Without the programs of this one: what most people have for the same job, else a clear answer. Never a crash."""
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(self.b, "HOME", Path(folder)), mock.patch.object(self.b, "__file__", folder + "/bin/x"):
+            with mock.patch.object(self.b.shutil, "which", lambda name: name if name in ("pavucontrol", "rofi") else None):
+                self.assertEqual(self.b.program("s10-audio"), ["pavucontrol"])
+                self.assertEqual(self.b.program("launcher"), ["rofi", "-show", "drun"])
+                for name, says in (("s10-wifi", "nm-connection-editor"), ("s10-dash-toggle", "not on this computer")):
+                    with self.assertRaisesRegex(self.b.Trouble, says):
+                        self.b.program(name)
+                agent = self.agent([])
+                ran = []
+                agent.sh = lambda *args: ran.append(args) or True
+                self.b.Agent.do(agent, "volume", "up 10")
+                self.b.Agent.do(agent, "brightness", "40")
+                self.assertEqual(ran, [("wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "10%+"), ("brightnessctl", "-q", "-n1%", "set", "40%")])
+
+    def test_the_box_never_opens_a_whole_home(self):
+        """Cloned to ~/agent, the program sits in ~/agent/bin: anything above that folder would be your documents."""
+        source = Path(self.b.__file__).read_text()
+        self.assertTrue("[Path(__file__).resolve().parent]" in source)
+        self.assertFalse("__file__).resolve().parent.parent" in source or "__file__).resolve().parents" in source)
 
     def test_the_lock_box(self):
         """In its own process, because the box cannot be opened again."""

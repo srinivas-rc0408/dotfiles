@@ -56,8 +56,9 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("GtkLayerShell", "0.1")
 from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, GtkLayerShell as Layer, Pango  # noqa: E402
 
-kit = load("s10-panels")
+kit = load("s10-hand-kit" if Path(__file__).resolve().with_name("s10-hand-kit").exists() else "s10-panels")
 WIDTH, FACE = 560, 58
+PEARL_FILE = Path(__file__).resolve().parents[1] / "assets/pearl.raw"
 PACK = Path(__file__).resolve().parents[2] / "system/usr/share/plymouth/themes/s10/frames.zip"
 CSS = b"""
 .hand.page { background: none; padding: 8px; }
@@ -116,7 +117,7 @@ class Face(kit.Canvas):
         super().__init__(FACE, FACE)
         self.mood, self.t, self.level, self.loud, self.open_, self.busy = "idle", 0., 0., 0., 0., 0.
         self.look, self.gaze, self.blink = [0., 0.], [0., 0.], 2.
-        data = bytearray(zipfile.ZipFile(PACK).read("power/pearl-0.raw"))
+        data = bytearray(PEARL_FILE.read_bytes() if PEARL_FILE.exists() else zipfile.ZipFile(PACK).read("power/pearl-0.raw"))
         side = math.isqrt(len(data))
         big = cairo.ImageSurface.create_for_data(data, cairo.FORMAT_A8, side, side, side)
         scale, size = 2 * .27, int(FACE * 2)           # drawn once at twice the size: sharp on any screen
@@ -908,7 +909,7 @@ def plain(text):
 
 
 def direct(text, commands, folder):
-    """What you said instead of yes, for example "only the second one" or "in Linux-Customizations": (commands, folder), or None when it is not understood."""
+    """What you said instead of yes, for example "only the second one" or "in Demo-Project": (commands, folder), or None when it is not understood."""
     if hit := re.search(r"\bonly (?:the )?(\w+)", text, re.I):
         n = brain.nth(hit[1])
         return ([commands[n - 1 if n < 9 else -1]], folder) if n and (n <= len(commands) or n == 9) else None
@@ -917,11 +918,15 @@ def direct(text, commands, folder):
         return ([c for i, c in enumerate(commands, 1) if i != n], folder) if n and n <= len(commands) and len(commands) > 1 else None
     if hit := re.search(r"\b(?:in|from|path|folder|directory)(?: is)?(?: the| my)? (?:folder |path |directory )?([~/\w. -]+?)(?: folder| directory)?(?:[, ]+(?:please|instead))?[.!]?$", text.strip(), re.I):
         name = hit[1].strip()
-        same = lambda n: re.sub(r"[\W_]", "", n.lower())      # noqa: E731  "Linux customizations" is Linux-Customizations
+        same = lambda n: re.sub(r"[\W_]", "", n.lower())      # noqa: E731  "demo project" is Demo-Project
         places = [Path(name).expanduser()] if name[0] in "~/" else [p for base in (Path.home(), Path.home() / "Documents", Path.home() / "Downloads") if base.is_dir()
                                                                  for p in base.iterdir() if same(p.name) == same(name)]
         return next(((commands, p) for p in places if p.is_dir()), None)
     return None
+
+
+def terminal():
+    return next((t for t in ("ghostty", "kitty", "alacritty", "foot", "konsole") if shutil.which(t)), "xterm")
 
 
 def run_in_terminal(commands, folder, stopped):
@@ -934,7 +939,7 @@ def run_in_terminal(commands, folder, stopped):
     (place / "all.sh").write_text(f"end() {{ echo $code > {place}/code.new; mv {place}/code.new {place}/code; [ $code = 0 ] && {{ printf '\\n\\033[2mDone. This window closes itself.\\033[0m'; read -r -t 6 _; exit; }}; printf '\\n\\033[2mFinished (%s). Press Enter to close.\\033[0m' $code; read -r _; exit; }}\n"
                                   f"trap 'code=closed; echo closed > {place}/code; exit' HUP TERM\ncd {shlex.quote(str(folder))} || {{ code=1; end; }}\n" + "\n".join(steps) + "\nend\n")
     try:
-        subprocess.run(["niri", "msg", "action", "spawn", "--", "ghostty", "-e", "bash", str(place / "all.sh")], check=True, capture_output=True, timeout=5)
+        subprocess.run(["niri", "msg", "action", "spawn", "--", terminal(), "-e", "bash", str(place / "all.sh")], check=True, capture_output=True, timeout=5)
         while not (place / "code").exists():
             if stopped():
                 return {"error": "Stopped. The command may still run in its terminal."}
@@ -1301,7 +1306,7 @@ class Panel:
         keep, folder = kit.button("Save", self.save_settings, "go"), kit.button("Forget what worked", self.forget)
         buttons = kit.box(False, 10, folder, kit.button("Sign in to websites", self.sign_in))
         buttons.pack_end(keep, False, False, 0)
-        self.names = Gtk.Entry(placeholder_text="Rahul, REVA University, ...")
+        self.names = Gtk.Entry(placeholder_text="Rahul, the name of your university, ...")
         inside = kit.box(True, 8, kit.label("What it should always do"), paper, kit.label("Names it should hear right"),
                          kit.add_class(kit.box(True, 0, self.names), "paper"), kit.label("What you told it (say: remember that ...)"), self.facts, buttons, self.about)
         inside.set_margin_top(14)
@@ -1610,7 +1615,7 @@ class Panel:
     def mic_click(self, *_):
         if not Ear.there():
             self.close()
-            subprocess.Popen(["niri", "msg", "action", "spawn", "--", "ghostty", "-e", "bash", str(Path(BRAIN).with_name("s10-hand-setup"))])
+            subprocess.Popen(["niri", "msg", "action", "spawn", "--", terminal(), "-e", "bash", str(Path(BRAIN).with_name("s10-hand-setup"))])
         elif self.mic_on:
             self.mic_off()
             self.view()
@@ -1872,7 +1877,7 @@ class Panel:
                 back, hint = False, ""
                 continue
             changed = direct(slot[1], commands, folder)      # you directed it: shown again before anything runs
-            commands, folder, hint = (*changed, "") if changed else (commands, folder, "Say yes, no, \"only the second one\" or \"in Linux-Customizations\"")
+            commands, folder, hint = (*changed, "") if changed else (commands, folder, "Say yes, no, \"only the second one\" or \"in Demo-Project\"")
 
     # ---- the background
     def job(self, m):
@@ -2139,7 +2144,7 @@ def check():
     print("\nMeasured on this laptop (about half a minute, nothing is clicked):")
     subprocess.run([sys.executable, BRAIN, "--health"])
     switch = subprocess.run(["busctl", "--user", "get-property", "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status", "IsEnabled"], capture_output=True, text=True).stdout.strip()
-    line(switch == "b true", "apps may tell the names of their buttons", "apps do not tell the names of their buttons: restart the hand (s10-apply)")
+    line(switch == "b true", "apps may tell the names of their buttons", "apps do not tell the names of their buttons: close the hand and start it again")
     return 0 if all(fine) else 1
 
 

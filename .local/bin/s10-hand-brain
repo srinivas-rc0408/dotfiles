@@ -36,7 +36,8 @@ from pathlib import Path
 
 HOME = Path.home()
 STORE = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local/share") / "s10-hand"
-SERVER = os.environ.get("S10_HAND_SERVER") or str(HOME / ".local/bin/niri-computer-use")
+SERVER = os.environ.get("S10_HAND_SERVER") or next((str(p) for p in (HOME / ".local/bin/niri-computer-use", HOME / ".cargo/bin/niri-computer-use") if p.exists()),
+                                                  shutil.which("niri-computer-use") or str(HOME / ".local/bin/niri-computer-use"))
 OLLAMA = os.environ.get("S10_HAND_OLLAMA") or "http://127.0.0.1:11434"
 MODELS = ("s10-hand:latest", "qwen3.5:4b", "qwen3:4b-instruct", "qwen3.5:2b")      # the first one that is installed; s10-hand-setup can choose better
 STEPS, SHOWN, WORDS = 40, 60, 36                    # actions per task; elements and texts shown to the model
@@ -95,6 +96,22 @@ def number(words):
     if not parts or None in parts:
         return None
     return 100 if parts[-1] == 100 else sum(parts)
+
+
+INSTEAD = {"s10-wifi": ("nm-connection-editor", "iwgtk"), "s10-bt": ("blueman-manager", "overskride", "blueberry"), "s10-audio": ("pwvucontrol", "pavucontrol"),
+           "s10-power": ("wlogout", "nwg-bar"), "s10-lock": ("swaylock", "hyprlock", "gtklock", "waylock"), "launcher": ("fuzzel", "rofi -show drun", "wofi --show drun")}
+
+
+def program(line):
+    """The words to start a helper: the one of this desktop, else what most people have for the same job, else a clear answer."""
+    name, *rest = line.split()
+    for folder in (HOME / ".local/bin", Path(__file__).resolve().parent):
+        if (folder / name).exists():
+            return [str(folder / name), *rest]
+    for other in (line, *INSTEAD.get(name, ())):
+        if shutil.which(other.split()[0]):
+            return other.split()
+    raise Trouble(f"There is no program for that here. Install one of: {', '.join(o.split()[0] for o in INSTEAD[name])}." if name in INSTEAD else "That needs a program that is not on this computer.")
 
 
 def reminders(rows=None):
@@ -1426,7 +1443,6 @@ class Agent:
 
     # ---- reflexes
     def do(self, kind, value):
-        here = HOME / ".local/bin"
         if kind == "app":
             return self.open_app(value)
         if kind in ("sum", "sorry"):
@@ -1473,8 +1489,7 @@ class Agent:
             if words == "clipboard":
                 self.must("niri", "msg", "action", "spawn-sh", "--", "cliphist list | rofi -dmenu -p clipboard | cliphist decode | wl-copy")
             else:
-                first, *rest = words.split()
-                self.must("niri", "msg", "action", "spawn", "--", str(here / first) if (here / first).exists() else first, *rest)
+                self.must("niri", "msg", "action", "spawn", "--", *program(words))
             return {"recording": "Draw the area to record.", "recording off": "Saved in Videos, Recordings."}.get(value) or f"Here is {'Wi-Fi' if value.startswith('wi') and 'fi' in value else value}."
         if kind == "newest":
             got = self.view.service("newest")
@@ -1494,7 +1509,7 @@ class Agent:
             self.hand.call("key", keys=["Return"], expect={"window_id": here["id"]} if here else "none")
             return "Asked Claude." if "can't check" not in said else "Asked Claude, but I can't check it."
         if kind == "power":
-            self.must("niri", "msg", "action", "spawn", "--", str(here / "s10-power"))
+            self.must("niri", "msg", "action", "spawn", "--", *program("s10-power"))
             return "Here is the power menu. You choose."
         if kind == "folder":
             self.go_to(str(HOME / value))
@@ -1527,11 +1542,18 @@ class Agent:
         if kind in ("volume", "brightness"):
             if value.startswith(("up", "down")):
                 way, _, much = value.partition(" ")
-                self.must(str(here / ("s10-vol" if kind == "volume" else "s10-bright")), way, much or "10")
+                try:
+                    self.must(*program("s10-vol" if kind == "volume" else "s10-bright"), way, much or "10")
+                except Trouble:                       # a desktop without these two
+                    sign = "+" if way == "up" else "-"
+                    self.must(*(("wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@") if kind == "volume" else ("brightnessctl", "-q", "-n1%", "set")), f"{much or 10}%{sign}")
             elif kind == "volume":
                 self.must("pactl", "set-sink-volume", "@DEFAULT_SINK@", value + "%")
             else:
-                self.must(str(here / "s10-bright"), "set", value)
+                try:
+                    self.must(*program("s10-bright"), "set", value)
+                except Trouble:
+                    self.must("brightnessctl", "-q", "-n1%", "set", value + "%")
             return f"{kind.capitalize()} {value.replace(' ', ' by ') if value.startswith(('up', 'down')) else value + '%'}."
         if kind == "search":
             site, words = value.split("\n", 1)
@@ -1562,14 +1584,20 @@ class Agent:
             if note.startswith(("failed", "not allowed")):
                 raise Trouble(f"That did not work: {note.split(': ', 1)[-1]}")
             return line[0].upper() + line[1:] + "."
+        if kind == "lock":
+            try:
+                self.must("niri", "msg", "action", "spawn", "--", *program("s10-lock"))
+            except Trouble:
+                self.must("loginctl", "lock-session")
+            return "Locked."
         simple = {"mute": ("pactl", "set-sink-mute", "@DEFAULT_SINK@", value), "screenshot": ("niri", "msg", "action", "screenshot-screen"),
-                  "lock": ("niri", "msg", "action", "spawn", "--", str(here / "s10-lock")), "media": (str(here / "s10-media"), *value.split()), "fullscreen": ("niri", "msg", "action", "fullscreen-window"),
+                  "media": (str(Path(__file__).resolve().with_name("s10-media")), *value.split()), "fullscreen": ("niri", "msg", "action", "fullscreen-window"),
                   "workspace": ("niri", "msg", "action", "focus-workspace", value), "close": ("niri", "msg", "action", "close-window")}
         if kind == "media" and not self.sh(*simple[kind]):
             raise Trouble("Nothing is there to play. Say for example: play lofi on YouTube." if value.startswith("play") else "Nothing is playing.")
         if kind != "media":
             self.must(*simple[kind])
-        return {"mute": "Muted." if value == "1" else "Sound is on.", "screenshot": "Screenshot saved.", "lock": "Locked.", "media": {"pause": "Paused.", "play": "Playing.", "next": "Next.", "previous": "The one before."}.get(value, "Done."),
+        return {"mute": "Muted." if value == "1" else "Sound is on.", "screenshot": "Screenshot saved.", "media": {"pause": "Paused.", "play": "Playing.", "next": "Next.", "previous": "The one before."}.get(value, "Done."),
                 "fullscreen": "Done.", "workspace": f"Workspace {value}.", "close": "Closed."}[kind]
 
     # ---- plain steps inside an app: no model, one look
@@ -3542,8 +3570,8 @@ EXAM = (
     ("show me what other people think of this product", (), screen("brave", *SHOP), [("click", "reviews")]),
     ("what is 48 times 12", ("open calculator",), screen("kcalc", *CALC, texts=("0",)), [("type", "48")]),
     ("what is 48 times 12", ("open calculator", "type 48*12 and press Enter"), screen("kcalc", *CALC, texts=("576",)), [("done", "576")]),
-    ("fill in my first name, it is Srinivas", (), screen("brave", *FORM), [("write", "srinivas")]),
-    ("fill in first name Srinivas and email s@example.com", ('write entry "First name": Srinivas',), screen("brave", *FORM), [("write", "s@example.com")]),
+    ("fill in my first name, it is Arjun", (), screen("brave", *FORM), [("write", "arjun")]),
+    ("fill in first name Arjun and email a@example.com", ('write entry "First name": Arjun',), screen("brave", *FORM), [("write", "a@example.com")]),
     ("turn off the news checkbox", (), screen("brave", *FORM), [("click", "send me news")]),
     ("go to the music", (), screen("brave", *MAIL), [("focus_window", "3")]),
     ("open the calculator and add 5 and 9", (), screen("brave", *MAIL), [("open_app", "calc")]),
@@ -3603,7 +3631,7 @@ def box():
     run = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
     STORE.mkdir(parents=True, exist_ok=True, mode=0o700)
     may_read = [Path(p) for p in ("/usr", "/etc", "/opt", "/proc", "/sys", "/run", "/bin", "/sbin", "/lib", "/lib64", "/var/lib/flatpak", "/var/cache/fontconfig")]
-    may_read += [HOME / p for p in (".local/bin", ".icons", ".themes", ".fonts", ".XCompose")] + [Path(__file__).resolve().parent.parent.parent]
+    may_read += [HOME / p for p in (".local/bin", ".icons", ".themes", ".fonts", ".XCompose")] + [Path(__file__).resolve().parent]      # only its own folder: one level more could be your whole home
     may_read += [conf / p for p in ("gtk-3.0", "gtk-4.0", "fontconfig", "dconf", "mimeapps.list", "kdeglobals", "pulse", "niri")]
     may_read += [share / p for p in ("applications", "icons", "fonts", "themes", "uv", "flatpak", "mime")]
     may_change = [run, STORE, Path("/dev"), cache / "fontconfig", cache / "mesa_shader_cache", cache / "gstreamer-1.0"]
