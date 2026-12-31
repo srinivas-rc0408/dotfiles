@@ -3,6 +3,7 @@ import datetime as dt
 import os
 import runpy
 import tempfile
+import time
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -793,6 +794,61 @@ class HandTests(unittest.TestCase):
         agent.run("answer the second mail there")
         self.assertIn(("click", {"screenshot_ref": "s", "x": 70, "y": 110}), agent.hand.calls)
 
+    def test_things_people_say_in_passing(self):
+        """From a list of 136 everyday requests: these were done wrong or not understood."""
+        for said, want in {"stop": ("media", "pause"), "stop the music": ("media", "pause"), "resume": ("media", "play"), "skip 10 seconds": ("media", "position 10+"),
+                           "go back 10 seconds": ("media", "position 10-"), "rewind a minute": ("media", "position 60-"), "play it from the beginning": ("media", "position 0"),
+                           "turn the volume all the way up": ("volume", "100"), "turn the sound back on": ("mute", "0"), "dim the screen": ("brightness", "down 10"),
+                           "move this window to the next workspace": ("niri", "move-window-to-workspace-down"), "check my mail": ("url", "https://mail.google.com"),
+                           "how much ram is free": ("fact", "ram"), "how much space is left": ("fact", "space"), "whats the date today": ("fact", "date"),
+                           "find ram prices on flipkart": ("search", "flipkart\nram prices"), "go to linkedin and search for ai internships": ("search", "linkedin\nai internships"),
+                           "connect to wifi": ("desk", "wifi"), "start screen recording": ("desk", "recording"), "stop recording": ("desk", "recording off"),
+                           "open the calculator and do 45 times 3": ("sum", "45 × 3 = 135"), "open the latest downloaded file": ("newest", ""), "show me all the numbers": ("numbers", ""),
+                           "read this to me": ("read", "read this to me"), "cancel all my reminders": ("timer", "off"), "go back two tabs": ("keys", "ctrl+shift+Tab ctrl+shift+Tab")}.items():
+            self.assertEqual(self.b.reflexes(said), [want], said)
+        kinds = lambda said: [k for k, _ in self.b.reflexes(said) or []]      # noqa: E731
+        self.assertEqual(kinds("paste the terminal output here"), ["copy", "paste"])
+        self.assertEqual(kinds("copy the error and ask claude to fix it"), ["copy", "paste", "type"])
+        self.assertEqual(kinds("run the last command from claude"), ["handoff"])
+        self.assertEqual(self.b.reflexes("how much ram is free and how much space is left"), [("fact", "ram"), ("fact", "space")])
+        self.assertEqual(kinds("stop the music and dim the screen"), ["media", "brightness"])
+        self.assertTrue(self.b.reflexes("remind me at 6 pm to call amma and send the photos")[0][1].endswith("\ncall amma and send the photos"))
+        self.assertEqual(self.b.reflexes("open telegram and open claude side by side"), [("app", "telegram"), ("app", "claude")])
+        self.assertTrue(set(v.split()[0] for v in self.b.PANELS.values()) - {"swaync-client", "clipboard"} <= {p.name for p in (Path(__file__).resolve().parents[1] / ".local/bin").iterdir()})
+
+    def test_reminders_by_the_clock(self):
+        now = time.mktime((2026, 12, 31, 11, 45, 0, 0, 0, -1))
+        real, self.b.time.time = self.b.time.time, lambda: now
+        try:
+            for said, when, words in (("remind me at 6 pm to call amma", (31, 18, 0), "call amma"), ("remind me tomorrow morning to submit the assignment", (32, 9, 0), "submit the assignment"),
+                                      ("wake me up at 7", (32, 7, 0), "Time to get up"), ("remind me at 12 tonight to wish everyone", (32, 0, 0), "wish everyone"),
+                                      ("remind me tomorrow to pay the fee at 10 am", (32, 10, 0), "pay the fee"), ("remind me at 5", (31, 17, 0), "Your reminder"),
+                                      ("remind me to buy 2 eggs tonight", (31, 21, 0), "buy 2 eggs"), ("remind me to call the bank tomorrow at 5", (32, 17, 0), "call the bank")):
+                (kind, value), = self.b.reflexes(said)
+                seconds, text = value.split("\n")
+                self.assertEqual((kind, now + int(seconds), text), ("timer", time.mktime((2026, 12, when[0], when[1], when[2], 0, 0, 0, -1)), words), said)
+            self.assertIsNone(self.b.reflexes("remind me at 25 to eat"))
+        finally:
+            self.b.time.time = real
+
+    def test_reminders_and_routines_are_kept(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(self.b, "STORE", Path(folder)):
+            self.assertEqual(self.b.reminders(), [])
+            self.b.reminders([[5, "tea"]])
+            self.assertEqual((self.b.reminders(), (Path(folder) / "reminders.json").stat().st_mode & 0o777), ([[5.0, "tea"]], 0o600))
+            (Path(folder) / "reminders.json").write_text("broken")
+            self.assertEqual(self.b.reminders(), [])
+            said = self.b.routine("save the last two steps as my morning setup", ["volume 20", "open claude", "open github"])
+            (kind, value), = self.b.reflexes(said)
+            memory = self.b.Memory(Path(folder) / "memory.json")
+            memory.teach(*value.split("\n", 1))
+            for way in ("my morning setup", "run my morning setup", "start morning setup"):
+                self.assertEqual(memory.meant(way), "open claude, then open github", way)
+            self.assertEqual(memory.meant("open claude"), "open claude")
+            self.assertEqual(self.b.reflexes("when I say good night, mute, then lock the screen"), [("teach", "good night\nmute, then lock the screen")])
+            self.assertTrue(memory.unteach("morning setup"))
+            self.assertEqual(memory.meant("my morning setup"), "my morning setup")
+
     def test_what_belongs_where(self):
         apps, mine = [("org.telegram.desktop.desktop", "Telegram", ""), ("brave-browser.desktop", "Brave", "")], [{"app_id": "org.telegram.desktop"}, {"app_id": "brave-browser"}]
         for text, want in {"open brave": "screen", "volume 40": "screen", "summarise this page": "screen", "press page down 3 times": "screen", "scroll down until you see the price": "screen",
@@ -1010,7 +1066,7 @@ class HandTests(unittest.TestCase):
             "Move this window to workspace 2": ("niri", "move-window-to-workspace 2"), "Turn off Bluetooth": ("radio", "bluetooth off"), "What time is it?": ("fact", "time"),
             "How much battery is left?": ("fact", "battery"), "Open downloads folder": ("folder", "Downloads"), "Open a new chat in Claude": ("newchat", "Claude"),
             "Remind me in 10 minutes to drink water": ("timer", "600\ndrink water"), "Play Believer by Imagine Dragons": ("watch", "Believer by Imagine Dragons\n1\n"),
-            "Skip this ad": ("click", "skip"), "Play some music": ("media", "play-pause"), "Shut down the laptop": ("power", ""), "Open the first result": ("pick", "1"),
+            "Skip this ad": ("click", "skip"), "Play some music": ("media", "play"), "Shut down the laptop": ("power", ""), "Open the first result": ("pick", "1"),
             "Next tab": ("keys", "ctrl+Tab"), "New tab": ("keys", "ctrl+t"), "Play the next song": ("media", "next"), "Go to the YouTube tab": ("tab", "YouTube"),
         }.items():
             self.assertEqual(self.b.reflexes(said), [want], said)

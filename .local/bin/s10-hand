@@ -951,6 +951,19 @@ def run_in_terminal(commands, folder, stopped):
         shutil.rmtree(place, ignore_errors=True)
 
 
+OPENS = {".pdf", ".docx", ".doc", ".odt", ".xlsx", ".xls", ".ods", ".csv", ".pptx", ".ppt", ".odp", ".txt", ".md", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".mkv", ".webm", ".mp3", ".m4a", ".wav", ".zip", ".epub", ".ipynb"}
+
+
+def newest():
+    """The newest file in Downloads, if it is one that is only looked at. Nothing that could start a program."""
+    folder = Path.home() / "Downloads"
+    files = [p for p in folder.iterdir() if p.is_file() and not p.name.startswith(".")] if folder.is_dir() else []
+    last = max(files, key=lambda p: p.stat().st_mtime, default=None)
+    if last and last.suffix.lower() not in OPENS:
+        return {"error": f"The newest file is {last.name}. I don't open that kind by voice."}
+    return {"path": str(last)} if last else {}
+
+
 def downloaded(since, wait=30):
     """Names of the files that arrived in Downloads since then, once they are complete."""
     folder, end = Path.home() / "Downloads", time.time() + wait
@@ -1127,6 +1140,8 @@ class Panel:
         self.build()
         self.pointer = Pointer(self.stage)
         threading.Thread(target=open_eyes, daemon=True).start()
+        self.bell = 0
+        GLib.timeout_add(4000, self.ring)
         self.ear = Ear(self.heard)
         self.brain, self.spot, self.past, self.back = Brain(self.told), None, [], 0
         self.jobs, self.idle, self.asked_job, self.peeking = {}, None, None, 0
@@ -1657,7 +1672,7 @@ class Panel:
         """A short command that is complete as it stands: no need to wait whether more comes."""
         plain = brain.reflexes(text)
         return brain.Memory.key(text) in STOP | (YES | NO if self.answer else set()) or bool(plain) and all(
-            k in ("volume", "brightness", "mute", "media", "screenshot", "workspace", "fullscreen", "paste", "pick", "sum", "niri", "tabno", "radio", "fact", "sorry") or k == "watch" and v.split("\n")[1] != "0" or k == "numbers" or k == "click" and v[0] == "#" for k, v in plain)
+            k in ("volume", "brightness", "mute", "media", "timer", "desk", "screenshot", "workspace", "fullscreen", "paste", "pick", "sum", "niri", "tabno", "radio", "fact", "sorry") or k == "watch" and v.split("\n")[1] != "0" or k == "numbers" or k == "click" and v[0] == "#" for k, v in plain)
 
     def spoken(self, text):
         """A sentence of yours. While it works, it can be a stop, a correction, or the next task."""
@@ -1768,9 +1783,8 @@ class Panel:
                 self.face.feel("act")
         elif "hand" in message:
             self.pointer.go(*message["hand"])
-        elif "alarm" in message:
-            self.note(message["alarm"][:1].upper() + message["alarm"][1:], "Your timer", stay=True)
-            subprocess.Popen(["canberra-gtk-play", "-i", "alarm-clock-elapsed"], stderr=subprocess.DEVNULL) if shutil.which("canberra-gtk-play") else None
+        elif "reminders" in message:
+            self.ring()
         elif "marks" in message:
             self.pointer.number(message["marks"])
         elif "clear" in message:
@@ -1799,12 +1813,32 @@ class Panel:
                 self.finish("My brain stopped. Try again: it starts fresh.", False, False)
         return False
 
+    def ring(self):
+        """Tells you what is due, and wakes up again for the next one. What came due while the laptop was off or asleep is told late, not lost."""
+        rows, now = brain.reminders(), time.time()
+        due = [row for row in rows if row[0] <= now + .5]
+        if due:
+            brain.reminders([row for row in rows if row not in due])
+            for at, words in due:
+                self.note(words[:1].upper() + words[1:], "Your reminder" if now - at < 90 else f"This was for {time.strftime('%A, %-I:%M %p', time.localtime(at))}", stay=True)
+            if shutil.which("canberra-gtk-play"):
+                subprocess.Popen(["canberra-gtk-play", "-i", "alarm-clock-elapsed"], stderr=subprocess.DEVNULL)
+        if self.bell:
+            GLib.source_remove(self.bell)
+        left = [at for at, _ in rows if at > now + .5]
+        self.bell = GLib.timeout_add(int(max(300, min(20, min(left) - now) * 1000)), self.rung) if left else 0      # 20 s at most: a sleeping laptop stops the timer
+        return False
+
+    def rung(self):
+        self.bell = 0
+        return self.ring()
+
     # ---- what the brain may not do itself: it sits in the lock-box
     def serve(self, m):
-        if m["service"] in ("run", "downloads", "youtube", "playing"):
+        if m["service"] in ("run", "downloads", "youtube", "playing", "newest"):
             try:
                 got = (self.run(m["commands"], m.get("note", ""), m.get("back")) if m["service"] == "run" else youtube(m["words"], m["which"], m.get("skip") or ()) if m["service"] == "youtube"
-                       else playing() if m["service"] == "playing" else downloaded(m["since"]))
+                       else playing() if m["service"] == "playing" else newest() if m["service"] == "newest" else downloaded(m["since"]))
             except (OSError, ValueError, KeyError, subprocess.SubprocessError) as why:
                 got = {"error": f"That did not work ({type(why).__name__})."}
             GLib.idle_add(lambda: self.brain.order(served=got) and False)
@@ -2102,6 +2136,10 @@ def check():
         fine.append(line(True, f"the local AI answers: {brain.Mind().ready()}", ""))
     except brain.Trouble as why:
         fine.append(line(False, "", str(why)))
+    print("\nMeasured on this laptop (about half a minute, nothing is clicked):")
+    subprocess.run([sys.executable, BRAIN, "--health"])
+    switch = subprocess.run(["busctl", "--user", "get-property", "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status", "IsEnabled"], capture_output=True, text=True).stdout.strip()
+    line(switch == "b true", "apps may tell the names of their buttons", "apps do not tell the names of their buttons: restart the hand (s10-apply)")
     return 0 if all(fine) else 1
 
 

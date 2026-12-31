@@ -152,6 +152,10 @@ the screen, and `niri-computer-use` presses them. You see the hand go there firs
   "Copy the output from terminal and ask claude to explain it" also presses Enter, because you asked it to.
 - **Every day**: "increase the volume", "go to tab 2", "scroll to the top", "play lofi beats", "turn off bluetooth", "how much battery is left", "open downloads folder",
   "remind me in 10 minutes to drink water", "new chat in claude", "do it again", "repeat that three times", "keep scrolling down" (until you say stop).
+  "Skip 10 seconds", "stop the music", "dim the screen", "how much ram is free", "find ram prices on flipkart", "connect to wifi", "start screen recording", "open the latest download".
+- **Reminders** survive a restart (`~/.local/share/s10-hand/reminders.json`): "remind me at 6 pm to call amma", "wake me up at 7", "show my reminders", "cancel all my reminders".
+- **Routines**: do a few things, then "save the last three steps as my morning setup". Later: "run my morning setup", "what are my routines", "forget the routine morning setup".
+- **Does it work here?** `s10-hand --check` measures the model, the screen reader and every open app on this laptop. It clicks nothing.
 - **Claude and the terminal**: "after Claude finishes, download the files, run the command in the terminal, paste the output back and press enter". It waits for the end of
   the answer, copies all of it with Claude's own button, and shows the exact commands (only marked fish/bash blocks). Nothing runs before your yes; what can change the
   system (sudo, rm, git push, ...) needs a click. They run in a new terminal you see. You can also answer "only the second one", "in Linux-Customizations" or

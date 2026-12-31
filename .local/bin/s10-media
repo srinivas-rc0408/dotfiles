@@ -2,7 +2,8 @@
 """s10-media — what is playing, for the desktop widget, the dashboard and the lock screen; and its controls.
 
   s10-media                                    print title and artist
-  s10-media play-pause | next | previous | stop   act on what is shown
+  s10-media play-pause | play | pause | next | previous | stop   act on what is shown
+  s10-media position 10+                       ten seconds ahead (10-: back, 0: from the start)
   s10-media --bar                              for waybar: one JSON line per change, no polling
 
 A browser reports every tab that holds a video or sound, even a chat page with a preview in it. Real music and video
@@ -37,9 +38,14 @@ def now():
     return choose(out.splitlines())
 
 
-def act(command):
-    row = now()
-    subprocess.run(["playerctl", *(["-p", row["playerInstance"]] if row else []), command], stderr=subprocess.DEVNULL)
+def act(*command):
+    """The exit code says whether there was something to act on. Pause means quiet: every player, also a tab that is no music."""
+    row = now() if command != ("pause",) else None
+    who = ["-a"] if command == ("pause",) else ["-p", row["playerInstance"]] if row else []
+    try:
+        return subprocess.run(["playerctl", *who, *command], stderr=subprocess.DEVNULL).returncode
+    except OSError:
+        return 1
 
 
 def bar():
@@ -70,7 +76,9 @@ if __name__ == "__main__":
             bar()
         except (KeyboardInterrupt, BrokenPipeError):
             pass
-    elif sys.argv[1] in ("play-pause", "next", "previous", "stop"):
-        act(sys.argv[1])
+    elif sys.argv[1] in ("play-pause", "play", "pause", "next", "previous", "stop"):
+        sys.exit(act(sys.argv[1]))
+    elif sys.argv[1] == "position" and len(sys.argv) == 3 and sys.argv[2].rstrip("+-").isdigit():      # 10+ or 10-: seconds from here; 0: the beginning
+        sys.exit(act("position", sys.argv[2]))
     else:
         sys.exit(__doc__.strip())

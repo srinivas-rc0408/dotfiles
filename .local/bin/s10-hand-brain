@@ -23,6 +23,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -67,9 +68,11 @@ class NeedsScreen(Trouble):
 # ------------------------------------------------------------------ reflexes
 SITES = {"youtube": "https://www.youtube.com/results?search_query=", "github": "https://github.com/search?q=",
          "google": "https://www.google.com/search?q=", "maps": "https://www.google.com/maps/search/", "amazon": "https://www.amazon.in/s?k=",
-         "linkedin": "https://www.linkedin.com/jobs/search/?keywords=", "wikipedia": "https://en.wikipedia.org/w/index.php?search="}
+         "linkedin": "https://www.linkedin.com/jobs/search/?keywords=", "wikipedia": "https://en.wikipedia.org/w/index.php?search=",
+         "flipkart": "https://www.flipkart.com/search?q=", "reddit": "https://www.reddit.com/search/?q="}
 HOMES = {"youtube": "www.youtube.com", "gmail": "mail.google.com", "github": "github.com", "google": "www.google.com", "linkedin": "www.linkedin.com", "amazon": "www.amazon.in",
-         "maps": "www.google.com/maps", "wikipedia": "en.wikipedia.org", "whatsapp": "web.whatsapp.com", "claude": "claude.ai", "chatgpt": "chatgpt.com", "chat gpt": "chatgpt.com"}
+         "maps": "www.google.com/maps", "wikipedia": "en.wikipedia.org", "whatsapp": "web.whatsapp.com", "claude": "claude.ai", "chatgpt": "chatgpt.com", "chat gpt": "chatgpt.com",
+         "flipkart": "www.flipkart.com", "reddit": "www.reddit.com"}
 NUMBERS = {w: i for i, w in enumerate("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
                                       "seventeen eighteen nineteen".split())}
 NUMBERS |= {w: 20 + 10 * i for i, w in enumerate("twenty thirty forty fifty sixty seventy eighty ninety hundred".split())} | {"half": 50, "full": 100, "max": 100}
@@ -79,6 +82,7 @@ END = re.compile(r"(?:[, ]+(?:please|for me|now)|, ?(?:thanks|thank you))+$", re
 
 def clean(text):
     text = re.sub(r"[\"“”]", "", text) if not re.search(r"\btype\b", text, re.I) else text      # speech recognition puts names in quotes
+    text = re.sub(r"\b(what|who|how|where|that|it)s\b(?= (?:the|my|on|in|is|today|your|a|that|this|left)\b)", r"\1's", text, flags=re.I)      # "whats the date"
     text = END.sub("", FILLER.sub("", re.sub(r"\s+", " ", text).strip(" .!?,"))).strip(" .!?,")
     return text
 
@@ -91,6 +95,22 @@ def number(words):
     if not parts or None in parts:
         return None
     return 100 if parts[-1] == 100 else sum(parts)
+
+
+def reminders(rows=None):
+    """[[when, words], ...] from your folder; with rows: writes them."""
+    path = STORE / "reminders.json"
+    if rows is None:
+        try:
+            return [[float(at), str(words)] for at, words in json.loads(path.read_text())]
+        except (OSError, ValueError, TypeError):
+            return []
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fresh = path.with_suffix(".new")
+    fresh.write_text(json.dumps(rows[-50:], ensure_ascii=False))
+    fresh.chmod(0o600)
+    fresh.replace(path)
+    return rows
 
 
 def sums(text):
@@ -239,7 +259,7 @@ def watch(t):
     if hit := re.fullmatch(rf"(?:play|watch|open) {SUPER} (?:of|about|on|for) (.+?)(?: (?:on|in) (?:the )?youtube)?", rest, re.I):
         return "watch", f"{hit[2]}\n{BEST[hit[1].lower()]}\n"
     hit = re.fullmatch(rf"(?:search(?: for)?|find|look up|look for|type) (.+?)(?: (?:on|in) (?:the |my )?(existing |open |current |same )?youtube( tab)?)?(?:{THEN} (?:then )?| (?=(?:play|open|watch) (?:the )?(?:first|second|third|fourth|fifth|top) ))(?:play|open|click(?: on)?|start|watch|put on) (?:on )?{NTH}", rest, re.I)
-    if hit and (tab or "youtube" in t.lower() or re.search(r"\b(?:video|song|clip)$|\b(?:play|watch) \S+(?: \S+){0,2}$", rest, re.I)) and not re.search(r" (?:on|in) (?:google|amazon|github|linkedin|wikipedia|maps|the web)$", hit[1], re.I):
+    if hit and (tab or "youtube" in t.lower() or re.search(r"\b(?:video|song|clip)$|\b(?:play|watch) \S+(?: \S+){0,2}$", rest, re.I)) and not re.search(r" (?:on|in) (?:google|amazon|flipkart|reddit|github|linkedin|wikipedia|maps|the web)$", hit[1], re.I):
         there = tab and (tab[1] or tab[2]) or hit[2] or hit[3]
         return "watch", f"{hit[1]}\n{ORDER.get((hit[4] or 'first').lower(), 1)}\n{'tab' if there else ''}"
     if (hit := re.fullmatch(r"(?:play|watch|put on) (.+?)(?: videos?| songs?)? (?:on|in|from) (?:the |my )?(existing |open |current )?youtube( tab)?", rest, re.I)) and not re.match(GENERIC, hit[1], re.I):
@@ -263,7 +283,7 @@ def handoff(t):
                     r"|\b(?:claude|cloud|clod)(?:'s)? (?:commands?|script)\b[^.]*\b(?:run|execute)|\b(?:run|execute)\b[^.]*\b(?:claude|cloud|clod)(?:'s)? (?:commands?|script)\b", t, re.I)
     fetch = re.search(r"\bdownload\w*\b", t, re.I)
     wait = re.search(r"\b(?:after|when|once|wait|until|till)\b[^.]*\b(?:claude|cloud|clod|clauude|it|he)\b[^.]*\b(?:finish\w*|finhies|done|complete\w*|stops?|ready|answer\w*|respon\w*|repl\w*)\b", t, re.I)
-    if re.search(r"\b(?:last|previous) (?:\w+ )?commands?\b", t, re.I) or not (run or fetch and wait):
+    if re.search(r"\b(?:last|previous) (?:\w+ )?commands?\b(?! (?:from|of|by) (?:claude|cloud|clod))", t, re.I) or not (run or fetch and wait):
         return None
     # the way back is part of the job, however you word it. The card says so before you say yes. Only "just run it" leaves it out.
     alone = re.search(r"\b(?:only|just) (?:run|execute|do)\b|\bwithout (?:pasting|sending)\b|\bnothing else\b", t, re.I)
@@ -289,6 +309,117 @@ SECONDS = {"second": 1, "sec": 1, "minute": 60, "min": 60, "hour": 3600}
 FOLDERS = {"downloads": "Downloads", "download": "Downloads", "documents": "Documents", "pictures": "Pictures", "photos": "Pictures", "videos": "Videos", "music": "Music", "desktop": "Desktop", "home": "."}
 MORE = r"(?:increase|raise|turn up|bring up|boost|put up)"
 LESS = r"(?:decrease|reduce|lower|turn down|bring down|drop|put down)"
+
+
+PART = {"morning": 9, "afternoon": 14, "evening": 18, "night": 21, "tonight": 21}
+WHEN = (r"(?:(?:(?P<day{0}>today|tomorrow|this|tonight)(?: (?P<part{0}>morning|afternoon|evening|night))?(?:,? at (?P<h1{0}>\d{{1,2}})(?:[:. ](?P<m1{0}>\d{{2}}))?(?: ?(?P<a1{0}>[ap])\.? ?m\.?)?(?: o.?clock)?)?)"
+        r"|(?:at |for |by )?(?P<h2{0}>\d{{1,2}})(?:[:. ](?P<m2{0}>\d{{2}}))?(?: ?(?P<a2{0}>[ap])\.? ?m\.?)?(?: o.?clock)?(?: (?:in the )?(?P<part2{0}>morning|afternoon|evening|night))?(?: (?P<day2{0}>today|tomorrow|tonight))?)")
+
+
+def due(hit, tag, wake=False, now=None):
+    """"tomorrow morning", "at 7", "at 6:30 pm" as seconds from now, or None."""
+    g = lambda name: (hit[name + tag] or "").lower()      # noqa: E731
+    day, part = g("day") or g("day2"), g("part") or g("part2") or ("night" if "tonight" in (g("day"), g("day2")) else "")
+    hour, minute, half = g("h1") or g("h2"), int(g("m1") or g("m2") or 0), g("a1") or g("a2")
+    now = now or time.time()
+    today = time.localtime(now)
+    if day == "this" and not part or hour and (int(hour) > 23 or minute > 59 or half and not 1 <= int(hour) <= 12):
+        return None
+    if hour:
+        hours = [int(hour)]
+        if half: hours = [int(hour) % 12 + 12 * (half == "p")]      # noqa: E701
+        elif part in ("night", "tonight") and int(hour) % 12 < 6:
+            hours = [int(hour) % 12 + 24]              # "at 12 tonight" is the end of today, not noon
+        elif int(hour) <= 12 and int(hour):
+            hours = [int(hour) % 12] if part == "morning" or wake and not part else [int(hour) % 12 + 12] if part else [int(hour) % 12, int(hour) % 12 + 12]
+            if day == "tomorrow" and len(hours) == 2: hours = hours[:1] if 7 <= int(hour) <= 11 else hours[1:]      # noqa: E701
+    elif part or day == "tomorrow":
+        hours = [PART.get(part, 9)]
+    else:
+        return None
+    for ahead in ((1,) if day == "tomorrow" else (0, 1)):
+        for h in hours:
+            at = time.mktime((today.tm_year, today.tm_mon, today.tm_mday + ahead, h, minute, 0, 0, 0, -1))
+            if at > now + 5:
+                return int(at - now) if ahead == 0 or day != "today" else None
+    return None
+
+
+PANELS = {"wifi": "s10-wifi", "wi-fi": "s10-wifi", "bluetooth": "s10-bt", "sound": "s10-audio", "audio": "s10-audio", "brightness": "s10-bright-panel", "warmth": "s10-bright-panel", "night light": "s10-bright-panel",
+        "dashboard": "s10-dash-toggle", "widgets": "s10-widgets --catalog", "launcher": "launcher", "notifications": "swaync-client -t -sw", "recording": "screenrec", "clipboard": "clipboard"}
+
+
+def desktop(m, low):
+    """Things of this desktop and of the player that people ask for in passing. First of all, so that "go back 10 seconds" is no window called "10 seconds"."""
+    if hit := m(r"(?:turn|crank|put) (?:the |my )?(volume|sound|brightness|it) (?:all the way|fully|right) (up|down)|(?:turn|crank) (?:all the way )?(up|down) (?:the |my )?(volume|sound|brightness) (?:all the way|fully)"):
+        what, way = (hit[1] or hit[4]).lower(), (hit[2] or hit[3]).lower()
+        return "brightness" if what == "brightness" else "volume", "100" if way == "up" else "5" if what == "brightness" else "0"
+    if hit := m(r"(?:turn |switch )(?:(?:the |my )?(?:sound|audio) (?:back )?(on|off)|(?:back )?(on|off) (?:the |my )?(?:sound|audio))(?: again)?"):
+        return "mute", "0" if (hit[1] or hit[2]).lower() == "on" else "1"
+    if hit := m(r"(dim|darken|brighten)(?: up)?(?: (?:the |my )?(?:screen|display|laptop))(?: a (?:bit|little|lot))?"):
+        return "brightness", "up 10" if hit[1].lower() == "brighten" else "down 10"
+    if hit := m(r"(?:move|send|put|take) (?:this|the|it|that)(?: ?window| app)? (?:to|on) (?:the )?(next|previous) (?:workspace|screen|desktop)"):
+        return "niri", "move-window-to-workspace-" + ("down" if hit[1].lower() == "next" else "up")
+    if hit := m(r"(?:go|switch|move) (back|forward|ahead) (\w+) tabs?"):
+        if 0 < (n := number(hit[2]) or 0) < 5:
+            return "keys", " ".join(["ctrl+shift+Tab" if hit[1].lower() == "back" else "ctrl+Tab"] * n)
+    if hit := m(r"(?:(skip|jump|go|move|fast ?forward|forward)(?: (ahead|forward|back|backwards?))?|(rewind)|(back))(?: by)? (\w+(?: \w+)?) (sec|second|minute|min)s?(?: (ahead|forward|back|backwards?))?"):
+        n = {"a": 1, "a few": 10, "few": 10}.get(hit[5].lower()) or number(hit[5])
+        if n:
+            back = hit[3] or hit[4] or "back" in f"{hit[2]} {hit[7]}".lower()
+            return "media", f"position {n * SECONDS[hit[6].lower()]}{'-' if back else '+'}"
+    if m(r"(?:play|start|restart) (?:it|this|that|the (?:video|song|music|track)) (?:again )?(?:from the (?:beginning|start|top)|over|from zero)|restart the (?:video|song|track)|(?:go )?back to the (?:beginning|start) of the (?:video|song)"):
+        return "media", "position 0"
+    if m(r"(?:pause|stop)(?: (?:it|this|that|playing|the playback|(?:the |my )?(?:music|songs?|video|media|sound)))?"):
+        return "media", "pause"                       # never play-pause: "stop" must not start something
+    if m(r"(?:resume|continue|unpause)(?: (?:it|this|that|playing|the playback|(?:the |my )?(?:music|songs?|video|media)))?|(?:play|(?:put on|start)(?= ))(?: (?:some |any |the |my )?(?:music|songs?|video|media))?"):
+        return "media", "play"
+    if m(r"(?:check|open|show|read)(?: me)? (?:my |the )?(?:mails?|e-?mails?|inbox)"):
+        return "url", "https://mail.google.com"
+    if hit := m(r"how much (?:free )?(ram|memory|space|storage|disk(?: space)?)(?: (?:is|do i have|have i got|is being))*(?: (?:free|left|used|available|there))*|(?:check |what's )?(?:the |my )?(ram|memory|disk|storage)(?: (?:usage|space|left|status))"):
+        return "fact", "ram" if (hit[1] or hit[2]).lower() in ("ram", "memory") else "space"
+    if m(r"(?:(?:is it (?:going to|gonna)|will it|does it) (?:rain|snow|be (?:hot|cold|sunny|cloudy))|do i need an umbrella)\b.*"):
+        return "search", "google\n" + low
+    if m(r"(?:put|send) (?:the |my |this )?(?:laptop|computer|pc|system) to sleep|(?:make (?:the |my )?(?:laptop|computer|pc) )?(?:sleep|hibernate)"):
+        return "power", ""
+    if m(r"(?:show|give|open)(?: me)?(?: all)?(?: the)? (?:numbers|labels)"):
+        return "numbers", ""
+    if m(r"(?:read|explain|summari[sz]e) (?:this|it|that)(?: (?:out|aloud|loud))?(?: (?:to|for) me)?|what (?:does|do|is) (?:this|that|the) (?:page|screen|window|article|text|mail|message|error)(?: say| mean| about)?"):
+        return "read", low
+    if hit := m(r"(?:open|start|launch) (?:the |my )?calculator(?:,| and| then)+ (?:do|calculate|compute|work out|type|what is)? ?(.+)"):
+        if answer := sums(f"what is {hit[1]}") or sums(hit[1]):
+            return "sum", answer
+    if m(r"paste (?:the )?(?:last )?(?:terminal(?:'s)?|command)(?: command)?(?:'s)? outputs?(?: here)?"):
+        return "termhere", ""
+    if hit := m(r"(?:connect (?:me )?to|show(?: me)?|open|launch|start|change|choose|pick) (?:the |my |a )?(?:available )?(wi-?fi|bluetooth|sound|audio|brightness|dashboard|widgets|launcher|notifications|clipboard)(?: (?:networks?|devices?|settings?|panel|menu|output|history|list|center))?"):
+        return "desk", hit[1].lower()
+    if hit := m(r"(?:(?:turn |switch )?(?:on |off )?(?:the )?(night light|night mode|warmth|blue light filter)(?: on| off)?)"):
+        return "desk", "night light"
+    if m(r"(?:start|stop|begin|end) (?:the |a )?(?:screen )?recording(?: (?:the |my )?screen)?|record (?:the |my )?screen"):
+        return "desk", "recording off" if re.match(r"stop|end", low) else "recording"
+    if m(r"(?:open|show(?: me)?) (?:the |my )?(?:latest|last|newest|most recent)(?:ly)? (?:downloaded )?(?:file|download|downloaded file)"):
+        return "newest", ""
+    if hit := m(r"(?:remind me|set (?:a |an )?reminder(?: for)?) " + WHEN.format("_n")):
+        if after := due(hit, "_n"):
+            return "timer", f"{after}\nYour reminder"
+    if hit := m(r"remind me (today|tomorrow|tonight) (?:to |about |that )?(.+?) ((?:at|by) \d.*)"):
+        return desktop(lambda pattern, low=f"remind me to {hit[2]} {hit[1]} {hit[3]}": re.fullmatch(pattern, low, re.I), low)
+    if hit := m(r"(?:remind me|set (?:a |an )?reminder)(?: to| about| that)? (.+?),? " + WHEN.format("_x")) or m(r"(?:remind me|set (?:a |an )?reminder(?: for)?) " + WHEN.format("_x") + r",? (?:to |about |that |for )(.+)"):
+        words = next(g for g in (hit[1], hit[hit.re.groups]) if g and not re.fullmatch(r"\d+|today|tomorrow|tonight|this|[ap]", g, re.I))
+        if (after := due(hit, "_x")) and not re.search(r"\b(?:in|after) (?:\w+ ){1,2}(?:second|minute|hour)s?$", words, re.I):
+            return "timer", f"{after}\n{re.sub(r'^(?:to|about|that) ', '', words)}"
+    if hit := m(r"(?:wake me(?: up)?|(?:set |start )?(?:an? |the )?alarm(?: for| at)?) " + WHEN.format("_w")):
+        if after := due(hit, "_w", wake=True):
+            return "timer", f"{after}\nTime to get up" if low.startswith("wake") else f"{after}\nTime is up"
+    if m(r"(?:what are |show(?: me)? |list |do i have )(?:all )?(?:my |the |any )?(?:reminders|timers|alarms)"):
+        return "fact", "reminders"
+    if m(r"(?:cancel|delete|remove|clear|stop|turn off)(?: all)?(?: of)?(?: my| the)? (?:reminders?|timers?|alarms?)"):
+        return "timer", "off"
+    if m(r"(?:what are |show(?: me)? |list )(?:all )?(?:my |the )?(?:routines|workflows|shortcuts)"):
+        return "fact", "phrases"
+    if hit := m(r"(?:forget|delete|remove) (?:the |my )?(?:routine|workflow|shortcut) (.+)"):
+        return "unteach", hit[1]
+    return None
 
 
 def nth(word):
@@ -443,6 +574,19 @@ def again(text, last):
     return text if not hit or not last else f"{clean(last)} {hit[1]}" if hit[1] else last
 
 
+SAVE = re.compile(r"(?:save|keep|store|remember) (?:(?:this|that|it|what i (?:just )?did)|(?:the |my )?last (?:(\w+) )?(?:steps?|tasks?|commands?|requests?|things?)) as (?:(?:a |the |my )?(?:routine|workflow|shortcut)(?: called| named)? )?(.+)", re.I)
+
+
+def routine(text, recent):
+    """"save that as my morning setup", "save the last three steps as focus mode": what you asked for becomes a phrase you can say. recent: your last requests, oldest first."""
+    hit = SAVE.fullmatch(clean(text))
+    if not hit:
+        return text
+    many = number(hit[1]) if hit[1] else 1
+    steps = [clean(x) for x in recent if not SAVE.fullmatch(clean(x))][-(many or 1):]
+    return f"when I say {hit[2]}, {', then '.join(steps)}" if steps else text
+
+
 def reflex(text):
     """One plain command as (kind, value), or None when it needs thinking."""
     t = clean(text)
@@ -450,9 +594,9 @@ def reflex(text):
 
     def m(pattern):
         return re.fullmatch(pattern, t, re.I)
-    if hit := m(r"(?:when|if|whenever) i say ['\"]?(.+?)['\"]?(?:, ?| )(?:then |you should |i mean |do |please )+(.+)|(?:when|if|whenever) i say ['\"]?([^,]+?)['\"]?, (.+)"):
-        return "teach", clean(hit[1] or hit[3]) + "\n" + clean(hit[2] or hit[4])
-    if found := handoff(text.strip(" .!")) or tabs(m) or watch(t) or daily(m):
+    if hit := m(r"(?:when|if|whenever) i say ['\"]?([^,]+?)['\"]?, ?(?:(?:then|you should|i mean|do|please) )*(.+)") or m(r"(?:when|if|whenever) i say ['\"]?(.+?)['\"]? (?:then |you should |i mean |do |please )+(.+)"):
+        return "teach", clean(hit[1]) + "\n" + clean(hit[2])
+    if found := handoff(text.strip(" .!")) or desktop(m, low) or tabs(m) or watch(t) or daily(m):
         return found
     if hit := m(rf"(?:play|open|click(?: on)?|start|watch) {SUPER}"):
         return "pick", BEST[hit[1].lower()]
@@ -511,9 +655,9 @@ def reflex(text):
         return "fullscreen", ""
     if m(r"close (?:this|it|the window|this window|the current window|this app)"):
         return "close", ""
-    if hit := m(r"(?:search|look up|find|google)(?: on| in)? (youtube|github|google|maps|amazon|linkedin|wikipedia) for (.+)") or m(r"(?:search|look|find) (?:on|in) (youtube|github|google|maps|amazon|linkedin|wikipedia) (.+)"):
+    if hit := m(r"(?:search|look up|find|google)(?: on| in)? (youtube|github|google|maps|amazon|flipkart|linkedin|wikipedia|reddit) for (.+)") or m(r"(?:search|look|find) (?:on|in) (youtube|github|google|maps|amazon|flipkart|linkedin|wikipedia|reddit) (.+)"):
         return "search", hit[1].lower() + "\n" + hit[2]
-    if hit := m(r"(?:search|look up|look|google|find|show me)(?: for)? (?:a |an |some )?(?!my |the |this )(.+?) (?:on|in|at) (youtube|github|google|maps|amazon|linkedin|wikipedia|(?:the )?(?:web|internet|browser))"):
+    if hit := m(r"(?:search|look up|look|google|find|show me)(?: for)? (?:a |an |some )?(?!my |the |this )(.+?) (?:on|in|at) (youtube|github|google|maps|amazon|flipkart|linkedin|wikipedia|reddit|(?:the )?(?:web|internet|browser))"):
         site = hit[2].lower()
         return "search", (site if site in SITES else "google") + "\n" + hit[1]
     if hit := m(r"(?:search(?: the web| online)?(?: for)?|look up|google) (.+)"):
@@ -544,30 +688,36 @@ def reflex(text):
 
 def reflexes(text):
     """The whole request as plain commands, or None if any part needs thinking."""
+    text = re.sub(r"\b(open (?:brave|firefox|chrome|google chrome|the browser|my browser)) (?=(?:go to|search|look up|visit|play) )", r"\1 and ", text, flags=re.I)
+    text = re.sub(r",? (?:side by side|next to each other|beside each other)[ .!]*$", "", text, flags=re.I)
     whole = reflex(text)
-    if whole and whole[0] in ("teach", "remember", "handoff"):
+    if whole and (whole[0] in ("teach", "remember", "handoff") or whole[0] == "timer" and re.search(r"\bremind", text, re.I) and not re.search(r"\bthen\b", text, re.I)):
         return [whole]
     if whole and whole[0] in ("watch", "tab", "sum", "search", "searchbar") and " and " not in f"{whole[1]} ":
         return [whole]
     whole = whole and one_browser([whole])[0]
     if whole and whole[0] == "type" and whole[1].endswith("\n"):
         return [whole]
+    text = re.sub(r"\b(copy|take|grab|give|send) (?:the |this |that )?(?:last )?errors?(?: message)?(?! from| in| of)(?=.*\b(?:claude|cloud|clod)\b)", r"\1 the last command output from the terminal", text, flags=re.I)
     if both := carry(clean(text)):
         return both
     done = one_browser([reflex(p) for p in pieces(commands(text))])
     if not done or not all(done):
         return None
+    done = [x for step in done for x in ([("copy", "the last command output\nterminal"), ("paste", "here")] if step == ("termhere", "") else [step])]
     for i in range(len(done) - 1, 0, -1):             # "go to claude and paste it": paste knows how to get there and where to write
         if done[i] == ("paste", "here") and done[i - 1][0] in ("app", "focus"):
             done[i - 1:i + 1] = [("paste", done[i - 1][1])]
     return done
 
 
-VERBS = r"(?:answer|reply|show|check|fill|start|watch|put|download|add|open|search|set|turn|play|mute|close|go|copy|paste|click|press|scroll|refresh|reload|type|write|switch|select|send|find|take|lock|pause|make|tell|read)"
+VERBS = r"(?:answer|reply|show|check|fill|start|watch|put|download|add|open|search|set|turn|play|mute|close|go|copy|paste|click|press|scroll|refresh|reload|type|write|switch|select|send|find|take|lock|pause|make|tell|read|stop|resume|skip|rewind|dim|brighten|remind me|wake me|connect to|how much|what time|what's the|what is the)"
 
 
 def one_browser(steps):
     """"open brave and search x": the search opens in Brave by itself. Opening Brave first would only make a second window."""
+    while len(steps) > 1 and steps[0] and steps[1] and steps[0][0] in ("app", "focus", "tab") and steps[0][1].lower() in SITES and steps[1][0] == "search" and steps[1][1].startswith("google\n"):
+        steps = [("search", steps[0][1].lower() + steps[1][1][6:]), *steps[2:]]      # "go to linkedin and search for internships" searches there
     while len(steps) > 1 and steps[0] and steps[1] and steps[0][0] in ("app", "focus") and BROWSER.fullmatch(steps[0][1].strip()) and steps[1][0] in ("search", "url", "watch", "tab", "pick"):
         steps = steps[1:]
     return steps
@@ -587,7 +737,7 @@ ASKS = re.compile(rf"(?:{VERBS[3:-1]}|create|make|book|order|buy|call|message|ma
 def wanted(text):
     """Sounds like something for me, not like talk with somebody next to you. Only asked while the microphone stays on."""
     text = clean(text) or text
-    return bool(reflexes(text)) or bool(ASKS.match(text)) and len(text.split()) > 1 or Memory.key(text) in Memory().data["phrases"]
+    return bool(reflexes(text)) or bool(ASKS.match(text)) and len(text.split()) > 1 or Memory().meant(text) != text or bool(SAVE.fullmatch(text))
 
 
 def begin(text):
@@ -640,6 +790,11 @@ def fact(what):
         return f"It is {time.strftime('%-I:%M %p')}."
     if what == "date":
         return f"It is {time.strftime('%A, %-d %B %Y')}."
+    if what == "ram":
+        rows = {k: int(v.split()[0]) / 1048576 for k, v in (line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines()) if k in ("MemTotal", "MemAvailable")}
+        return f"{rows['MemAvailable']:.1f} GB of {rows['MemTotal']:.0f} GB are free."
+    if what == "space":
+        return " ".join(f"{name}: {shutil.disk_usage(path).free / 1e9:.0f} GB free." for name, path in (("System", "/"), ("Home", HOME)))
     for cell in Path("/sys/class/power_supply").glob("BAT*"):
         try:
             return f"{(cell / 'capacity').read_text().strip()}%, {(cell / 'status').read_text().strip().lower()}."
@@ -687,7 +842,10 @@ def place(text, windows, apps, ready=True):
     if not ready:
         return "screen"
     task = (loop(text) or {"task": text})["task"]
-    if reflexes(task) or HERE.search(task):
+    known = reflexes(task)
+    if known and task != text and all(kind in ("url", "search") for kind, _ in known) and re.search(r"\bevery\b", text, re.I):
+        return "desk"                                 # "check my mail every 5 minutes until ...": it would open in front of you each time
+    if known or HERE.search(task):
         return "screen"
     said = f" {re.sub(r'[^a-z0-9]+', ' ', text.lower())} "
     for window in windows:                            # "answer Rahul on telegram": Telegram is open here, and it runs only once
@@ -980,7 +1138,7 @@ SAID: open youtube find lofi beats play the second one and make it loud -> {"ste
 SAID: check if asha replied and tell her i am coming friday -> {"steps": ["open gmail.com", "do: open the newest mail from Asha", "do: reply that I am coming on Friday"]}
 SAID: which laptop is the cheapest at flipkart -> {"steps": ["search cheapest laptop on google", "do: tell me which laptop is the cheapest at flipkart"]}"""
 PLANNED = {"type": "object", "properties": {"steps": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "string", "maxLength": 160}}}, "required": ["steps"]}
-ALONE = ("volume", "brightness", "mute", "media", "radio", "mic", "timer", "remember", "fact", "screenshot")      # nothing else depends on these
+ALONE = ("volume", "brightness", "mute", "media", "radio", "mic", "timer", "remember", "fact", "screenshot", "desk")      # nothing else depends on these
 FREE = set("press enter open page tab play search copy paste terminal claude from output command commands last first second third video youtube google after finishes run go switch close volume brightness increase "
            "decrease scroll down up top bottom new click type workspace remind minutes chat bar link text ask back mail gmail com do the in on to and for it this that "
            "me my i you your he she his her him them they we our am is are was be will would can could should have has had not no yes a an of at by with about into over under then than so if when whether what which who how "
@@ -1165,8 +1323,20 @@ class Memory:
             self.save()
 
     def meant(self, text):
-        """What you taught it to do when you say this, or the text itself."""
-        return self.data["phrases"].get(self.key(text), text)
+        """What you taught it to do when you say this, or the text itself. "Run my morning setup" is "my morning setup"."""
+        known, key = self.data["phrases"], self.key(text)
+        short = re.sub(r"^(?:run|start|do|play|begin|launch) |(?:^| )(?:routine|workflow)(?= |$)", " ", key).strip()
+        bare = lambda k: re.sub(r"^(?:my|the) ", "", k)      # noqa: E731
+        return known.get(key) or known.get(short) or next((v for k, v in known.items() if short and bare(k) == bare(short)), text)
+
+    def unteach(self, phrase):
+        self.load()
+        bare = lambda k: re.sub(r"^(?:my|the) ", "", self.key(k))      # noqa: E731
+        gone = [k for k in self.data["phrases"] if bare(k) == bare(phrase)]
+        for k in gone:
+            del self.data["phrases"][k]
+        self.save()
+        return bool(gone)
 
     def same(self, goal):
         """The moves of a task you asked for in the same words, or None."""
@@ -1284,7 +1454,34 @@ class Agent:
             if value == "memory":
                 facts = self.memory.data["facts"]
                 return "You told me: " + ". ".join(facts[-12:]) + "." if facts else "Nothing yet. Say: remember that ..."
+            if value == "phrases":
+                known = self.memory.data["phrases"]
+                return "Your routines. " + ". ".join(f"{k[:1].upper()}{k[1:]}: {v}" for k, v in list(known.items())[-8:]) + "." if known else "None yet. Do something, then say: save that as my morning setup."
+            if value == "reminders":
+                rows = sorted(reminders())
+                return ". ".join(f"{time.strftime('%a %-I:%M %p', time.localtime(at))}: {words}" for at, words in rows[:8]) + "." if rows else "No reminders."
             return fact(value)
+        if kind == "unteach":
+            if not self.memory.unteach(value):
+                raise Trouble(f"I know no routine called {value}.")
+            return f"Forgotten: {value}."
+        if kind == "desk":
+            running = value.startswith("recording") and self.sh("pgrep", "-x", "wf-recorder")
+            if value == "recording off" and not running or value == "recording" and running:
+                return "It is recording already." if running else "Nothing is being recorded."
+            words = PANELS[value.removesuffix(" off")]
+            if words == "clipboard":
+                self.must("niri", "msg", "action", "spawn-sh", "--", "cliphist list | rofi -dmenu -p clipboard | cliphist decode | wl-copy")
+            else:
+                first, *rest = words.split()
+                self.must("niri", "msg", "action", "spawn", "--", str(here / first) if (here / first).exists() else first, *rest)
+            return {"recording": "Draw the area to record.", "recording off": "Saved in Videos, Recordings."}.get(value) or f"Here is {'Wi-Fi' if value.startswith('wi') and 'fi' in value else value}."
+        if kind == "newest":
+            got = self.view.service("newest")
+            if not got.get("path"):
+                raise Trouble(got.get("error") or "I see no file in Downloads.")
+            self.go_to(got["path"])
+            return f"Opening {os.path.basename(got['path'])}."
         if kind == "mic":
             self.must("pactl", "set-source-mute", "@DEFAULT_SOURCE@", value)
             return "The microphone is off for all programs." if value == "1" else "The microphone is on."
@@ -1303,10 +1500,16 @@ class Agent:
             self.go_to(str(HOME / value))
             return f"Opening {value if value != '.' else 'your home folder'}."
         if kind == "timer":
+            if value == "off":
+                many = len(reminders())
+                reminders([])
+                tell(reminders=True)
+                return f"{many} reminder{'s' * (many != 1)} cancelled." if many else "There was none."
             seconds, words = value.split("\n", 1)
-            alarm = threading.Timer(int(seconds), lambda: tell(alarm=words))
-            alarm.daemon = True
-            alarm.start()
+            reminders([*reminders(), [round(time.time()) + int(seconds), words[:200]]])      # in a file: it survives a restart. The panel rings
+            tell(reminders=True)
+            if int(seconds) > 72000 or time.localtime(time.time() + int(seconds)).tm_mday != time.localtime().tm_mday:
+                return f"I'll tell you {time.strftime('%A at %-I:%M %p', time.localtime(time.time() + int(seconds)))}."
             return f"I'll tell you at {time.strftime('%-I:%M %p', time.localtime(time.time() + int(seconds)))}."
         if kind == "newchat":
             self.hand.take()
@@ -1360,10 +1563,13 @@ class Agent:
                 raise Trouble(f"That did not work: {note.split(': ', 1)[-1]}")
             return line[0].upper() + line[1:] + "."
         simple = {"mute": ("pactl", "set-sink-mute", "@DEFAULT_SINK@", value), "screenshot": ("niri", "msg", "action", "screenshot-screen"),
-                  "lock": ("niri", "msg", "action", "spawn", "--", str(here / "s10-lock")), "media": (str(here / "s10-media"), value), "fullscreen": ("niri", "msg", "action", "fullscreen-window"),
+                  "lock": ("niri", "msg", "action", "spawn", "--", str(here / "s10-lock")), "media": (str(here / "s10-media"), *value.split()), "fullscreen": ("niri", "msg", "action", "fullscreen-window"),
                   "workspace": ("niri", "msg", "action", "focus-workspace", value), "close": ("niri", "msg", "action", "close-window")}
-        self.must(*simple[kind])
-        return {"mute": "Muted." if value == "1" else "Sound is on.", "screenshot": "Screenshot saved.", "lock": "Locked.", "media": "Done.",
+        if kind == "media" and not self.sh(*simple[kind]):
+            raise Trouble("Nothing is there to play. Say for example: play lofi on YouTube." if value.startswith("play") else "Nothing is playing.")
+        if kind != "media":
+            self.must(*simple[kind])
+        return {"mute": "Muted." if value == "1" else "Sound is on.", "screenshot": "Screenshot saved.", "lock": "Locked.", "media": {"pause": "Paused.", "play": "Playing.", "next": "Next.", "previous": "The one before."}.get(value, "Done."),
                 "fullscreen": "Done.", "workspace": f"Workspace {value}.", "close": "Closed."}[kind]
 
     # ---- plain steps inside an app: no model, one look
@@ -2343,6 +2549,8 @@ class Agent:
             self.trail = begun
             if was:                                   # more to come: the app needs a moment
                 self.arrive(kind, was)
+        if whole and len(begun) > 1 and all(kind in ("fact", "sum") for kind, _ in plain):
+            said = " ".join(begun)                    # every answer, not only the last one
         return said if whole else self.think_now(request, patient, begun)
 
     def scene(self):
@@ -3181,7 +3389,7 @@ def serve():
             except Exception as why:  # noqa: BLE001 — whatever it is, you get the panel back
                 said, good = f"Something went wrong ({type(why).__name__}).", False
                 log(why)
-            clock(agent, "screen", time.monotonic() - began)
+            clock(agent, f"screen {'done' if good else 'stopped' if good is None else 'FAILED'}{', by itself' if reflexes(text) else ', with the AI'}", time.monotonic() - began)
             note(text, "screen", {True: "done", None: "stopped"}.get(good, "failed"), said, getattr(agent, "trail", []), time.monotonic() - began)
         tell(done=said, good=good, learned=bool(good and agent.last), goal=text, left=line.qsize())
 
@@ -3210,9 +3418,9 @@ def serve():
         if text:
             doing.set()
             tell(begin=text, left=line.qsize())
-            text, now = again(text, recent[-1][1] if recent else None), time.monotonic()
-            recent[:] = [(at, said) for at, said in recent if now - at < 600][-3:]
-            agent.before = desk.before = [said for _, said in recent]
+            text, now = routine(again(text, recent[-1][1] if recent else None), [said for _, said in recent]), time.monotonic()
+            recent[:] = [(at, said) for at, said in recent if now - at < 900][-6:]
+            agent.before = desk.before = [said for _, said in recent][-3:]
             if recent and now - recent[-1][0] < 120 and similar(recent[-1][1], text) and not reflexes(text):      # you say it again: last time was not what you wanted
                 Memory().learn(recent[-1][1], [], False)
                 agent.before = [*agent.before[:-1], f"{recent[-1][1]} -> this way was WRONG, do it differently: {'; '.join(getattr(agent, 'trail', [])[-6:])[:400]}"]
@@ -3500,6 +3708,36 @@ if __name__ == "__main__":
         os.execvp(sys.argv[2], sys.argv[2:])
     if sys.argv[1:2] == ["--box"]:
         sys.exit(0 if box() else 1)
+    if sys.argv[1:2] == ["--health"]:                 # what works on this laptop, measured. Nothing is clicked or typed.
+        def line(ok, words):
+            print(f"  {'✓' if ok else '✗'} {words}", flush=True)
+        control, view = helper(), type("Quiet", (), {"say": lambda *_: None})()
+        agent = Agent(view, hand=Hand(lambda: control(b"s")), mind=Mind(), eyes=Eyes())
+        try:
+            agent.mind.warm()
+            began = time.monotonic()
+            agent.mind.ask(RULES, "TASK: open the inbox\n\nELEMENTS: 1. link \"Inbox\"", SCHEMA)
+            took = time.monotonic() - began
+            line(took < 4, f"thinking: {agent.mind.name}, {took:.1f} s per answer")
+            for row in agent.mind.post("/api/ps", None, 5).get("models", []):
+                if row["name"] == agent.mind.name:
+                    part = 100 * row.get("size_vram", 0) // max(1, row.get("size", 1))
+                    line(part > 90, f"it is {part}% on the graphics card")
+        except Trouble as why:
+            line(False, f"thinking: {why}")
+        try:
+            began = time.monotonic()
+            seen = agent.see()
+            line(bool(seen), f"reading the screen: {len(seen)} texts in {time.monotonic() - began:.1f} s")
+            for w in agent.windows():
+                app = str(w.get("app_id"))
+                if any(t in app.lower() for t in TERMINALS):
+                    continue
+                found = [e for e in agent.list(w["id"]) if e["can"] and e["name"]]
+                line(len(found) >= 5, f"{app}: {len(found)} buttons and links by name" + ("" if len(found) >= 5 else " (close it fully and open it again; until then it is read from the picture)"))
+        except (Trouble, Stopped) as why:
+            line(False, f"the hand: {why}")
+        os._exit(0)
     if sys.argv[1:2] == ["--plans"]:                  # how it would split these requests into steps. Nothing is done.
         agent = Agent(None, hand=object(), mind=Mind(), memory=Memory(Path("/nonexistent/memory.json")))
         agent.windows = lambda: [{"id": 1, "app_id": "brave-browser", "title": "Inbox"}, {"id": 2, "app_id": "claude-desktop", "title": "Claude"}]
