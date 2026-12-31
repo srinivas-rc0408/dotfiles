@@ -1164,7 +1164,7 @@ class HandTests(unittest.TestCase):
         videos = part["results"](page)
         self.assertEqual([v["title"] for v in videos], ["First", "Budget", "Big {x}"])
         pick = lambda which: (part["choose"](videos, which) or {}).get("title")
-        self.assertEqual([pick(w) for w in ("1", "2", "most", "new", "long", "short", "9")], ["First", "Budget", "Big {x}", "Big {x}", "Big {x}", "First", None])
+        self.assertEqual([pick(w) for w in ("1", "2", "most", "new", "long", "short", "9", "recent")], ["First", "Budget", "Big {x}", "Big {x}", "Big {x}", "First", None, "Budget"])
         self.assertEqual(part["results"]("nothing here"), [])
         r = self.b.reflexes
         self.assertEqual(r("Open Brave and search in YouTube the best headset available and play the most viewed video"), [("watch", "the best headset available\nmost\n")])
@@ -1181,6 +1181,65 @@ class HandTests(unittest.TestCase):
         self.assertEqual(agent.run("search in youtube the best headset and play the most viewed video"), "Playing Best Headset 2026 (2.3M views).")
         self.assertEqual(opened, ["https://www.youtube.com/watch?v=abc"])
         self.assertFalse([t for t, _ in agent.hand.calls if t in ("click", "key", "type_text")])      # no pointer, no keys
+
+    def test_play_means_play(self):
+        """"Open YouTube and play the best recently headphones review" hunted over the page for a minute and pressed its own search words."""
+        r = self.b.reflexes
+        for said, want in (("Open YouTube and play the best recently headphones review", "best headphones review\nrecent\n"), ("play the weeknd", "the weeknd\n1\n"),
+                           ("play a video about python", "python\n1\n"), ("watch the latest mkbhd video", "mkbhd video\nnew\n"), ("put on some lofi", "lofi\n1\n"),
+                           ("play some music on youtube", "music\n1\n")):
+            self.assertEqual(r(said), [("watch", want)], said)
+        self.assertEqual(r("play another one"), [("pick", "other")])
+        self.assertEqual(self.agent([]).step("play the rust tutorial"), [("watch", "rust tutorial\n1\n")])
+        for said in ("play the game", "play it again", "play something", "play the file in downloads"):
+            self.assertIsNone(r(said), said)
+
+    def test_a_video_is_never_hunted_by_the_model(self):
+        agent = self.agent([])
+        agent.view.service, agent.go_to, agent.halt.wait = lambda *_, **__: {"error": "URLError"}, lambda _url: None, lambda *_: False
+        agent.think = lambda *_: self.fail("wandered over the page")
+        agent.pick = lambda *_: (_ for _ in ()).throw(self.b.Unsure())
+        with self.assertRaisesRegex(self.b.Trouble, "results for best headphones review are open"):
+            agent.run("open youtube and play the best recently headphones review")
+
+    def test_another_one(self):
+        agent, opened, asked = self.agent([]), [], []
+
+        def service(what, **more):
+            asked.append(more)
+            return {"url": f"https://www.youtube.com/watch?v=v{len(opened)}", "title": f"Lofi {len(opened)}", "views": ""} if what == "youtube" else {"state": "playing"}
+        agent.view.service, agent.go_to, agent.halt.wait = service, opened.append, lambda *_: False
+        agent.windows = lambda: [{"id": 4, "app_id": "brave-browser", "title": f"Lofi {len(opened) - 1} - YouTube"}]
+        agent.run("play lofi")
+        agent.run("play another one")
+        self.assertEqual(opened, ["https://www.youtube.com/watch?v=v0", "https://www.youtube.com/watch?v=v1"])
+        self.assertEqual([a["words"] for a in asked if a], ["lofi", "lofi"])
+        with self.assertRaises(self.b.Trouble):
+            self.agent([]).run("play another one")
+
+    def test_it_aims_again_before_an_old_click(self):
+        """The page moved while it was thinking: it pressed the old place."""
+        import time
+        agent, clicks, where = self.agent([]), [], [500]
+        old = {"ref": None, "role": "seen", "name": "Subscribe", "states": "", "box": (900, 300, 90, 20), "can": True, "at": (945, 310), "shot": {"screenshot_ref": "old", "taken": time.monotonic() - 5}}
+        new = {**old, "box": (900, where[0], 90, 20), "at": (945, 510), "shot": {"screenshot_ref": "new", "taken": time.monotonic()}}
+        agent.hand.call = lambda tool, *a, **k: (clicks.append((k["screenshot_ref"], k["y"])) or {}, "", None) if tool == "click" else ({}, "", "png")
+        agent.view.ghost = lambda *_: None
+        agent.see, agent.front = lambda *_: [new], lambda: ([], {"id": 1})
+        agent.eyes.read = lambda png, zone=None: [["Something else", 0, 0, 9, 9]]
+        agent.press_seen(old)
+        agent.eyes.read = lambda png, zone=None: [["Subscribe", 0, 0, 9, 9]]
+        agent.press_seen(old)                                 # still there: the same place
+        agent.see, agent.eyes.read = lambda *_: [], lambda png, zone=None: []
+        self.assertIn("error", agent.press_seen(old))
+        self.assertEqual(clicks, [("new", 510), ("old", 310)])
+
+    def test_it_does_not_press_its_own_words(self):
+        agent = self.agent([])
+        agent.wrote = "best headphones review"
+        box = {"ref": None, "role": "seen", "name": "best headphones review X", "states": "", "box": (1280, 150, 230, 30), "can": True}
+        agent.press_seen = lambda *_a, **_k: self.fail("pressed")
+        self.assertIn("your own words", agent.act("click", {"number": 1}, [], {"id": 1, "app_id": "firefox"}, [box], "")[1])
 
     def test_your_typing_comes_first(self):
         import time

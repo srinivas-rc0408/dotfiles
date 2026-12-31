@@ -18,6 +18,7 @@ Before anything that sends, pays, deletes or publishes, you are asked. That is d
 """
 import ast
 import ctypes
+import difflib
 import json
 import os
 import queue
@@ -196,6 +197,21 @@ def amount(words):
 
 ORDER = {w: i for i, w in enumerate("first second third fourth fifth sixth".split(), 1)} | {"top": 1, "1st": 1, "2nd": 2, "3rd": 3}
 BEST = {"most viewed": "most", "most watched": "most", "most popular": "most", "best": "most", "top viewed": "most", "highest viewed": "most", "latest": "new", "newest": "new", "most recent": "new", "longest": "long", "shortest": "short"}
+GENERIC = r"(?:(?:the |a |an |some )?(?:(?:first|second|third|fourth|fifth|sixth|last|next|previous|other|same|this|that|current|another|different) ?)*(?:video|song|music|game|file|folder|movie|one|clip|track|playlist|media|sound|result)?s?|it(?: .*)?|out|something|anything|with .*|for .*|again.*)$"
+
+
+def choice(words):
+    """"the best recent headphones review" as (what to search, which one): "best" and "recent" say which video, not only what it is about."""
+    words = re.sub(r" (?:on|in|from) (?:the )?youtube$", "", words.strip(), flags=re.I)
+    t = re.sub(r"^(?:me )?(?:a |an |some |any )?(?:good |nice )?(?:videos?|clips?|songs?) (?:about|of|on|for) ", "", words.strip(), flags=re.I)
+    t = re.sub(r"^(?:some |any |(?:the|an?) (?=\S+ \S))", "", t, flags=re.I)
+    if hit := re.match(r"(most (?:viewed|watched|popular|recent)|latest|newest|longest|shortest) (?:video |song |one )?(?:(?:of|from|by|about|on) )?(.+)", t, re.I):
+        return hit[2], BEST[hit[1].lower()]
+    if re.search(r"\brecent(?:ly)?\b", t, re.I) and (rest := " ".join(re.sub(r"\b(?:most )?recent(?:ly)?\b", " ", t, flags=re.I).split())):
+        return rest, "recent"
+    return t, "1"
+
+
 SUPER = r"(?:the )?(" + "|".join(BEST) + r")(?: (?:viewed )?(?:video|one|result|song|clip))?(?: (?:from|of) (?:there|them|those|it))?"
 NTH = r"(?:the |its |that )?(?:(first|second|third|fourth|fifth|sixth|top|1st|2nd|3rd)(?: (?:video|result|one|song|link|clip))?|it|that|video|song)"
 THEN = r"(?:[,.]? and then|[,.]? then|[,.]? and|[,.])"
@@ -220,10 +236,12 @@ def watch(t):
     if hit and (tab or "youtube" in t.lower() or re.search(r"\b(?:video|song|clip)$|\b(?:play|watch) \S+(?: \S+){0,2}$", rest, re.I)) and not re.search(r" (?:on|in) (?:google|amazon|github|linkedin|wikipedia|maps|the web)$", hit[1], re.I):
         there = tab and (tab[1] or tab[2]) or hit[2] or hit[3]
         return "watch", f"{hit[1]}\n{ORDER.get((hit[4] or 'first').lower(), 1)}\n{'tab' if there else ''}"
-    if hit := re.fullmatch(r"(?:play|watch|put on) (.+?)(?: videos?| songs?)? (?:on|in|from) (?:the |my )?(existing |open |current )?youtube( tab)?", rest, re.I):
-        return "watch", f"{hit[1]}\n1\n{'tab' if hit[2] or hit[3] else ''}"
-    if tab and (hit := re.fullmatch(r"(?:play|watch|put on) (?!the |it$|that$)(.+)", rest, re.I)):
-        return "watch", f"{hit[1]}\n1\n{'tab' if tab[1] or tab[2] else ''}"
+    if (hit := re.fullmatch(r"(?:play|watch|put on) (.+?)(?: videos?| songs?)? (?:on|in|from) (?:the |my )?(existing |open |current )?youtube( tab)?", rest, re.I)) and not re.match(GENERIC, hit[1], re.I):
+        words, which = choice(hit[1])
+        return "watch", f"{words}\n{which}\n{'tab' if hit[2] or hit[3] else ''}"
+    if tab and (hit := re.fullmatch(r"(?:play|watch|put on) (.+)", rest, re.I)) and not re.match(GENERIC, hit[1], re.I):
+        words, which = choice(hit[1])
+        return "watch", f"{words}\n{which}\n{'tab' if tab[1] or tab[2] else ''}"
     if tab and (hit := re.fullmatch(r"(?:search(?: for)?|find|look up|look for|type) (.+?)", rest, re.I)):
         return ("watch", f"{hit[1]}\n0\ntab") if tab[1] or tab[2] else ("search", f"youtube\n{hit[1]}")
     return None
@@ -426,6 +444,8 @@ def reflex(text):
         return found
     if hit := m(rf"(?:play|open|click(?: on)?|start|watch) {SUPER}"):
         return "pick", BEST[hit[1].lower()]
+    if m(r"(?:no )?(?:not (?:this|that)(?: one)? )?(?:play|open|try|show(?: me)?|put on) (?:me )?(?:another|a different|some other)(?: (?:one|video|song|result))?(?: (?:please|instead))?") and "next song" not in low:
+        return "pick", "other"                        # the next best one of the search before
     if hit := m(r"(?:play|open|click(?: on)?|start|watch) (?:the )?(first|second|third|fourth|fifth|sixth|top|1st|2nd|3rd) (?:video|song|clip|result|link|one)"):
         return "pick", str(ORDER[hit[1].lower()])
     if hit := m(r"(?:open|go to|switch to|show)(?: me)? (?:the |my )?(?:existing |already open |open(?:ed)? )?([\w .-]{2,30}?) tab(?: (?:in|on) (?:the |my )?(?:brave|browser|chrome))?"):
@@ -439,7 +459,7 @@ def reflex(text):
     t = commands(t)
     if m(r"paste(?: (?:this|that|it))?(?: here)?"):
         return "paste", "here"
-    if hit := m(INTO):
+    if (hit := m(INTO)) and not low.startswith("put on "):      # "put on some lofi" is music
         return "paste", hit[1]
     if (hit := m(FROM)) and not re.search(r" and ", hit[2] or ""):
         return "copy", f"{hit[1]}\n{hit[2] or ''}"
@@ -488,8 +508,8 @@ def reflex(text):
         return "search", "google\n" + hit[1]
     if hit := m(r"(?:open|go to|visit|show me)(?: the)?(?: website| site| page)? ((?:https?://)?(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/\S*)?)"):
         return "url", hit[1] if "://" in hit[1] else "https://" + hit[1]
-    if (hit := m(r"(?:play|watch|put on) (?!the |a |an |it\b|that\b|this\b|out\b|with\b|for\b|again\b)(.{3,80})")) and not re.search(r"\b(?:game|games|on spotify)\b", low):
-        return "watch", f"{hit[1]}\n1\n"
+    if (hit := m(r"(?:play|watch|put on) (.{3,80})")) and not re.match(GENERIC, hit[1], re.I) and not re.search(r"\b(?:game|games|on spotify|files?|folder|downloads?)\b", low):
+        return "watch", "\n".join(choice(hit[1])) + "\n"
     if hit := m(r"(?:open|launch|start|run|show)(?: up)?(?: the| my)? ([\w .&+-]{2,40}?)(?: app| application| program)?"):
         return "app", hit[1]
     if hit := m(r"(?:type|enter) (?!my |the same|his |her |their )['\"]?(.+?)['\"]? (?:in|into) (?:the )?(.+?)(?: field| box| bar)"):
@@ -1196,7 +1216,7 @@ class Agent:
         self.clip, self.spots = None, {}              # the text it copied in this task; where the text boxes were
         self.before, self.hints = [], []              # what you asked just before; what you say while it works
 
-    brisk, asked = False, ""
+    brisk, asked, picked = False, "", ("", "1", [])      # picked: the last search for a video, which one, and what you had already
     guess = False                                     # ask the model for the plain command when your words fit none; on in serve()
     meanwhile = staticmethod(lambda: False)           # does what waits in line while this one only waits for Claude
     hold = threading.Event()                          # set while you are talking: nothing is pressed until you have finished
@@ -1750,11 +1770,17 @@ class Agent:
         if n != "0":
             got = self.view.service("youtube", patience=12, words=words, which=n)
             if got.get("url"):
+                self.picked = words, n, [got["url"]]
                 self.open_page(got["url"], where)
                 return self.started(got)
         self.open_page(SITES["youtube"] + urllib.parse.quote_plus(words), where)      # the list could not be read: the page itself
         self.halt.wait(.6)                            # pick looks again and again until the results are there
-        return self.pick(n, words) if n != "0" else f"YouTube results for {words}."
+        if n == "0":
+            return f"YouTube results for {words}."
+        try:
+            return self.pick(n if n.isdigit() or n == "most" else "1", words)
+        except Unsure:                                # it never hunts over the page: the results are in front of you
+            raise Trouble(f"The results for {words} are open, but I can't read them. Click one, or say \"play the first video\".") from None
 
     def open_page(self, url, where=""):
         """In a new tab, or in the YouTube tab you have, if you said so."""
@@ -1822,6 +1848,16 @@ class Agent:
 
     def pick(self, n, words=""):
         """Plays the n-th video of the YouTube page in front, or the most viewed, newest, longest one, and looks whether it really started."""
+        if n == "other":
+            words, which, had = self.picked
+            if not words:
+                raise Trouble("Another one of what? Say what to play.")
+            got = self.view.service("youtube", patience=12, words=words, which="1" if which.isdigit() else which, skip=had)
+            if not got.get("url"):
+                raise Trouble(f"I found no other video for {words}.")
+            had.append(got["url"])
+            self.open_page(got["url"])
+            return self.started(got)
         if not n.isdigit():
             title = str((self.front()[1] or {}).get("title"))
             asked = words or (m[1] if (m := re.fullmatch(r"(?:\(\d+\) )?(.+?) - YouTube(?: [-—] .+)?", title)) else "")
@@ -1839,7 +1875,7 @@ class Agent:
             if not found and turn > 2 and "youtube" not in str(here.get("title")).lower():
                 raise Unsure                          # not a page with videos: a result of another site
             if len(found) < n and turn > 1 and self.eyes.there():      # the page names nothing: read it. A title stands right above its "12K views"
-                seen = self.see()
+                seen = self.see(self.zone(here))
                 shelves = [e["box"][1] for e in seen if e["name"].strip().lower() == "shorts" and e["box"][3] > 18]
                 rows = [e for e in seen if self.seen_by(e["name"]) and not any(0 < e["box"][1] - y < 500 for y in shelves)]
                 above = [(max((t for t in seen if 0 < v["box"][1] - t["box"][1] < 90 and abs(v["box"][0] - t["box"][0]) < 60 and len(t["name"]) > 8), key=lambda t: -t["box"][1], default=None), v["name"]) for v in rows]
@@ -1905,8 +1941,8 @@ class Agent:
             self.halt.wait(.25)
             self.sh("niri", "msg", "action", "focus-window", "--id", str(window["id"]))
 
-    def settle(self, most=4000):
-        """Waits until the screen has stopped changing, not longer than it needs."""
+    def settle(self, most=1200):
+        """Waits until the screen has stopped changing, not longer than it needs. A video never stops: so not long."""
         self.halt.wait(.15)
         if self.brisk:                                # one plain click: you see the result yourself
             return self.check()
@@ -2004,16 +2040,33 @@ class Agent:
                 return {"error": "it is outside the screen: scroll first"}
             e = {**e, "at": (x, y), "shot": {**shot, "taken": time.monotonic()}}
         shot = e["shot"]
-        if time.monotonic() - shot["taken"] > 45:     # screenshots are good for a minute
-            fresh = next((s for s in self.see() if s["name"] == e["name"] and abs(s["box"][0] - e["box"][0]) + abs(s["box"][1] - e["box"][1]) < 12), None)
-            if not fresh:
+        if e["ref"] is None and time.monotonic() - shot["taken"] > .8:      # pages move while they load and while it thinks: look once more before the click
+            self.view.clear()
+            self.halt.wait(.05)
+            e = self.aim(e)
+            if not e:
                 return {"error": "it is not there any more"}
-            e, shot = fresh, fresh["shot"]
+            shot = e["shot"]
+            self.view.hand(e["box"][0] + e["box"][2] / 2, e["box"][1] + e["box"][3] / 2)      # it may have moved: the pointer too
+            self.view.tap()
         self.view.ghost(True)                         # my own panel must not catch the click
         try:
             return self.hand.call("click", screenshot_ref=shot["screenshot_ref"], x=e["at"][0], y=e["at"][1], **how)[0]
         finally:
             self.view.ghost(False)
+
+    def aim(self, e):
+        """Where this text is now: the same place (a small look, a tenth of a second), or the nearest one that is called so. None: gone."""
+        name, (x, y, w, h) = self.memory.key(e["name"]), e["box"]
+        same = lambda t: name and difflib.SequenceMatcher(None, name, self.memory.key(t)).ratio() > .75      # noqa: E731
+        left, top = max(0, x - 24), max(0, y - 16)
+        if time.monotonic() - e["shot"]["taken"] < 40:      # a screenshot is good for a minute
+            _, _, png = self.hand.call("screenshot", target="region", region={"x": left, "y": top, "width": max(48, min(w + 48, 1920 - left)), "height": max(48, min(h + 32, 1080 - top))}, format="png")
+            if png and any(same(line[0][:90]) for line in self.eyes.read(png)):
+                return e
+        fits = [s for s in self.see(self.zone(self.front()[1] or {})) if same(s["name"])]
+        best = min(fits, key=lambda s: abs(s["box"][0] - x) + abs(s["box"][1] - y), default=None)
+        return best
 
     @staticmethod
     def describe(windows, here, elements, texts=()):
@@ -2108,7 +2161,7 @@ class Agent:
         self.hand.take()
         self.view.say("Reading the screen")
         windows, here, elements, texts = self.look(question)
-        seen = self.see() if self.eyes.there() and len(texts) < 60 else []
+        seen = self.see(self.zone(here or {})) if self.eyes.there() and len(texts) < 60 else []
         page = "\n".join([str((here or {}).get("title") or "")] + texts + [e["name"] for e in seen or elements])[:7000]
         return str(self.mind.ask(SPEAK, f"SCREEN\n{page}\n\nTHE USER ASKS: {question}", SPOKEN).get("answer") or "I could not read it.")
 
@@ -2204,6 +2257,8 @@ class Agent:
 
     def step(self, text):
         found = reflexes(text)
+        if not found and (hit := re.fullmatch(r"(?:play|watch|put on) (.{3,80})", clean(text), re.I)) and not re.match(GENERIC, hit[1], re.I) and not re.search(r"\b(?:spotify|games?|files?|folder)\b", text, re.I):
+            found = [("watch", "\n".join(choice(hit[1])) + "\n")]      # never by hunting over the page for a video
         return found if found and all(self.possible(kind, value) for kind, value in found) else None
 
     def honest(self, request, steps):
@@ -2445,11 +2500,11 @@ class Agent:
                 raise
             except Trouble as error:
                 return f"open {a.get('app')}", str(error)
-            self.settle(2500)
+            self.settle(1500)
             return f"open {a.get('app') or text}", ""
         if action == "search_web":
             self.view.say(self.do("search", "google\n" + text))
-            self.settle(3000)
+            self.settle(1500)
             return f"searched the web for {text}", ""
         if action == "open_site":
             url = text if "://" in text else "https://" + text
@@ -2457,7 +2512,7 @@ class Agent:
                 return f"open {text[:60]}", "that is not a web address: use search_web"
             self.view.say(f"Opening {url.split('://')[1][:50]}")
             self.go_to(url)
-            self.settle(3500)
+            self.settle(1800)
             return f"open {url}", ""
         if action == "focus_window":
             if not 1 <= index <= len(windows):
@@ -2474,8 +2529,15 @@ class Agent:
                 return f"{action} {index}", "there is no such element"
             e = elements[index - 1]
             line = f"{action} {e['role']} \"{e['name']}\"" + (f": {text}" if action == "write" else "")
+            own = self.memory.key(self.wrote)
+            if action == "click" and own and len(own) > 3 and self.memory.key(e["name"]).startswith(own) and ("editable" in e["states"] or e["ref"] is None and e["box"] and e["box"][1] < 230):
+                return line, "that is the search field with your own words: press Return, or choose a result below it"
             if "password" in e["role"] or action == "write" and SECRET.search(e["name"]):
                 raise Trouble("Please type passwords and codes yourself, then ask me to go on.")
+            if e["ref"] is None and time.monotonic() - e.get("shot", {}).get("taken", time.monotonic()) > .8:
+                e = self.aim(e)                       # before the pointer is there: it would cover the words
+                if not e:
+                    return line, "failed: it is not there any more"
             if e["box"]:
                 self.view.hand(e["box"][0] + e["box"][2] / 2, e["box"][1] + e["box"][3] / 2, e["box"][2], e["box"][3])
             if action == "click" and RISKY.search(e["name"][:48]) and not self.told and not self.view.confirm(
@@ -2499,7 +2561,7 @@ class Agent:
                 line, note = result(line, data)
                 if action == "write":
                     return self.enter_after(a, line, note, windows, here, elements, goal)
-                self.settle(1500)
+                self.settle(700)
                 return line, note
             if action == "write":
                 self.wrote = text
@@ -2511,7 +2573,7 @@ class Agent:
             data = self.hand.call("activate_element", element=e["ref"], expect=expect)[0]
             if "error" in data and e["box"]:          # some buttons only react to a real click
                 data = by_hand()
-            self.settle(1500)
+            self.settle(700)
             return result(line, data)
         if action == "click_at":
             shot, x, y = getattr(self, "shot", None) or {}, a.get("x"), a.get("y")
@@ -2560,7 +2622,7 @@ class Agent:
         finally:
             self.calm = False
         if not note:
-            self.settle(2500)
+            self.settle(1500)
         return line + " and press Enter", note
 
     @staticmethod
@@ -2991,6 +3053,9 @@ def serve():
             text, now = again(text, recent[-1][1] if recent else None), time.monotonic()
             recent[:] = [(at, said) for at, said in recent if now - at < 600][-3:]
             agent.before = desk.before = [said for _, said in recent]
+            if recent and now - recent[-1][0] < 120 and similar(recent[-1][1], text) and not reflexes(text):      # you say it again: last time was not what you wanted
+                Memory().learn(recent[-1][1], [], False)
+                agent.before = [*agent.before[:-1], f"{recent[-1][1]} -> this way was WRONG, do it differently: {'; '.join(getattr(agent, 'trail', [])[-6:])[:400]}"]
             try:
                 new(text)
             except Exception as why:  # noqa: BLE001 — the line goes on whatever happens

@@ -158,6 +158,9 @@ the screen, and `niri-computer-use` presses them. You see the hand go there firs
   "just run it". Then the output goes back to Claude, and it waits for the next answer: round after round, until an answer holds no command. Other requests are done meanwhile.
 - **YouTube**: "search in youtube the best headset and play the most viewed video" (or latest, longest, shortest, second). It asks YouTube for the result list,
   chooses there and opens that video directly, without pointer or keys. Only the search words go out. `s10-hand --youtube "best headset"` shows what it reads.
+- **Another one**: "play another one" takes the next result of the same search. "best", "recent", "latest", "most viewed" choose the video, they are not only searched for.
+- **Aim**: before it clicks on text it read a moment ago, it looks once more whether the text is still there, and follows it when the page moved. At its start it turns on the desktop's
+  accessibility switch (`org.a11y.Status IsEnabled`), so that Firefox, KDE and GTK apps tell it their real buttons. Off again: `gsettings set org.gnome.desktop.interface toolkit-accessibility false`.
 - **One browser**: the one you name, else the one you are in, else the one you used last. An app that is open already is not opened twice.
 - **Your hands first**: while you type or move the mouse it waits before it takes the keyboard, ten seconds per task at most.
 - **Tabs**: "click on the second tab", "click on the YouTube tab", "close tab 3", "next tab". In a browser, or in the one next to you; without a browser on the screen, "tab 2" is workspace 2.

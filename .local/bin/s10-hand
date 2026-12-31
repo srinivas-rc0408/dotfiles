@@ -362,6 +362,15 @@ class Island(Gtk.EventBox):
 
 
 # ------------------------------------------------------------------ the hand on the screen
+def open_eyes():
+    """Lets apps tell the names and places of their buttons. Firefox, KDE and GTK apps do that only while this switch of the desktop is on; without it
+    the hand has to read pixels. It works for windows that are open already, too."""
+    try:
+        subprocess.run(["busctl", "--user", "set-property", "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Status", "IsEnabled", "b", "true"], capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass                                           # it reads the screen then, as before
+
+
 class Pointer:
     """Glides to what it is going to press, so you always see it before it happens. Clicks go through it."""
 
@@ -371,7 +380,6 @@ class Pointer:
         Layer.set_exclusive_zone(self.win, -1)
         Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.NONE)
         self.x = self.y = self.gx = self.gy = self.vx = self.vy = None
-        self.box, self.frame_in = (0., 0.), 0.
         self.shown, self.goal, self.press, self.tick, self.last, self.timer = 0., 0., 9., 0, 0., 0
         self.win.connect("draw", lambda _w, cr: self.paint(cr))
         self.win.connect("size-allocate", lambda *_: self.through())
@@ -380,10 +388,9 @@ class Pointer:
         if self.win.get_window():
             self.win.get_window().input_shape_combine_region(cairo.Region(), 0, 0)
 
-    def go(self, x, y, w=0, h=0):
+    def go(self, x, y, *_):
         if self.x is not None:
             self.dirty()
-        self.box, self.frame_in = (min(w, 900.), min(h, 400.)), 0.
         if self.x is None or not self.goal:
             screen = Gdk.Display.get_default().get_monitor(0).get_geometry()
             self.x, self.y, self.vx, self.vy = screen.width / 2, 120., 0., 0.       # it comes out of the panel
@@ -428,27 +435,25 @@ class Pointer:
         self.dirty()
         for _ in range(4):                             # a spring that arrives without swinging
             h = dt / 4
-            self.vx += ((self.gx - self.x) * 460 - self.vx * 42) * h
-            self.vy += ((self.gy - self.y) * 460 - self.vy * 42) * h
+            self.vx += ((self.gx - self.x) * 1400 - self.vx * 75) * h
+            self.vy += ((self.gy - self.y) * 1400 - self.vy * 75) * h
             self.x, self.y = self.x + self.vx * h, self.y + self.vy * h
         self.shown = follow(self.shown, self.goal, dt, 12)
         self.press += dt
-        self.frame_in = follow(self.frame_in, 1., dt, 13)
         self.dirty()
         if self.shown == 0 and not self.goal:
             self.win.hide()
             self.tick = 0
             return False
-        if self.shown == 1 and self.frame_in == 1 and self.goal and self.press > .7 and math.hypot(self.gx - self.x, self.gy - self.y) < .3 and abs(self.vx) + abs(self.vy) < 2:
+        if self.shown == 1 and self.goal and self.press > .7 and math.hypot(self.gx - self.x, self.gy - self.y) < .3 and abs(self.vx) + abs(self.vy) < 2:
             self.tick = 0                              # arrived: nothing is drawn until it moves again
             return False
         return True
 
     def dirty(self):
-        self.win.queue_draw_area(int(self.x) - 60, int(self.y) - 60, 120, 120)
-        if self.gx is not None and self.box[0]:
-            w, h = self.box
-            self.win.queue_draw_area(int(self.gx - w / 2) - 24, int(self.gy - h / 2) - 24, int(w) + 48, int(h) + 48)
+        self.win.queue_draw_area(int(self.x) - 130, int(self.y) - 130, 260, 260)
+        if self.gx is not None:
+            self.win.queue_draw_area(int(self.gx) - 50, int(self.gy) - 50, 100, 100)
 
     def paint(self, cr):
         cr.set_operator(cairo.OPERATOR_SOURCE)
@@ -457,43 +462,44 @@ class Pointer:
         cr.set_operator(cairo.OPERATOR_OVER)
         if self.x is None or not self.shown:
             return
-        w, h = self.box
-        if w and h:                                    # a frame closes around the thing it is about to press
-            gap = 5 + 14 * (1 - self.frame_in)
-            left, top, right, low, r = self.gx - w / 2 - gap, self.gy - h / 2 - gap, self.gx + w / 2 + gap, self.gy + h / 2 + gap, min(12., h / 2 + gap)
-            cr.new_path()
-            for x, y, turn in ((right - r, top + r, -.5), (right - r, low - r, 0), (left + r, low - r, .5), (left + r, top + r, 1)):
-                cr.arc(x, y, r, turn * math.pi, (turn + .5) * math.pi)
-            cr.close_path()
-            cr.set_line_width(5)
-            cr.set_source_rgba(.05, .05, .07, .62 * self.frame_in * self.shown)
-            cr.stroke_preserve()
-            cr.set_line_width(2)
-            cr.set_source_rgba(1, 1, 1, .92 * self.frame_in * self.shown)
+        speed = math.hypot(self.vx, self.vy)
+        if speed > 60:                                 # a tail of light while it moves
+            back = min(110., speed * .045)
+            tx, ty = self.x - self.vx / speed * back, self.y - self.vy / speed * back
+            tail = cairo.LinearGradient(self.x, self.y, tx, ty)
+            tail.add_color_stop_rgba(0, .80, .84, 1, .55 * self.shown)
+            tail.add_color_stop_rgba(1, .80, .84, 1, 0)
+            cr.set_source(tail)
+            cr.set_line_width(7)
+            cr.set_line_cap(cairo.LINE_CAP_ROUND)
+            cr.move_to(self.x, self.y)
+            cr.line_to(tx, ty)
             cr.stroke()
-        cr.translate(self.x, self.y)
-        t = self.press / .6
-        if t < 1:                                      # the press: a ring that opens
-            cr.arc(0, 0, 10 + 34 * (1 - (1 - t) ** 3), 0, 2 * math.pi)
-            cr.set_line_width(3 * (1 - t) + .2)
-            cr.set_source_rgba(1, 1, 1, .9 * (1 - t) * self.shown)
-            cr.stroke()
-        glow = cairo.RadialGradient(0, 0, 4, 0, 0, 40)
-        glow.add_color_stop_rgba(0, 1, 1, 1, .34 * self.shown)
-        glow.add_color_stop_rgba(1, 1, 1, 1, 0)
-        cr.set_source(glow)
-        cr.arc(0, 0, 40, 0, 2 * math.pi)
+        t = self.press / .5
+        if t < 1:                                      # the press: light that opens where it really clicks
+            out = 1 - (1 - t) ** 3
+            wave = cairo.RadialGradient(self.gx, self.gy, 0, self.gx, self.gy, 12 + 30 * out)
+            wave.add_color_stop_rgba(0, .80, .84, 1, 0)
+            wave.add_color_stop_rgba(.72, .80, .84, 1, .50 * (1 - t) * self.shown)
+            wave.add_color_stop_rgba(1, .80, .84, 1, 0)
+            cr.set_source(wave)
+            cr.arc(self.gx, self.gy, 12 + 30 * out, 0, 2 * math.pi)
+            cr.fill()
+        size = 13 - 4 * math.exp(-((self.press - .08) / .06) ** 2)      # open in the middle: you read what is under it
+        halo = cairo.RadialGradient(self.x, self.y, size * .6, self.x, self.y, 30)
+        halo.add_color_stop_rgba(0, .78, .82, 1, 0)
+        halo.add_color_stop_rgba(.35, .78, .82, 1, .30 * self.shown)
+        halo.add_color_stop_rgba(1, .78, .82, 1, 0)
+        cr.set_source(halo)
+        cr.arc(self.x, self.y, 30, 0, 2 * math.pi)
         cr.fill()
-        speed = min(.38, math.hypot(self.vx, self.vy) / 4200)
-        cr.rotate(math.atan2(self.vy, self.vx))
-        cr.scale(1 + speed, 1 / (1 + speed))
-        size = 11 - 3.2 * math.exp(-((self.press - .09) / .07) ** 2)
-        cr.arc(0, 0, size + 1.6, 0, 2 * math.pi)
-        cr.set_source_rgba(.05, .05, .07, .85 * self.shown)
-        cr.fill()
-        cr.arc(0, 0, size, 0, 2 * math.pi)
-        cr.set_source_rgba(1, 1, 1, self.shown)
-        cr.fill()
+        cr.arc(self.x, self.y, size, 0, 2 * math.pi)
+        cr.set_line_width(4.5)
+        cr.set_source_rgba(.04, .04, .07, .45 * self.shown)      # so that it shows on white pages too
+        cr.stroke_preserve()
+        cr.set_line_width(2)
+        cr.set_source_rgba(1, 1, 1, .96 * self.shown)
+        cr.stroke()
 
 
 # ------------------------------------------------------------------ work in the background
@@ -791,19 +797,22 @@ def results(page):
 
 def choose(videos, which):
     """which: a number, most (viewed), new, long or short."""
+    if which == "recent":                              # the best match of the last year
+        return next((v for v in videos if v["days"] <= 365), None) or choose(videos, "new")
     if which.isdigit():
         return videos[int(which) - 1] if 0 < int(which) <= len(videos) else None
     key = {"most": lambda v: -v["count"], "new": lambda v: v["days"], "long": lambda v: -v["seconds"], "short": lambda v: v["seconds"] or 1e9}[which]
     return min(videos, key=key, default=None)
 
 
-def youtube(words, which):
+def youtube(words, which, skip=()):
     """Asks YouTube for its results, as a browser that is not signed in would, and chooses the video. Only your search words go out."""
     url = "https://www.youtube.com/results?hl=en&gl=IN&search_query=" + urllib.parse.quote_plus(words)
     ask = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36",
                                                "Accept-Language": "en", "Cookie": "SOCS=CAI"})
     with urllib.request.urlopen(ask, timeout=8) as answer:
-        video = choose(results(answer.read(6_000_000).decode(errors="replace")), which)
+        videos = [v for v in results(answer.read(6_000_000).decode(errors="replace")) if not any(url.endswith("=" + v["id"]) for url in skip)]
+        video = choose(videos, which)
     return {"url": "https://www.youtube.com/watch?v=" + video["id"], "title": video["title"], "views": video["views"]} if video and re.fullmatch(r"[\w-]{6,20}", video["id"]) else {}
 
 
@@ -1052,6 +1061,7 @@ class Panel:
         self.win.add(self.card)
         self.build()
         self.pointer = Pointer(self.stage)
+        threading.Thread(target=open_eyes, daemon=True).start()
         self.ear = Ear(self.heard)
         self.brain, self.spot, self.past, self.back = Brain(self.told), None, [], 0
         self.jobs, self.idle, self.asked_job, self.peeking = {}, None, None, 0
@@ -1726,7 +1736,7 @@ class Panel:
     def serve(self, m):
         if m["service"] in ("run", "downloads", "youtube", "playing"):
             try:
-                got = (self.run(m["commands"], m.get("note", ""), m.get("back")) if m["service"] == "run" else youtube(m["words"], m["which"]) if m["service"] == "youtube"
+                got = (self.run(m["commands"], m.get("note", ""), m.get("back")) if m["service"] == "run" else youtube(m["words"], m["which"], m.get("skip") or ()) if m["service"] == "youtube"
                        else playing() if m["service"] == "playing" else downloaded(m["since"]))
             except (OSError, ValueError, KeyError, subprocess.SubprocessError) as why:
                 got = {"error": f"That did not work ({type(why).__name__})."}
@@ -2029,13 +2039,13 @@ def check():
 
 
 if __name__ == "__main__" and sys.argv[1:2] == ["--youtube"]:      # s10-hand --youtube "best headset": what it reads from YouTube, nothing is opened
-    for which in ("1", "2", "most", "new"):
+    for which in ("1", "2", "most", "new", "recent"):
         began = time.monotonic()
         try:
             got = youtube(" ".join(sys.argv[2:]) or "best headset", which)
         except (OSError, ValueError, KeyError) as why:
             got = {"title": f"did not work: {type(why).__name__}"}
-        print(f"{time.monotonic() - began:4.1f} s  {which:>5}: {got.get('title', 'nothing found')} {got.get('views', '')} {got.get('url', '')}")
+        print(f"{time.monotonic() - began:4.1f} s  {which:>6}: {got.get('title', 'nothing found')} {got.get('views', '')} {got.get('url', '')}")
 elif __name__ == "__main__":
     sys.excepthook = broken
     sys.exit(check() if "--check" in sys.argv else App().run(sys.argv))
