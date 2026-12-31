@@ -912,6 +912,53 @@ class HandTests(unittest.TestCase):
         self.assertIn("way=text", log.getvalue())
         self.assertNotIn("tests passed", log.getvalue())       # the log never holds your text
 
+    def test_a_misheard_claude_and_a_real_send(self):
+        """"Paste it up. Plot and send it": four pastes, 134 seconds, and no Enter."""
+        import contextlib
+        import io
+        for lazy in (0, 2):                                   # Enter does nothing while the app still attaches the text
+            with contextlib.redirect_stderr(io.StringIO()):
+                agent = self.paste_agent(["text"])
+                act, enters, state = agent.hand.call, [], {"sent": False}
+
+                def hand(tool, wait=0, act=act, enters=enters, state=state, lazy=lazy, **a):
+                    if tool == "key" and a["keys"] == ["Return"]:
+                        enters.append(1)
+                        state["sent"] = len(enters) > lazy
+                        return {"observed": "sent"}, "", None
+                    return act(tool, wait, **a)
+                agent.hand.call, agent.halt.wait = hand, lambda *_: False
+                see = agent.eyes.read
+                agent.eyes.read = lambda *a, state=state, see=see: [["Reply", 9, 9, 50, 20]] if state["sent"] else see(*a)
+                self.assertEqual(agent.run("Copy the last two comments, output and paste it up. Plot and send it"), "Sent to Claude.")
+            self.assertEqual((self.ways, len(enters), agent.mind.prompts, agent.view.asked), (["text"], lazy + 1, [], []))
+
+    def test_it_never_says_sent_when_it_was_not(self):
+        import contextlib
+        import io
+        with contextlib.redirect_stderr(io.StringIO()):
+            agent = self.paste_agent(["text"])
+            act = agent.hand.call
+            agent.hand.call = lambda tool, wait=0, **a: ({}, "", None) if tool == "key" else act(tool, wait, **a)
+            agent.halt.wait = lambda *_: False
+            with self.assertRaisesRegex(self.b.Trouble, "did not send"):
+                agent.run("copy the last command output, paste it in claude and send it")
+
+    def test_send_it_to_claude_sends(self):
+        for said, keys in (("copy the last two commands output and send it to claude", True), ("copy the output from terminal and paste it to claude", False)):
+            self.assertEqual(("keys", "Return") in self.b.reflexes(said), keys, said)
+
+    def test_numbers_on_the_screen(self):
+        agent = self.agent([], ('e1 button "Home" ("activate") 10,60,80,30', 'e2 button "Subscriptions" ("activate") 10,120,120,30', 'e3 button "" ("activate") 300,120,30,30'))
+        shown = []
+        agent.view.marks = lambda *a: shown.append(a[-1])
+        self.assertEqual(agent.run("show numbers"), "Say click and the number.")
+        self.assertEqual([m[0] for m in shown[-1]], [1, 2, 3])      # also what has no name
+        self.assertEqual(agent.run("click number two"), "Pressed 2: Subscriptions.")
+        self.assertEqual(([c[1]["element"] for c in agent.hand.calls if c[0] == "activate_element"], shown[-1]), (["e2"], []))
+        with self.assertRaises(self.b.Trouble):
+            agent.press_number(2)                             # used up
+
     def test_what_counts_as_arrived(self):
         agent, clip = self.agent([]), "niri config valid\n107 tests passed"
         for now, want in ((["Reply"], False), (["Reply", "|"], False), (["| Reply"], False), ([], False), (["107 tests passed"], True), (["PASTED", "Reply"], True), (None, False),
@@ -1036,7 +1083,7 @@ class HandTests(unittest.TestCase):
             steps = self.b.reflexes(text)
             self.assertEqual([k for k, _ in steps[:2]], ["copy", "paste"], text)
             self.assertEqual(steps[1][1].lower(), "claude", text)
-            wants_enter = bool(self.b.re.search(r"enter|and send|hit send", text)) and "send it to" not in text
+            wants_enter = bool(self.b.re.search(r"enter|and send|hit send", text)) or "send it to" in text
             self.assertEqual(steps[2:], [("keys", "Return")] if wants_enter else [], text)
             self.assertEqual(self.b.amount(steps[0][1].replace("\n", " ")), {"last": 2 if "two" in text else 1}, text)
         for text in ("open the terminal", "Don't copy the terminal to Claude", "copy the command from claude to the terminal"):

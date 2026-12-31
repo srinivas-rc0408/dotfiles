@@ -158,6 +158,9 @@ the screen, and `niri-computer-use` presses them. You see the hand go there firs
   "just run it". Then the output goes back to Claude, and it waits for the next answer: round after round, until an answer holds no command. Other requests are done meanwhile.
 - **YouTube**: "search in youtube the best headset and play the most viewed video" (or latest, longest, shortest, second). It asks YouTube for the result list,
   chooses there and opens that video directly, without pointer or keys. Only the search words go out. `s10-hand --youtube "best headset"` shows what it reads.
+- **Numbers**: "show numbers" puts a number on everything in the window that can be pressed, "click 7" presses exactly that. For what has no name, or a name it hears wrong.
+- **Sending**: "paste it in Claude and send it" presses Enter and looks whether the text really left the box; while a long text is still being attached it presses again. A word that is no app
+  ("plot", "clot"), right after copying from the terminal, is Claude misheard. To people (Telegram, mail) it still asks before it sends.
 - **Another one**: "play another one" takes the next result of the same search. "best", "recent", "latest", "most viewed" choose the video, they are not only searched for.
 - **Aim**: before it clicks on text it read a moment ago, it looks once more whether the text is still there, and follows it when the page moved. At its start it turns on the desktop's
   accessibility switch (`org.a11y.Status IsEnabled`), so that Firefox, KDE and GTK apps tell it their real buttons. Off again: `gsettings set org.gnome.desktop.interface toolkit-accessibility false`.

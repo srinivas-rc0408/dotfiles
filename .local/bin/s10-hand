@@ -379,6 +379,7 @@ class Pointer:
         self.win = kit.Stage.layer(stage, edge.TOP, edge.BOTTOM, edge.LEFT, edge.RIGHT)
         Layer.set_exclusive_zone(self.win, -1)
         Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.NONE)
+        self.marks, self.fade = [], 0
         self.x = self.y = self.gx = self.gy = self.vx = self.vy = None
         self.shown, self.goal, self.press, self.tick, self.last, self.timer = 0., 0., 9., 0, 0., 0
         self.win.connect("draw", lambda _w, cr: self.paint(cr))
@@ -399,6 +400,41 @@ class Pointer:
         self.through()
         self.run()
 
+    def number(self, marks):
+        """[[number, x, y], ...]: a small tag at the left of everything that can be pressed. [] takes them away. They go by themselves after 40 s."""
+        self.marks = marks
+        if self.fade:
+            GLib.source_remove(self.fade)
+        self.fade = GLib.timeout_add_seconds(40, self.forget) if marks else 0
+        if marks:
+            self.win.show_all()
+            self.through()
+        elif not self.tick and not self.shown:
+            self.win.hide()
+        self.win.queue_draw()
+
+    def forget(self):
+        self.fade = 0
+        self.number([])
+        return False
+
+    def tags(self, cr):
+        cr.select_font_face("Inter", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(11)
+        for n, x, y in self.marks:
+            size = cr.text_extents(str(n))
+            w = max(18, size.width + 10)
+            left = max(2, x - w - 3)
+            kit.rounded(cr, left, y - 9, w, 18, 9)
+            cr.set_source_rgba(.96, .97, 1, .97)
+            cr.fill_preserve()
+            cr.set_line_width(1)
+            cr.set_source_rgba(.05, .05, .09, .55)
+            cr.stroke()
+            cr.set_source_rgba(.06, .06, .10, 1)
+            cr.move_to(left + w / 2 - size.width / 2 - size.x_bearing, y - size.height / 2 - size.y_bearing)
+            cr.show_text(str(n))
+
     def tap(self):
         self.press = 0.
         self.run()
@@ -418,7 +454,10 @@ class Pointer:
         if self.tick:
             self.win.remove_tick_callback(self.tick)
         self.timer, self.tick, self.goal, self.shown = 0, 0, 0., 0.
-        self.win.hide()
+        if self.marks:
+            self.win.queue_draw()
+        else:
+            self.win.hide()
 
     def leave(self):
         self.timer, self.goal = 0, 0.
@@ -442,7 +481,8 @@ class Pointer:
         self.press += dt
         self.dirty()
         if self.shown == 0 and not self.goal:
-            self.win.hide()
+            if not self.marks:
+                self.win.hide()
             self.tick = 0
             return False
         if self.shown == 1 and self.goal and self.press > .7 and math.hypot(self.gx - self.x, self.gy - self.y) < .3 and abs(self.vx) + abs(self.vy) < 2:
@@ -460,6 +500,8 @@ class Pointer:
         cr.set_source_rgba(0, 0, 0, 0)
         cr.paint()
         cr.set_operator(cairo.OPERATOR_OVER)
+        if self.marks:
+            self.tags(cr)
         if self.x is None or not self.shown:
             return
         speed = math.hypot(self.vx, self.vy)
@@ -1615,7 +1657,7 @@ class Panel:
         """A short command that is complete as it stands: no need to wait whether more comes."""
         plain = brain.reflexes(text)
         return brain.Memory.key(text) in STOP | (YES | NO if self.answer else set()) or bool(plain) and all(
-            k in ("volume", "brightness", "mute", "media", "screenshot", "workspace", "fullscreen", "paste", "pick", "sum", "niri", "tabno", "radio", "fact", "sorry") or k == "watch" and v.split("\n")[1] != "0" for k, v in plain)
+            k in ("volume", "brightness", "mute", "media", "screenshot", "workspace", "fullscreen", "paste", "pick", "sum", "niri", "tabno", "radio", "fact", "sorry") or k == "watch" and v.split("\n")[1] != "0" or k == "numbers" or k == "click" and v[0] == "#" for k, v in plain)
 
     def spoken(self, text):
         """A sentence of yours. While it works, it can be a stop, a correction, or the next task."""
@@ -1729,6 +1771,8 @@ class Panel:
         elif "alarm" in message:
             self.note(message["alarm"][:1].upper() + message["alarm"][1:], "Your timer", stay=True)
             subprocess.Popen(["canberra-gtk-play", "-i", "alarm-clock-elapsed"], stderr=subprocess.DEVNULL) if shutil.which("canberra-gtk-play") else None
+        elif "marks" in message:
+            self.pointer.number(message["marks"])
         elif "clear" in message:
             self.pointer.gone()
         elif "tap" in message:

@@ -98,7 +98,7 @@ class Ear:
         except OSError:
             lines = []
         words = [re.sub(r"[^\w .+-]", "", w).strip() for w in lines]
-        return ["type", "press enter", "close", "window", "workspace", "brightness", "volume", "screenshot"] + [w for w in words if w][:60]
+        return ["type", "press enter", "close", "window", "workspace", "brightness", "volume", "screenshot", "Claude", "terminal", "output"] + [w for w in words if w][:60]
 
     def text(self, sound):
         stream = self.model.create_stream()

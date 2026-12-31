@@ -149,9 +149,15 @@ def errand(t):
                  re.sub(r"\bafter (?:that|this|it)\b", "", rest), re.I):
         return None
     apps = list(re.finditer(TARGET, t, re.I))
-    if not apps:
-        return None
-    send = re.search(r"\b(?:press|hit|click|tap|and|then|also)[ ,]+(?:on )?(?:the )?(?:enter|send|submit)\b(?! (?:(?:it|that|this|them) )?(?:to|in|back)\b)|\bsend (?:it|that|this|the message)\b(?! (?:to|in|back))|\b(?:enter|send)$",
+    if not apps:                                       # "paste it up. Plot and send it": "in Claude", misheard. paste() finds out what it is
+        lost = re.fullmatch(r"(?:please |now |so )?(?:copy|grab|take|get) (.+?)[ ,.]+(?:and |then )*(?:paste|put|haste|waste)(?: (?:it|that|this|them))?[ ,.]*(.*?)"
+                            r"(?P<send>[ ,.]*(?:and |then )*(?:press |hit |click )?(?:on )?(?:enter|send)(?: (?:it|that|this))?)?[ .]*", t, re.I)
+        where = " ".join(w for w in re.findall(r"[\w'-]+", lost[2]) if w.lower() not in ("in", "into", "to", "on", "the", "my", "up", "and", "it", "a", "chat", "back")) if lost else ""
+        if not lost or not TERMINAL.search(lost[1]) or re.search(r"\b(?:paste|copy)\b", lost[1], re.I) or len(where.split()) > 3:
+            return None
+        return [("copy", lost[1] + "\nterminal"), ("paste", where or "here")] + ([("keys", "Return")] if lost["send"] else [])
+    send = re.search(r"\b(?:press|hit|click|tap|and|then|also)[ ,]+(?:on )?(?:the )?(?:enter|send|submit)\b(?! (?:(?:it|that|this|them) )?(?:to|in|back)\b)|\bsend (?:it|that|this|the message)\b(?! (?:to|in|back))|\b(?:enter|send)$"
+                     r"|\bsend (?:it |that |this |them )?(?:over )?to (?:the |my )?(?:claude|clouds?|clod|clyde|claud|clawed|chat ?gpt|gemini)\b",
                      rest.strip(" .,"), re.I)
     steps = [("copy", re.sub(TARGET, "", rest, flags=re.I).strip(" .,") + "\nterminal"), ("paste", "claude" if CLAUDE.fullmatch(apps[0][0]) else apps[0][0])]
     return steps + ([("type", ask[1].strip(" .,") + "\n")] if ask else [("keys", "Return")] if send else [])
@@ -314,6 +320,12 @@ def tabs(m):
 
 def daily(m):
     """The small things of every day, said in any of the usual ways."""
+    if m(r"(?:show|display|give|put)(?: me)?(?: the| all)? (?:numbers|labels)(?: on (?:the |my )?(?:screen|page|buttons))?|number (?:everything|the buttons|all)"):
+        return "numbers", ""
+    if m(r"(?:hide|remove|clear)(?: the| all)? (?:numbers|labels)"):
+        return "numbers", "off"
+    if (hit := m(r"(?:(?:click|press|tap|open|select)(?: on)?(?: the)? )?number ([\w -]+)|(?:click|tap)(?: on)? ([\w-]+(?: [\w-]+)?)")) and (n := number(hit[1] or hit[2])) is not None:
+        return "click", f"#{n}"
     if hit := m(r"(double|right|middle)[ -]?click(?: on)?(?: the| that)? (.{2,60}?)(?: button| link| icon)?"):
         return "click", f"{hit[2]}\n{hit[1].lower()}"
     if hit := m(r"(?:click|tap|press|go)(?: on| in| to)?(?: the)? search ?(?:bar|box|field)?(?:(?:,| and| then)+ (?:type|search(?: for)?|write|enter) (.+?))?") or m(r"(?:type|write|enter|search) (.+) in(?:to)? the search ?(?:bar|box|field)"):
@@ -1216,6 +1228,8 @@ class Agent:
         self.clip, self.spots = None, {}              # the text it copied in this task; where the text boxes were
         self.before, self.hints = [], []              # what you asked just before; what you say while it works
 
+    marks, marked = {}, (None, "")                    # the numbers on the screen now, and in which window
+    pasted = None                                     # (window id, the box, its text, name) of what it pasted in this task and has not sent yet
     brisk, asked, picked = False, "", ("", "1", [])      # picked: the last search for a video, which one, and what you had already
     guess = False                                     # ask the model for the plain command when your words fit none; on in serve()
     meanwhile = staticmethod(lambda: False)           # does what waits in line while this one only waits for Claude
@@ -1330,7 +1344,9 @@ class Agent:
                 self.must("niri", "msg", "action", "focus-window" if kind == "focus" else "close-window", "--id", str(window["id"]))
                 return f"Here is {value}." if kind == "focus" else f"Closed {value}."
             return self.open_app(value)
-        if kind in ("copy", "paste", "click", "fill", "watch", "pick", "tab", "handoff", "closetab", "searchbar"):
+        if kind == "keys" and value.lower() in ("return", "enter") and self.pasted:
+            return self.submit()                      # "paste it in Claude and send it": looks whether it really went out
+        if kind in ("numbers", "copy", "paste", "click", "fill", "watch", "pick", "tab", "handoff", "closetab", "searchbar"):
             self.hand.take()
             return getattr(self, kind)(*value.split("\n"))
         if kind in ("type", "keys", "scroll"):
@@ -1411,14 +1427,18 @@ class Agent:
 
     COMPOSER = re.compile(r"[| ]*(?:reply(?: to \w+)?|how can i help.*|what(?:'s| is) on your mind.*|write (?:a |your )?(?:message|reply|prompt).*|type (?:a |your )?(?:message|here).*|type / .*"
                           r"|message(?: \w+)?|ask (?:anything|\w+).*|send a message.*|start typing.*|enter a prompt.*|describe .*|add a follow.?up.*)[ .…?|]*", re.I)
+    MODEL = re.compile(r"(?:claude )?(?:opus|sonnet|haiku|fable) ?\d", re.I)
     CHIP = re.compile(r"\bpasted\b|\b\d+ lines?\b|\.txt\b|\b\d+(?:\.\d+)? ?kb\b", re.I)      # long text becomes a little card in many chats
 
     def paste(self, target):
         """Clicks in the box you write in, pastes, reads that box again, and tries other ways until the text is there."""
+        target = self.meant_app(target)
         name = target if re.fullmatch(r"(?:here|this|it)", target, re.I) else self.bring(target)
         here = self.front()[1]
         if not here:
             raise Trouble(f"I see no window of {name}.")
+        if self.pasted and self.pasted[0] == here["id"] and self.pasted[2] == self.clip:
+            return f"It is in {name} already. Not sent."      # never twice
         clip = self.clip or self.view.service("clip").get("text")      # handing the text over works where a bare Ctrl+V does not
         expect, elements = {"window_id": here["id"]}, self.list(here["id"])
         fields = [e for e in elements if "editable" in e["states"] and e["box"]]
@@ -1450,6 +1470,8 @@ class Agent:
             if box and (box is not ready or turn):
                 click()
             before = before if turn and before is not None else self.around(box)
+            if before and not turn and not any(self.COMPOSER.fullmatch(t.strip()) for t in before):
+                self.hand.call("key", keys=["ctrl+End"], expect=expect)      # something is written there: after it, not into the middle of it
             data = press()
             read = (data.get("paste") or {}).get("read")
             fresh = False
@@ -1461,11 +1483,74 @@ class Agent:
                   f"error={str(data.get('error') or '')[:60]}", file=sys.stderr, flush=True)      # never the text itself
             if fresh:
                 self.spots[here["id"]] = (self.size(here), box["box"])
+                self.pasted = here["id"], box, clip, name
                 return f"Pasted in {name[:1].upper()}{name[1:]}. Not sent."
             if before is None and data.get("observed") == "sent" and read is not False:      # nothing to compare with: say so instead of claiming it
+                self.pasted = here["id"], None, clip, name
                 return f"Pasted in {name}, but I can't check it. Not sent."
         self.spots.pop(here["id"], None)
         raise Trouble(f"It is copied, but {name[:1].upper()}{name[1:]} did not take it. Click in its text box and press Ctrl+V.")
+
+    def meant_app(self, target):
+        """The window or app you named. A word that is none, right after copying from the terminal, is Claude misheard: "plot", "clot", "up"."""
+        if re.fullmatch(r"(?:here|this|it)", target, re.I):
+            here = self.front()[1] or {}
+            return "Claude" if self.clip and any(t in str(here.get("app_id")).lower() for t in TERMINALS) else target
+        name = " ".join(re.sub(r"\b(?:the|my|chat|app|window|box|input|tab|page|which .*|that .*|who .*)\b", " ", re.split(r"[.,;]", target)[0], flags=re.I).split())
+        if not name or CLAUDE.fullmatch(name) or self.window(name) or best_app(name, self.list_apps()) or re.search(rf"\b{TARGET}", name, re.I):
+            return target
+        return "Claude" if self.clip and self.window("claude") else target
+
+    AI = ("claude", "chatgpt", "gemini")
+
+    def submit(self):
+        """Presses Enter and looks whether the box is empty again. While a long text is still being attached, Enter does nothing: then once more."""
+        window, box, clip, name = self.pasted
+        here = self.front()[1]
+        if not here or here["id"] != window:
+            self.hand.call("focus", window_id=window)
+            here = self.front()[1]
+        if not here or here["id"] != window:
+            raise Trouble(f"{name} is not in front, so I did not send it.")
+        if not any(a in f"{here.get('app_id')} {here.get('title')}".lower() for a in self.AI) and not self.view.confirm(f"Send it in {name}?"):
+            raise Stopped("Okay, I did not send it.")      # to people it asks; to an AI your "send it" is enough
+        self.view.say("Sending")
+        self.view.clear()
+        card = [t for t in self.around(box) or () if self.CHIP.search(t)] and self.around(box)      # a long text is a card above the box, and the grey words are there all the time
+        for turn in range(5):
+            self.check()
+            data = self.hand.call("key", keys=["Return"], expect={"window_id": window})[0]
+            if "error" in data:
+                raise Trouble(f"Enter did not work ({str(data['error'])[:60]}).")
+            now = None
+            for wait in (.2, .35, .6):
+                self.halt.wait(wait)
+                now = self.inside(box)
+                if now is None:
+                    self.pasted = None
+                    return f"Sent to {name}, but I can't check it."
+                if self.around(box) != card if card else self.gone_out(now, clip):
+                    self.pasted = None
+                    print(time.strftime("%F %T"), f"sent: enter {turn + 1}", file=sys.stderr, flush=True)
+                    return f"Sent to {name}."
+        print(time.strftime("%F %T"), "sent: no, the text is still in the box", file=sys.stderr, flush=True)
+        raise Trouble(f"It is pasted in {name}, but Enter did not send it. Press the arrow button.")
+
+    def gone_out(self, now, clip):
+        """Is the box empty again? Its grey words are back, or nothing of the text is left in it."""
+        if any(self.COMPOSER.fullmatch(t.strip()) for t in now):
+            return True
+        words = set(re.findall(r"[a-z0-9]{3,}", (clip or "").lower()))
+        return not any(self.CHIP.search(t) or len(words & set(re.findall(r"[a-z0-9]{3,}", t.lower()))) >= min(2, max(1, len(words))) for t in now)
+
+    def inside(self, box):
+        """The words in this box only, without what stands above it. None: it cannot look."""
+        if not box or not box["box"] or not self.eyes.there():
+            return None
+        x, y, w, h = box["box"]
+        left, top = max(0, x - 30), max(0, y - 26)
+        _, _, png = self.hand.call("screenshot", target="region", region={"x": left, "y": top, "width": max(160, min(w + 480, 1920 - left)), "height": min(h + 40, 1080 - top)}, format="png")
+        return [line[0] for line in self.eyes.read(png)] if png else None
 
     @staticmethod
     def size(window):
@@ -1484,10 +1569,18 @@ class Agent:
         left, middle, right = (0, .6, .5, .4), (.25, .6, .5, .4), (.5, .6, .5, .4)
         column = ((here.get("layout") or {}).get("pos_in_scrolling_layout") or (1,))[0]
         zones = [middle, left, right] if (size or (0,))[0] > 1200 else [left, right, middle] if column % 2 else [right, left, middle]
+        if self.size(here) and self.size(here)[0] <= 1200:
+            zones = zones[:1]                         # it fills one half of the screen: the other half is another window
         for zone in (*zones, (.25, .25, .5, .4), None):      # nearly always at the bottom; half a screen at a time, so that faint grey words stay sharp
-            found = [e for e in self.see(zone) if self.COMPOSER.fullmatch(e["name"].strip())]
+            seen = self.see(zone)
+            found = [e for e in seen if self.COMPOSER.fullmatch(e["name"].strip())]
             if found:
                 return max(found, key=lambda e: e["box"][1])
+            if CLAUDE.fullmatch(name) or name == "Claude":      # something is written in it, so its grey words are gone: it stands right above the name of the model
+                model = [e for e in seen if self.MODEL.match(e["name"].strip()) and e["box"][1] > 560]
+                if model:
+                    x, y = max(model, key=lambda e: e["box"][1])["box"][:2]
+                    return {"ref": None, "role": "seen", "name": "text box", "states": "", "box": (x - 310, y - 114, 260, 24), "can": True}
         return {"ref": None, "role": "seen", "name": "text box", "states": "", "box": place, "can": True} if place and size == self.size(here) else None      # something is written in it: it is where it was
 
     def around(self, box):
@@ -1548,7 +1641,9 @@ class Agent:
                 return f"{ended} {said} I did not press Enter, because I could not see it."
             here = self.front()[1]
             self.halt.wait(.4)                        # long text needs a moment to become a card
-            if self.hand.call("key", keys=["Return"], expect={"window_id": here["id"]} if here else "none")[0].get("observed") != "sent":
+            if self.pasted:
+                self.submit()
+            elif self.hand.call("key", keys=["Return"], expect={"window_id": here["id"]} if here else "none")[0].get("observed") != "sent":
                 raise Trouble("The output is in Claude, but Enter did not go through.")
             done = f"{ended} The output is sent to Claude."
             self.view.say(done)
@@ -1631,8 +1726,58 @@ class Agent:
             raise Unsure
         return scored[0][1]
 
+    def numbers(self, off=""):
+        """A number on everything in this window that can be pressed. "Click 7" then hits exactly that, whatever it is called."""
+        self.marks = {}
+        self.view.marks([])
+        if off:
+            return "Numbers are off."
+        here = self.front()[1]
+        if not here:
+            raise Trouble("I see no window.")
+        self.view.say("Numbering the buttons")
+        found = [e for e in self.list(here["id"]) if e["can"] and e["box"] and e["box"][2] > 4 and e["box"][3] > 4 and "disabled" not in e["states"]]
+        if len(found) < 8 and self.eyes.there():
+            found += self.see(self.zone(here))
+        kept = []
+        for e in sorted(found, key=lambda e: (e["box"][1] // 12, e["box"][0])):
+            x, y = e["box"][0], e["box"][1] + e["box"][3] / 2
+            if 0 <= x < 1920 and 34 < y < 1080 and all(abs(x - o["box"][0]) > 26 or abs(y - o["box"][1] - o["box"][3] / 2) > 15 for o in kept):
+                kept.append(e)
+        if not kept:
+            raise Trouble("I found nothing to number in this window.")
+        self.marks = {i: e for i, e in enumerate(kept[:99], 1)}
+        self.marked = here["id"], str(here.get("title"))
+        self.view.marks([[i, e["box"][0], round(e["box"][1] + e["box"][3] / 2)] for i, e in self.marks.items()])
+        return "Say click and the number."
+
+    def press_number(self, n):
+        e, (window, _) = self.marks.get(n), self.marked
+        self.marks = {}
+        self.view.marks([])                           # used up: the page looks different after a click
+        if not e:
+            raise Trouble(f"There is no number {n} on the screen. Say: show numbers.")
+        windows, here = self.front()
+        if not here or here["id"] != window:
+            raise Trouble("That was another window. Say: show numbers.")
+        self.halt.wait(.05)
+        self.brisk = True
+        try:
+            _, note = self.act("click", {"number": 1}, windows, here, [e], "")
+        finally:
+            self.brisk = False
+        if note.startswith(("failed", "not allowed")):
+            raise Trouble(f"I could not press {n}. Say: show numbers.")
+        return f"Pressed {n}{': ' + e['name'][:50] if e['name'] else ''}."
+
     def click(self, name, how=""):
         """Presses what is called this. The app's own names first; without them it reads the window, nearest places first, and stops at the first clear match."""
+        if re.fullmatch(r"#\d+", name):
+            if self.marks:
+                return self.press_number(int(name[1:]))
+            name = name[1:]
+        if self.memory.key(name) == "send" and self.pasted:
+            return self.submit()
         windows, here = self.front()
         if not here:
             raise Unsure
@@ -2120,7 +2265,7 @@ class Agent:
             self.sh("niri", "msg", "action", *(("focus-window", "--id", str(home[0])) if home[0] else ("focus-workspace", str(home[2]))))
 
     def run_there(self, request):
-        self.clip, self.asked = None, request
+        self.clip, self.asked, self.pasted = None, request, None
         request = self.memory.meant(" ".join(request.split()))
         plan = loop(request)
         return self.rounds(**plan) if plan else self.once(request)
@@ -2734,6 +2879,10 @@ class Line:
     def tap(self):
         tell(tap=True)
 
+    def marks(self, marks):
+        tell(marks=marks)
+        time.sleep(.05)
+
     def clear(self):
         """Takes my pointer off the screen at once, before I look at it."""
         tell(clear=True)
@@ -2791,7 +2940,7 @@ class JobLine(Line):
 
     def hand(self, *_):
         pass
-    tap = ghost = clear = hand
+    tap = ghost = clear = marks = hand
 
     def question(self, text, choice):
         self.answer = slot = [threading.Event(), None]
