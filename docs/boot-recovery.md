@@ -36,7 +36,7 @@ unless a controlled test demonstrates a better alternative.
 
 ## Desktop performance policy
 
-Collect a baseline with `s10-audit` before changing drivers, power policies, swap,
+Collect a baseline with `s10-checkup` before changing drivers, power policies, swap,
 or startup services. Prefer reversible user-session optimizations. Live wallpaper
 decoding is likely more expensive than static wallpaper, so choose a static wallpaper
 when prioritizing battery or reduced GPU use. No kernel, EFI, NVIDIA, Docker or
