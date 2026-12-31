@@ -824,7 +824,7 @@ def best_app(want, apps):
     """apps: [(id, name, keywords)]. The one that is clearly meant, or None."""
     key = re.sub(r"^(?:a |an |the |my )?(?:new |another )?", "", re.sub(r"[^a-z0-9]+", " ", want.lower()).strip())
     aka = {"browser": "brave", "chrome": "google chrome", "files": "dolphin", "file manager": "dolphin", "vs code": "visual studio code",
-           "vscode": "visual studio code", "code": "visual studio code", "terminal": "ghostty", "cloud": "claude", "clod": "claude", "calc": "kcalc", "calculator": "kcalc",
+           "vscode": "visual studio code", "code": "visual studio code", "terminal": "ghostty", "cloud": "claude", "clod": "claude", "claude code": "claude", "cloud code": "claude", "claude desktop": "claude", "calc": "kcalc", "calculator": "kcalc",
            "text editor": "kate", "editor": "kate", "notes": "obsidian", "settings": "system settings", "whatsapp": "whatsapp"}
     scored = []
     for wanted, bonus in ((key, 0), (aka.get(key, key), -1)):
@@ -836,6 +836,8 @@ def best_app(want, apps):
                      else 50 if len(wanted) > 3 and wanted in words.lower().split(";") else 0)
             if score:
                 scored.append((score + bonus, -len(n), app, name))
+    if not scored and len(key) > 4:                   # misheard by a letter or two: "telegrem"
+        scored = [(r, 0, app, name) for app, name, _ in apps if (r := difflib.SequenceMatcher(None, key, name.lower()).ratio()) > .84]
     return max(scored)[2:] if scored else None
 
 
@@ -2737,7 +2739,7 @@ class Agent:
         return next((w for w in self.windows() if found and w.get("app_id") and (w["app_id"] + ".desktop" == found[0])), None)
 
     def think(self, goal, patient=False, begun=()):
-        self.read_all, ways = False, 0
+        self.read_all, ways, gone = False, 0, 0
         done, steps, doubts, same, self.wrote, failed, misses = list(begun), [], 0, {}, "", "", 0
         self.trail = done
         examples, moves = self.memory.like(goal), []
@@ -2787,6 +2789,8 @@ class Agent:
                 continue
             line, note = self.act(action, answer, windows, here, elements, goal)
             misses = misses + 1 if note else 0
+            if note and "find an app called" in note and (gone := gone + 1) > 1:
+                raise Trouble(note)                   # it is not there: say so now, do not try for a quarter of a minute
             if misses >= 5 and not patient:           # better an honest end than a minute of wandering about
                 raise Trouble(f"I can't get further with this: {note[:90]}. Say it in one short sentence, or in smaller parts.")
             failed = note                             # after a step that failed, "done" is checked first

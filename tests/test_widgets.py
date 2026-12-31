@@ -774,6 +774,8 @@ class HandTests(unittest.TestCase):
         apps = self.agent([]).list_apps()
         self.assertEqual([self.b.best_app(w, apps)[1] for w in ("browser", "calculator", "code")], ["Brave Web Browser", "KCalc", "Code - OSS"])
         self.assertIsNone(self.b.best_app("the second result", apps))
+        for said, name in (("claude code", "Claude"), ("telegrem", "Telegram")):
+            self.assertEqual(self.b.best_app(said, [("c.desktop", "Claude", ""), ("t.desktop", "Telegram", "")])[1], name)
         self.assertFalse(self.agent([]).possible("app", "second result"))
 
     def test_listing_is_read_exactly(self):
