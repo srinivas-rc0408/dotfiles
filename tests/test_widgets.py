@@ -1166,6 +1166,9 @@ class HandTests(unittest.TestCase):
         pick = lambda which: (part["choose"](videos, which) or {}).get("title")
         self.assertEqual([pick(w) for w in ("1", "2", "most", "new", "long", "short", "9", "recent")], ["First", "Budget", "Big {x}", "Big {x}", "Big {x}", "First", None, "Budget"])
         self.assertEqual(part["results"]("nothing here"), [])
+        self.assertEqual(len(part["results"](page.replace("var ytInitialData =", 'window["ytInitialData"] ='))), 3)
+        short = part["results"](page.replace("2 years ago", "2y ago").replace("3 weeks ago", "3 wk ago").replace("4 months ago", "4mo ago"))
+        self.assertEqual([v["days"] for v in short], [730, 120, 21])
         r = self.b.reflexes
         self.assertEqual(r("Open Brave and search in YouTube the best headset available and play the most viewed video"), [("watch", "the best headset available\nmost\n")])
         self.assertEqual(r("play the latest video of MKBHD on youtube"), [("watch", "MKBHD\nnew\n")])
@@ -1201,6 +1204,28 @@ class HandTests(unittest.TestCase):
         agent.pick = lambda *_: (_ for _ in ()).throw(self.b.Unsure())
         with self.assertRaisesRegex(self.b.Trouble, "results for best headphones review are open"):
             agent.run("open youtube and play the best recently headphones review")
+
+    def test_youtube_answers_without_results_now_and_then(self):
+        import time
+        source = (Path(__file__).resolve().parents[1] / ".local/bin/s10-hand").read_text()
+        pages = ["", "empty", "full"]
+
+        class Answer:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def read(self, _n):
+                return pages.pop(0).encode()
+        web = type("Web", (), {"parse": self.b.urllib.parse, "request": type("Request", (), {"Request": staticmethod(lambda *_a, **_k: None), "urlopen": staticmethod(lambda *_a, **_k: Answer())})})
+        part = {"re": self.b.re, "urllib": web, "time": type("Clock", (), {"monotonic": time.monotonic, "sleep": staticmethod(lambda _s: None)}),
+                "results": lambda page: [{"id": f"video{i}", "title": f"T{i}", "views": "", "days": 1, "count": i, "seconds": 1} for i in range(3)] if page == "full" else []}
+        exec(source[source.index("def choose("):source.index("def playing(")], part)
+        self.assertEqual(part["youtube"]("lofi", "1")["title"], "T0")
+        self.assertEqual(part["youtube"]("lofi", "1", ["https://www.youtube.com/watch?v=video0"])["title"], "T1")      # from what it already has
+        self.assertEqual(pages, [])
 
     def test_another_one(self):
         agent, opened, asked = self.agent([]), [], []

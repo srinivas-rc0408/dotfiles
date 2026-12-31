@@ -751,8 +751,8 @@ def clip_text():
 
 def results(page):
     """The videos in the source of a YouTube results page: [{id, title, views, seconds, days}]. No Shorts, no advertisements."""
-    start = page.find("ytInitialData = ")
-    data = json.JSONDecoder().raw_decode(page[page.index("{", start):])[0] if start >= 0 else {}
+    start = re.search(r"""ytInitialData["']?\]?\s*=\s*(?=\{)""", page)
+    data = json.JSONDecoder().raw_decode(page[start.end():])[0] if start else {}
     found, many = [], {"k": 1e3, "m": 1e6, "b": 1e9}
 
     def words(part):
@@ -764,11 +764,11 @@ def results(page):
         text = " | ".join(notes)
         views = re.search(r"([\d.,]+) ?([KMB])? views", text, re.I)
         clock = re.search(r"\b(?:(\d+):)?(\d{1,2}):(\d{2})\b", text)
-        age = re.search(r"(\d+) (second|minute|hour|day|week|month|year)s? ago", text)
+        age = re.search(r"(\d+) ?(second|sec|minute|min|hour|hr|day|week|wk|month|mo|year|yr|[hdwy])s?\.? ago", text)
         found.append({"id": number, "title": title, "views": views[0] if views else "",
                       "count": int(float(views[1].replace(",", "")) * many.get((views[2] or "").lower(), 1)) if views else 0,
                       "seconds": int(clock[1] or 0) * 3600 + int(clock[2]) * 60 + int(clock[3]) if clock else 0,
-                      "days": int(age[1]) * {"second": 0, "minute": 0, "hour": .04, "day": 1, "week": 7, "month": 30, "year": 365}[age[2]] if age else 1e6})
+                      "days": int(age[1]) * {"s": 0, "mi": 0, "h": .04, "d": 1, "w": 7, "mo": 30, "y": 365}[age[2][:2] if age[2][0] == "m" else age[2][0]] if age else 1e6})
 
     def texts(part):
         if isinstance(part, dict):
@@ -805,14 +805,37 @@ def choose(videos, which):
     return min(videos, key=key, default=None)
 
 
-def youtube(words, which, skip=()):
-    """Asks YouTube for its results, as a browser that is not signed in would, and chooses the video. Only your search words go out."""
+FOUND = {}                                            # the last searches: (when, videos). "Play another one" needs no second look
+
+
+def search(words):
+    """Asks YouTube for its results, as a browser that is not signed in would. Only your search words go out. Now and then it answers without results: once more then."""
+    at, videos = FOUND.get(words, (0., []))
+    if videos and time.monotonic() - at < 600:
+        return videos
     url = "https://www.youtube.com/results?hl=en&gl=IN&search_query=" + urllib.parse.quote_plus(words)
     ask = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36",
                                                "Accept-Language": "en", "Cookie": "SOCS=CAI"})
-    with urllib.request.urlopen(ask, timeout=8) as answer:
-        videos = [v for v in results(answer.read(6_000_000).decode(errors="replace")) if not any(url.endswith("=" + v["id"]) for url in skip)]
-        video = choose(videos, which)
+    for turn in range(3):
+        if turn:
+            time.sleep(.4)
+        try:
+            with urllib.request.urlopen(ask, timeout=6 if turn else 5) as answer:
+                videos = results(answer.read(6_000_000).decode(errors="replace"))
+        except (OSError, ValueError):
+            if turn:
+                raise
+        if videos:
+            for old in list(FOUND)[:-7]:
+                FOUND.pop(old, None)
+            FOUND[words] = time.monotonic(), videos
+            break
+    return videos
+
+
+def youtube(words, which, skip=()):
+    """Chooses the video among the results."""
+    video = choose([v for v in search(words) if not any(url.endswith("=" + v["id"]) for url in skip)], which)
     return {"url": "https://www.youtube.com/watch?v=" + video["id"], "title": video["title"], "views": video["views"]} if video and re.fullmatch(r"[\w-]{6,20}", video["id"]) else {}
 
 
@@ -2039,13 +2062,17 @@ def check():
 
 
 if __name__ == "__main__" and sys.argv[1:2] == ["--youtube"]:      # s10-hand --youtube "best headset": what it reads from YouTube, nothing is opened
+    said, began = " ".join(sys.argv[2:]) or "best headset", time.monotonic()
+    try:
+        videos = search(said)
+    except (OSError, ValueError, KeyError) as why:
+        print(f"did not work: {type(why).__name__}", flush=True)
+        os._exit(1)
+    dated = [v for v in videos if v["days"] < 1e6]
+    print(f"{time.monotonic() - began:.1f} s: {len(videos)} videos, {sum(v['count'] > 0 for v in videos)} with views, {len(dated)} with a date, {sum(v['seconds'] > 0 for v in videos)} with a length")
     for which in ("1", "2", "most", "new", "recent"):
-        began = time.monotonic()
-        try:
-            got = youtube(" ".join(sys.argv[2:]) or "best headset", which)
-        except (OSError, ValueError, KeyError) as why:
-            got = {"title": f"did not work: {type(why).__name__}"}
-        print(f"{time.monotonic() - began:4.1f} s  {which:>6}: {got.get('title', 'nothing found')} {got.get('views', '')} {got.get('url', '')}")
+        v = choose(videos, which)
+        print(f"{which:>6}: " + (f"{v['title'][:70]} | {v['views'] or 'no views'} | {f'{v["days"]:.0f} days old' if v['days'] < 1e6 else 'no date'}" if v else "nothing found"))
 elif __name__ == "__main__":
     sys.excepthook = broken
     sys.exit(check() if "--check" in sys.argv else App().run(sys.argv))
