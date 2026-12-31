@@ -158,6 +158,9 @@ the screen, and `niri-computer-use` presses them. You see the hand go there firs
   "just run it". Then the output goes back to Claude, and it waits for the next answer: round after round, until an answer holds no command. Other requests are done meanwhile.
 - **Tabs**: "click on the second tab", "click on the YouTube tab", "close tab 3", "next tab". In a browser, or in the one next to you; without a browser on the screen, "tab 2" is workspace 2.
   Names come from the app (`ACCESSIBILITY_ENABLED` in the niri config, read when an app starts), else from Brave's own tab search.
+- **It analyses first.** Known commands run at once. Everything else is first written down as steps, which you see as a list, then done one by one: direct steps
+  without AI, the others by looking at the page. The plan is compared with your words: names and numbers must match. `s10-hand-brain --plans "your request"` shows a plan without doing it.
+  Work goes to your screen; to the background desk only when you say "in the background" or have signed in to websites there.
 - **It keeps going**: "press refresh 3 times", "check my mail every 5 minutes until Asha answers", "keep looking for a phone under
   15000 until you find one", "next song again and again". "Stop" ends it; it also stops after 6 hours or three failures in a row.
 - **It asks** before it sends, deletes, buys or posts. It never types passwords or into terminals. `Win+Shift+Esc` stops it at once

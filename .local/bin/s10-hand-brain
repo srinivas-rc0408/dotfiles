@@ -621,10 +621,17 @@ BEHIND = re.compile(r"[, ]*\b(?:in|on) (?:the |a |an )?(?:background|(?:new|othe
 BROWSERS = ("brave", "firefox", "chrom", "zen", "vivaldi", "opera", "edge")
 
 
-def place(text, windows, apps):
+def desk_ready():
+    """The background desk has a browser you are signed in with ("Sign in to websites"). Without that, work sent there gets stuck."""
+    return (STORE / "browser/Default").exists()
+
+
+def place(text, windows, apps, ready=True):
     """"desk" for work you need not see, "screen" for what is about your own windows. windows: yours, now."""
     if BEHIND.search(text):
         return "desk"
+    if not ready:
+        return "screen"
     task = (loop(text) or {"task": text})["task"]
     if reflexes(task) or HERE.search(task):
         return "screen"
@@ -881,19 +888,27 @@ CHECK = "You check whether a task on a desktop is finished. Judge only by what t
 JUDGE = {"type": "object", "properties": {"finished": {"type": "boolean"}, "missing": {"type": "string", "maxLength": 160}}, "required": ["finished", "missing"]}
 
 
-KNOWN = """You turn what somebody said into ONE plain command from this list, or into NONE. Speech recognition makes mistakes: cloud and clyde mean Claude, comment means command.
-copy the last 2 commands from the terminal and paste it in claude
-copy the output from the terminal and paste it in claude and press enter
+PLAN = """You analyse what somebody said to their computer and write down the steps to do it, in order. Speech recognition makes mistakes: cloud and clyde mean Claude, comment means command.
+Each step is ONE of these plain commands:
+open X / close X / switch to X / new tab / close this tab / go to tab 2 / go to the X tab / go to workspace 2 / go back / refresh the page / open github.com
+search X on google / search X on youtube / search X on amazon / on the open youtube tab search X and play the first video / play X on youtube
+click X / type X / press enter / scroll down / scroll to the top / click on the search bar and type X
+copy the last 2 commands from the terminal / copy the link / copy the text / paste it in claude / ask claude to X / new chat in claude
 after claude finishes run the command in the terminal
-paste it in claude / copy the link / new chat in claude
-on the open youtube tab search X and play the first video / play X on youtube
-search X on google / search X on youtube / open github.com
-open X / close X / switch to X / go to tab 2 / go to workspace 2 / new tab / close this tab / go back / refresh the page
-type X / press enter / click X / scroll down / scroll to the top
-volume 40 / increase the volume / brightness 50 / mute / pause / next song / full screen
-take a screenshot / lock the screen / turn off bluetooth / what time is it / how much battery is left / remind me in 10 minutes to X
-Replace X with their words. Keep numbers. Never add a step they did not ask for. NONE when it needs several other steps, like answering a mail, filling in a form or finding something on a page."""
-PLAIN_ONE = {"type": "object", "properties": {"command": {"type": "string", "maxLength": 160}}, "required": ["command"]}
+volume 40 / increase the volume / brightness 50 / mute / pause / next song / full screen / take a screenshot / lock the screen / turn off bluetooth
+what time is it / how much battery is left / remind me in 10 minutes to X
+or, when it needs looking at the page and deciding: do: X
+Put their words in place of X. Keep every name and number. Leave nothing out and add nothing.
+SAID: open youtube find lofi beats play the second one and make it loud -> {"steps": ["search lofi beats on youtube and play the second video", "volume 80"]}
+SAID: check if asha replied and tell her i am coming friday -> {"steps": ["open gmail.com", "do: open the newest mail from Asha", "do: reply that I am coming on Friday"]}
+SAID: make it a bit less loud -> {"steps": ["volume down"]}"""
+PLANNED = {"type": "object", "properties": {"steps": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "string", "maxLength": 160}}}, "required": ["steps"]}
+ALONE = ("volume", "brightness", "mute", "media", "radio", "mic", "timer", "remember", "fact", "screenshot")      # nothing else depends on these
+FREE = set("press enter open page tab play search copy paste terminal claude from output command commands last first second third video youtube google after finishes run go switch close volume brightness increase "
+           "decrease scroll down up top bottom new click type workspace remind minutes chat bar link text ask back mail gmail com do the in on to and for it this that "
+           "me my i you your he she his her him them they we our am is are was be will would can could should have has had not no yes a an of at by with about into over under then than so if when whether what which who how "
+           "tell say said reply replied write wrote send answer message read see look find get give bring put make want need like please some any more less bit little much many very really just also now again there here "
+           "sound loud louder quiet quieter bright brighter dark darker listen hear song songs music watch show check newest latest new old one ones up off out way thing things something".split())
 
 
 CONTEXT = 4096                                      # small enough to stay on a 4 GB card, big enough for one screen
@@ -1966,15 +1981,17 @@ class Agent:
         return str(self.mind.ask(SPEAK, f"SCREEN\n{page}\n\nTHE USER ASKS: {question}", SPOKEN).get("answer") or "I could not read it.")
 
     def once(self, request, patient=False):
+        """Known words are done at once. Everything else is analysed first, written down as steps, and done step by step."""
         plain = None if patient else reflexes(self.on_page(request))
-        if self.guess and not patient and not (plain and all(self.possible(kind, value) for kind, value in plain)):
-            plain = self.known(request) or plain
         whole = bool(plain) and all(self.possible(kind, value) for kind, value in plain)
+        if self.guess and not patient and not whole:
+            return self.follow(request, self.plan(request))
         said, begun = "", []
         for kind, value in plain if whole else begin(request) if not patient else ():
             if not whole and not self.possible(kind, value):
                 break
             self.check()
+            was = self.scene() if (kind, value) != (plain or [None])[-1] else None
             try:
                 said = self.do(kind, value)
             except Unsure:
@@ -1983,28 +2000,95 @@ class Agent:
             self.view.say(said)
             begun.append(said)
             self.trail = begun
-            if (kind, value) != (plain or [None])[-1]:    # more to come: the app needs a moment
-                self.halt.wait(1. if kind in ("app", "url", "search") else .05)
+            if was:                                   # more to come: the app needs a moment
+                self.arrive(kind, was)
         return said if whole else self.think_now(request, patient, begun)
 
-    def known(self, request):
-        """One quick question to the model: is this one of the things I can do directly, only said in another way? Its answer is checked against your words."""
-        if len(request.split()) > 45:
-            return None
+    def scene(self):
+        front = next((w for w in self.windows() if w.get("is_focused")), {})
+        return front.get("id"), front.get("title")
+
+    def arrive(self, kind, was):
+        """Waits until what was opened is really in front: as long as it needs, not a fixed time."""
+        if kind not in ("app", "url", "search", "tab", "tabno", "focus", "folder", "newchat"):
+            self.halt.wait(.05)
+            return
+        for _ in range(30):
+            if self.scene() != was:
+                self.halt.wait(.35)
+                return
+            self.halt.wait(.1)
+            self.check()
+
+    # ---- first analyse, then do
+    def plan(self, request):
+        """The steps of a request: [(what it says, [(kind, value), ...] or None when it needs looking and thinking)]."""
+        parts = pieces(commands(request))
+        known = [self.step(p) for p in parts]
+        if len(parts) > 1 and any(known):             # its own words already are the steps: no need to ask the model
+            return list(zip(parts, known))
+        self.view.say("Reading your task")
         self.mind.ready()
-        said = str(self.mind.ask(KNOWN, f"SAID: {request}", PLAIN_ONE).get("command") or "").strip()
-        steps = None if not said or said.upper().startswith("NONE") else reflexes(said)
-        if not steps or not all(self.possible(kind, value) for kind, value in steps):
-            return None
-        mine = self.memory.words(CLAUDE.sub("claude", commands(request)).lower())
-        new = self.memory.words(said) - mine - {"press", "enter", "open", "page", "tab", "play", "search", "copy", "paste", "terminal", "claude", "from", "output", "command", "commands", "last", "first", "video", "youtube", "google", "after",
-                                                "finishes", "run", "go", "switch", "close", "volume", "brightness", "increase", "decrease", "scroll", "down", "up", "top", "bottom", "new", "click", "type", "workspace", "remind", "minutes", "chat"}
-        bold = {"power", "radio", "quit", "close", "handoff"} & {kind for kind, _ in steps}      # these need their own word from you
-        if new or bold and not re.search(r"\b(?:run|execute|command|close|quit|exit|turn|switch|shut|restart|bluetooth|wi-?fi)\b", request, re.I):
-            return None
-        if ("keys", "Return") in steps and not re.search(r"\b(?:enter|send|submit)\b", request, re.I):
-            steps.remove(("keys", "Return"))
-        return steps
+        try:
+            wrote = [str(x).strip() for x in self.mind.ask(PLAN, f"SAID: {request}", PLANNED).get("steps") or []]
+        except Trouble:
+            wrote = []
+        steps = [(re.sub(r"^do: *", "", x, flags=re.I), None if re.match(r"do:", x, re.I) else self.step(x)) for x in wrote if x]
+        return steps if steps and self.honest(request, steps) else [(request, None)]
+
+    def step(self, text):
+        found = reflexes(text)
+        return found if found and all(self.possible(kind, value) for kind, value in found) else None
+
+    def honest(self, request, steps):
+        """Is the plan what you said? Nothing important may be missing, and nothing may be in it that you did not say."""
+        words = self.memory.words
+        mine, plan = words(CLAUDE.sub("claude", commands(request)).lower()), words(" ".join(text for text, _ in steps).lower())
+        names = mine - FREE                           # what makes your request yours: names, things, numbers
+        if plan - mine - FREE - {w for w in plan if w.isdigit()} - set(HOMES) or len(names - plan) > len(names) / 2 or {w for w in mine if w.isdigit()} - plan:
+            return False
+        kinds = {kind for _, found in steps for kind, _ in found or ()}
+        if {"power", "radio", "quit", "close", "closetab", "handoff"} & kinds and not re.search(r"\b(?:run|execute|command|close|quit|exit|turn|switch|shut|restart|bluetooth|wi-?fi)\b", request, re.I):
+            return False
+        if re.search(r"\b(?:enter|send|submit|ask|tell|reply|answer|write|message)\b", request, re.I):
+            return True
+        return not ({"ask"} & kinds or any(("keys", "Return") in (found or ()) or ("keys", "enter") in (found or ()) for _, found in steps))
+
+    def follow(self, request, steps):
+        """Does the steps one after the other, and shows which one it is at."""
+        many, done, said, missed = len(steps) > 1, [], "", []
+        if many:
+            self.view.plan([text for text, _ in steps])
+        for i, (text, found) in enumerate(steps):
+            self.check()
+            self.view.at(i)
+            last = i == len(steps) - 1
+            try:
+                if found:
+                    try:
+                        for kind, value in found:
+                            was = None if last and (kind, value) == found[-1] else self.scene()
+                            said = self.do(kind, value)
+                            self.view.say(said)
+                            if was:
+                                self.arrive(kind, was)
+                    except Unsure:                    # the short way did not fit this screen: look and think, for this step only
+                        said = self.think_now(text, False, done)
+                else:
+                    said = self.think_now(text, False, done)
+            except Trouble as why:
+                if not many:
+                    raise
+                self.view.at(i, bad=True)
+                if last or not found or any(kind not in ALONE for kind, _ in found):      # what comes after it needs it
+                    raise Trouble(f"Step {i + 1}: {why}") from why
+                missed.append(text)
+                done.append(f"{text}: did not work")
+                continue
+            done.append(f"{text}: {said}" if said else text)
+            self.trail = done
+        self.view.at(len(steps))
+        return (said or "Done.") + (f" But this did not work: {', '.join(missed)}." if missed else "")
 
     def on_page(self, request):
         """"search Brawlhalla" while you look at YouTube means YouTube. Say google, or "on the web", for the other one."""
@@ -2391,6 +2475,7 @@ def tell(**what):
 
 
 class Line:
+    yours = 0.                                        # seconds it waited for you, for the time log
     """The view of the agent on your screen, over stdout: one JSON per line. Answers come back through serve()."""
 
     def __init__(self):
@@ -2401,6 +2486,13 @@ class Line:
 
     def round(self, n, times):
         tell(round=n, times=times)
+
+    def plan(self, steps):
+        """What it is going to do, before it does it."""
+        tell(plan=steps)
+
+    def at(self, i, bad=False):
+        tell(at=i, bad=bad)
 
     def hand(self, x, y, w=0, h=0):
         tell(hand=[x, y, w, h])
@@ -2418,9 +2510,11 @@ class Line:
         time.sleep(.06)
 
     def question(self, text, choice):
-        self.answer = slot = [threading.Event(), None]
+        self.answer, began = [threading.Event(), None], time.monotonic()
+        slot = self.answer
         tell(question=text, choice=choice)
         slot[0].wait()
+        Line.yours += time.monotonic() - began
         return slot[1]
 
     def confirm(self, text):
@@ -2438,7 +2532,11 @@ class Line:
         """Something only the window can do, because it is not in the lock-box: the clipboard, the text of the terminal."""
         Line.served = slot = [threading.Event(), {}]
         tell(service=what, **more)
-        return slot[1] if slot[0].wait(patience) else {"error": "The window did not answer."}
+        began = time.monotonic()
+        came = slot[0].wait(patience)
+        if what == "run":
+            Line.yours += time.monotonic() - began
+        return slot[1] if came else {"error": "The window did not answer."}
 
 
 class JobLine(Line):
@@ -2450,6 +2548,13 @@ class JobLine(Line):
 
     def round(self, n, times):
         self.say(f"Round {n}" + (f" of {times}" if times else ""))
+
+    def plan(self, steps):
+        self.steps = steps
+
+    def at(self, i, bad=False):
+        if not bad and i < len(getattr(self, "steps", ())):
+            self.say(f"Step {i + 1} of {len(self.steps)}: {self.steps[i]}")
 
     def hand(self, *_):
         pass
@@ -2471,12 +2576,14 @@ class Jobs:
     def __init__(self, desk, screen, control):
         self.desk, self.screen, self.control = desk, screen, control      # two agents; control(letter): the helper
         self.next, self.todo, self.waiting, self.now, self.away = 0, queue.Queue(), {}, None, False
+        self.asked = {}                               # when you asked for each
         self.ready = set()                            # waiting jobs you said yes to: "when I'm away"
         self.busy = threading.RLock()                 # your screen: one worker at a time
         threading.Thread(target=self.work, daemon=True).start()
 
     def add(self, text):
         self.next += 1
+        self.asked[self.next] = time.monotonic()
         tell(job=self.next, state="queued", text=text)
         self.todo.put((self.next, text))
         return self.next
@@ -2530,6 +2637,10 @@ class Jobs:
 
     def wait_for_you(self, job, text, why):
         self.now, self.waiting[job] = None, text
+        print(time.strftime("%F %T"), f"desk: job {job} needs your screen: {why[:120]}", file=sys.stderr, flush=True)
+        if time.monotonic() - self.asked.get(job, 0) < 90:      # you have just asked and are here: it does it on your screen instead of getting stuck
+            self.take_screen(job, asked=True)
+            return
         tell(job=job, state="waits", text=text, why=why, later=job in self.ready)
 
     def later(self, job):
@@ -2618,8 +2729,8 @@ def log(why):
 
 def clock(agent, where, seconds):
     """Where the time went, in the error log. No word of the task."""
-    spent = {**agent.hand.spent, "model": getattr(agent.mind, "spent", 0.), "reading": getattr(agent.eyes, "spent", 0.)}
-    agent.hand.spent, agent.mind.spent, agent.eyes.spent = {}, 0., 0.
+    spent = {**agent.hand.spent, "model": getattr(agent.mind, "spent", 0.), "reading": getattr(agent.eyes, "spent", 0.), "waited-for-you": Line.yours}
+    agent.hand.spent, agent.mind.spent, agent.eyes.spent, Line.yours = {}, 0., 0., 0.
     parts = " ".join(f"{k}={v:.1f}" for k, v in sorted(spent.items(), key=lambda p: -p[1]) if v >= .05)
     print(time.strftime("%F %T"), f"{where}: {seconds:.1f} s, {len(getattr(agent, 'trail', []))} steps: {parts}", file=sys.stderr, flush=True)
 
@@ -2720,7 +2831,7 @@ def serve():
 
     def new(text):
         meant = Memory().meant(" ".join(text.split()))
-        if place(meant, agent.windows(), apps) == "desk":
+        if place(meant, agent.windows(), apps, desk_ready()) == "desk":
             first = jobs.now is None and jobs.todo.empty()
             jobs.add(meant)
             tell(done="On it, in the background. Keep working." if first else "Noted. It starts when the task before it is done.", good=True, learned=False, goal=text, left=line.qsize())
@@ -2837,6 +2948,12 @@ EXAM = (
      [("scroll", ""), ("click", "next"), ("key", ""), ("write", "15000")]),
     ("skip to the next picture of the product", (), screen("brave", *SHOP), [("click", "next image")]),
 )
+
+
+PLANS = ("open youtube find lofi beats play the second one and make it loud", "check if asha replied to my mail and tell her I am coming on friday", "make the sound a bit less loud",
+         "find a phone under 15000 on amazon and tell me the name of the first one", "open telegram and send hi to Rahul", "get me the last three outputs from the console over to clyde",
+         "I want to listen to some arijit singh songs", "look up the weather for tomorrow and remind me in an hour to take an umbrella", "write a mail to my professor that I am sick today",
+         "add this to my cart")
 
 
 def exam(mind, report=lambda *_: None):
@@ -2982,6 +3099,19 @@ if __name__ == "__main__":
         os.execvp(sys.argv[2], sys.argv[2:])
     if sys.argv[1:2] == ["--box"]:
         sys.exit(0 if box() else 1)
+    if sys.argv[1:2] == ["--plans"]:                  # how it would split these requests into steps. Nothing is done.
+        agent = Agent(None, hand=object(), mind=Mind(), memory=Memory(Path("/nonexistent/memory.json")))
+        agent.windows = lambda: [{"id": 1, "app_id": "brave-browser", "title": "Inbox"}, {"id": 2, "app_id": "claude-desktop", "title": "Claude"}]
+        agent.list_apps = lambda: [("brave-browser.desktop", "Brave", ""), ("claude-desktop.desktop", "Claude", ""), ("org.telegram.desktop.desktop", "Telegram", ""), ("org.kde.kcalc.desktop", "KCalc", "")]
+        agent.view = type("Quiet", (), {"say": lambda *_: None})()
+        agent.mind.warm()
+        for request in sys.argv[2:] or PLANS:
+            began = time.monotonic()
+            steps = agent.plan(request)
+            print(f"{time.monotonic() - began:4.1f} s  {request}")
+            for text, found in steps:
+                print(f"          {'direct' if found else 'thinks'}  {text}")
+        sys.exit(0)
     if sys.argv[1:2] == ["--exam"]:                   # s10-hand-brain --exam model ...: prints right answers, seconds and name of each
         for model in sys.argv[2:]:
             mind = Mind()

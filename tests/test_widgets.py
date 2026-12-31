@@ -835,6 +835,7 @@ class HandTests(unittest.TestCase):
         def busy(_text):
             raise b.NeedsScreen("Telegram is already open on your screen.")
         jobs = b.Jobs(Fake(busy), Fake(lambda text: "Sent."), lambda letter: None)
+        jobs.asked = type("Long", (dict,), {"get": lambda *_: -1000, "__setitem__": lambda *_: None})()      # asked long ago: you may be busy with something else
 
         def until(test):
             for _ in range(200):
@@ -1106,13 +1107,52 @@ class HandTests(unittest.TestCase):
             for look in (self.b.reflexes, self.b.loop, self.b.begin, self.b.wanted):
                 look(text)
 
-    def test_the_model_only_translates(self):
-        """Other words for something it knows: one question, and the answer may not bring in anything you did not say."""
-        agent = self.agent([{"command": "volume down"}])
-        self.assertEqual(agent.known("make the sound a bit less loud"), [("volume", "down")])
-        for asked, answer in (("tell me a joke", "close brave"), ("what about tomorrow", "play rick astley on youtube"), ("nice weather", "after claude finishes run the command in the terminal"), ("write to Asha", "NONE")):
-            agent = self.agent([{"command": answer}])
-            self.assertIsNone(agent.known(asked), asked)
+    def planner(self, *answers):
+        agent = self.agent(list(answers))
+        agent.guess, self.shown = True, []
+        agent.view.plan, agent.view.at = lambda steps: self.shown.append(steps), lambda i, bad=False: bad or self.shown.append(i)
+        return agent
+
+    def test_it_analyses_first(self):
+        """The steps come before the first click, and only what you said is in them."""
+        plan = self.planner({"steps": ["volume down"]}).plan("make the sound a bit less loud")
+        self.assertEqual(plan, [("volume down", [("volume", "down")])])
+        agent = self.planner()                                # its own words are the steps: the model is not even asked
+        self.assertEqual(agent.plan("Search amazon for shoes and tell me the price of the first one"), [("Search amazon for shoes", [("search", "amazon\nshoes")]), ("tell me the price of the first one", None)])
+        self.assertEqual(agent.mind.prompts, [])
+        good = {"steps": ["open gmail.com", "do: open the newest mail from Asha", "do: reply that I am coming on Friday"]}
+        self.assertEqual([found and found[0][0] for _, found in self.planner(good).plan("see whether asha replied, I am coming on friday, answer her that")], ["url", None, None])
+        for wrong in (["close brave"], ["play rick astley on youtube"], ["after claude finishes run the command in the terminal"], ["volume 100"], []):
+            self.assertEqual(self.planner({"steps": wrong}).plan("nice weather in Mysore today"), [("nice weather in Mysore today", None)], wrong)
+        self.assertEqual(len(self.planner({"steps": ["search shoes on amazon"]}).plan("look for red nike running shoes size nine at amazon under 3000")), 1)
+
+    def test_it_does_the_steps_in_order(self):
+        agent, did = self.planner({"steps": ["search shoes on amazon", "do: tell me the price of the first shoes", "volume 30"]}), []
+        agent.do = lambda kind, value: did.append((kind, value)) or f"did {kind}"
+        agent.think_now = lambda text, patient=False, begun=(): did.append((text, list(begun))) or "It costs 999."
+        agent.arrive = lambda *_: None
+        self.assertEqual(agent.once("shoes from amazon, the price of the first shoes I want, volume at 30"), "did volume")
+        self.assertEqual([d[0] for d in did], ["search", "tell me the price of the first shoes", "volume"])
+        self.assertEqual(did[1][1], ["search shoes on amazon: did search"])      # it knows what is already done
+        self.assertEqual(self.shown, [["search shoes on amazon", "tell me the price of the first shoes", "volume 30"], 0, 1, 2, 3])
+
+        def fails(*_, **__):
+            raise self.b.Trouble("no price")
+        agent.think_now = fails
+        agent.do = lambda kind, value: fails() if kind == "volume" else "Opened."
+        self.assertEqual(agent.follow("x", [("volume 30", [("volume", "30")]), ("open github.com", [("url", "github.com")])]), "Opened. But this did not work: volume 30.")      # nothing depends on it
+        agent.do = lambda kind, value: "ok"
+        with self.assertRaisesRegex(self.b.Trouble, "Step 2: no price"):
+            agent.follow("x", [("volume 30", [("volume", "30")]), ("tell me the price", None)])
+
+    def test_the_desk_only_when_it_can_work(self):
+        """The background desk had never finished anything: without its own signed-in browser the work is done on your screen."""
+        place = self.b.place
+        self.assertEqual(place("find a phone under 15000", [], [], ready=False), "screen")
+        self.assertEqual(place("find a phone under 15000", [], [], ready=True), "desk")
+        self.assertEqual(place("find a phone under 15000 in the background", [], [], ready=False), "desk")
+
+    def test_the_same_request_again(self):
         self.assertTrue(self.b.similar("Copy the output from the terminal and answer", "Copy the output comments. Last two comments from the terminal and paste it to Claude"))
         self.assertFalse(self.b.similar("Copy the output from the terminal", "open brave"))
 

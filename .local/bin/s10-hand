@@ -65,6 +65,9 @@ CSS = b"""
 .hand label.now { font-size: 14.5px; font-weight: 600; color: #ffffff; }
 .hand label.words { font-size: 15.5px; font-weight: 500; color: #ffffff; }
 .hand label.words.faint { font-size: 13px; color: #a2a2ae; }
+.hand label.plan { font-size: 13px; color: #8b8b96; }
+.hand label.plan.now { font-size: 13px; font-weight: 600; color: #ffffff; }
+.hand label.plan.past { color: #a2a2ae; }
 .hand label.said { font-size: 14.5px; font-weight: 500; }
 .hand label.asks { font-size: 15px; font-weight: 600; }
 .hand textview, .hand textview text { background-color: transparent; color: #ececf0; caret-color: #ffffff; font: 500 13px "Inter", sans-serif; }
@@ -1032,7 +1035,9 @@ class Panel:
         self.said.set_selectable(True)
         self.said.set_can_focus(False)
         self.end_fold, self.chip_fold, self.job_fold, self.more = Fold(self.said), Fold(self.chips), Fold(self.job_list), Fold(self.make_settings())
-        self.folds = (self.word_fold, self.ask_fold, self.end_fold, self.chip_fold, self.job_fold, self.more)
+        self.steps = kit.box(True, 5)
+        self.plan_fold = Fold(self.steps)
+        self.folds = (self.plan_fold, self.word_fold, self.ask_fold, self.end_fold, self.chip_fold, self.job_fold, self.more)
         for fold in self.folds:
             fold.get_child().set_margin_top(8)
             fold.get_child().set_margin_start(8)
@@ -1084,6 +1089,26 @@ class Panel:
             self.words.set_text(text)
         kit.add_class(self.words, "faint", faint)
         self.word_fold.reveal(bool(text) and self.mode != "mini")
+
+    def show_plan(self, steps):
+        """What it is going to do, as a list: done, now, to come."""
+        for old in self.steps.get_children():
+            old.destroy()
+        for text in steps:
+            line = kit.label("", "plan")
+            line.set_max_width_chars(40)
+            line.what = text[:1].upper() + text[1:].rstrip(".")
+            self.steps.pack_start(line, False, False, 0)
+        self.show_step(0)
+        self.steps.show_all()
+        self.plan_fold.reveal(self.mode != "mini")
+
+    def show_step(self, at, bad=False):
+        for i, line in enumerate(self.steps.get_children()):
+            line.bad = i == at and bad or i <= at and getattr(line, "bad", False)
+            line.set_text(f"{'✕' if line.bad else '✓' if i < at else '●' if i == at else '○'}  {line.what}")
+            kit.add_class(line, "now", i == at)
+            kit.add_class(line, "past", i < at)
 
     def show_chips(self):
         """What you used last and the commands you taught it, one click away. Examples until there are any."""
@@ -1567,10 +1592,15 @@ class Panel:
         elif "begin" in message:
             self.left = message["left"] + 1
             self.task = message["begin"].rstrip(".")
+            self.plan_fold.reveal(False)
             self.tell_line(self.task)
             if not self.speaking:
                 self.caption("")
             self.view()
+        elif "plan" in message:
+            self.show_plan(message["plan"])
+        elif "at" in message:
+            self.show_step(message["at"], message["bad"])
         elif "say" in message:
             self.tell_line(self.task, message["say"])
             if self.left and not self.speaking and not self.answer:
@@ -1792,8 +1822,10 @@ class Panel:
     def clear(self):
         self.tell_line("")
         self.caption("")
-        for fold in (self.ask_fold, self.end_fold):
+        for fold in (self.ask_fold, self.end_fold, self.plan_fold):
             fold.reveal(False)
+        for old in self.steps.get_children():
+            old.destroy()
         self.bad.hide()
 
     def ghost(self, on):
