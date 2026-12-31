@@ -1781,6 +1781,12 @@ class HandTests(unittest.TestCase):
         self.assertTrue("[Path(__file__).resolve().parent]" in source)
         self.assertFalse("__file__).resolve().parent.parent" in source or "__file__).resolve().parents" in source)
 
+    def test_the_check_counts_without_control(self):
+        """Without control of the desktop there are no references, and a tiled window has no places. The buttons are there all the same."""
+        data = {"elements": [{"name": "Send", "actions": ["click"], "element_ref": None}, {"name": "Only a label"}, {"name": "", "actions": ["click"]}]}
+        self.assertEqual((self.b.named(data), self.b.named({"error": "not_accessible"})), (1, 0))
+        self.assertFalse(self.b.parse_elements(data)[0]["can"])
+
     def test_the_lock_box(self):
         """In its own process, because the box cannot be opened again."""
         import subprocess

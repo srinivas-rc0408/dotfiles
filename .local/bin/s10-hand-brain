@@ -1386,6 +1386,11 @@ IDLE = {"clickAncestor", "click-ancestor", "showContextMenu", "clip", "doDefault
 USUAL = {"enabled", "focusable", "sensitive", "showing", "visible", "opaque", "selectable", "single_line"}
 
 
+def named(data):
+    """How many buttons, links and fields a listing names. References and places come only with control of the desktop, so --check must not need them."""
+    return sum(bool(e.get("name") and ({str(x) for x in e.get("actions") or ()} - IDLE or "editable" in (e.get("states") or ()))) for e in data.get("elements") or ())
+
+
 def parse_elements(data):
     """The listing of niri-computer-use (format json) as a list of dicts. can: something happens when it is pressed or written in."""
     found = []
@@ -2304,6 +2309,7 @@ class Agent:
             if not listing.get("building"):
                 break
             self.halt.wait(.6)                        # a browser starts describing its page only when asked
+        self.heard = listing
         return parse_elements(listing)
 
     def browser(self):
@@ -3765,8 +3771,9 @@ if __name__ == "__main__":
                 app = str(w.get("app_id"))
                 if any(t in app.lower() for t in TERMINALS):
                     continue
-                found = [e for e in agent.list(w["id"]) if e["can"] and e["name"]]
-                line(len(found) >= 5, f"{app}: {len(found)} buttons and links by name" + ("" if len(found) >= 5 else " (close it fully and open it again; until then it is read from the picture)"))
+                agent.list(w["id"])
+                found, why = named(agent.heard), str(agent.heard.get("error") or "close it fully and open it again")[:200]
+                line(found >= 5, f"{app}: {found} buttons and links by name" + ("" if found >= 5 else f" ({why}; until then it is read from the picture)"))
         except (Trouble, Stopped) as why:
             line(False, f"the hand: {why}")
         os._exit(0)
