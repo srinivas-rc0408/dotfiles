@@ -1126,6 +1126,22 @@ class HandTests(unittest.TestCase):
             self.assertEqual(self.planner({"steps": wrong}).plan("nice weather in Mysore today"), [("nice weather in Mysore today", None)], wrong)
         self.assertEqual(len(self.planner({"steps": ["search shoes on amazon"]}).plan("look for red nike running shoes size nine at amazon under 3000")), 1)
 
+    def test_the_plans_of_the_real_model(self):
+        """What his model answered on 31 December, and what has to come out of it."""
+        kinds = lambda steps: [found and found[0][0] for _, found in steps]
+        agent = self.planner()
+        self.assertEqual(agent.plan("open youtube find lofi beats play the second one and make it loud")[0][1], [("watch", "lofi beats\n2\n")])
+        self.assertEqual(agent.plan("open youtube find lofi beats play the second one and make it loud")[1][1], [("volume", "up 25")])
+        self.assertEqual(kinds(agent.plan("find a phone under 15000 on amazon and tell me the name of the first one")), ["search", None])
+        self.assertEqual(agent.plan("add this to my cart"), [("add this to my cart", None)])
+        self.assertEqual(kinds(agent.plan("write a mail to my professor that I am sick today")), ["url", None])
+        self.assertEqual(agent.mind.prompts, [])              # none of these needs the model
+        asha = self.planner({"steps": ["open gmail.com", "do: open the newest mail from Asha", "do: reply that I am coming on Friday"]}).plan("did asha replied to my mail then answer her I am coming on friday")
+        self.assertEqual([text for text, _ in asha], ["find the mails from Asha", "open the first mail in the list", "reply that I am coming on Friday"])
+        self.assertEqual(kinds(self.planner({"steps": ["search phone under 15000 on amazon", "copy the text"]}).plan("amazon phone under 15000, what is the name of the best")), ["search", None])
+        for wrong in (["open amazon.com", "search X on amazon", "do: click X"], ["open amazon.com", "do: put the shoes in the cart"]):
+            self.assertEqual(len(self.planner({"steps": wrong}).plan("put the red shoes in my cart")), 1, wrong)
+
     def test_it_does_the_steps_in_order(self):
         agent, did = self.planner({"steps": ["search shoes on amazon", "do: tell me the price of the first shoes", "volume 30"]}), []
         agent.do = lambda kind, value: did.append((kind, value)) or f"did {kind}"

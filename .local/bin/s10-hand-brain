@@ -209,7 +209,7 @@ def watch(t):
         rest = re.sub(r"^(?:and|then) ", "", rest[tab.end():], flags=re.I)
         if not rest:
             return ("tab", "youtube") if tab[1] or tab[2] else None
-    hit = re.fullmatch(rf"(?:search(?: for)?|find|look up|look for|type) (.+?)(?: (?:on|in) (?:the |my )?(existing |open |current |same )?youtube( tab)?)?{THEN} (?:then )?(?:play|open|click(?: on)?|start|watch|put on) (?:on )?{NTH}", rest, re.I)
+    hit = re.fullmatch(rf"(?:search(?: for)?|find|look up|look for|type) (.+?)(?: (?:on|in) (?:the |my )?(existing |open |current |same )?youtube( tab)?)?(?:{THEN} (?:then )?| (?=(?:play|open|watch) (?:the )?(?:first|second|third|fourth|fifth|top) ))(?:play|open|click(?: on)?|start|watch|put on) (?:on )?{NTH}", rest, re.I)
     if hit and (tab or "youtube" in t.lower() or re.search(r"\b(?:video|song|clip)$|\b(?:play|watch) \S+(?: \S+){0,2}$", rest, re.I)) and not re.search(r" (?:on|in) (?:google|amazon|github|linkedin|wikipedia|maps|the web)$", hit[1], re.I):
         there = tab and (tab[1] or tab[2]) or hit[2] or hit[3]
         return "watch", f"{hit[1]}\n{ORDER.get((hit[4] or 'first').lower(), 1)}\n{'tab' if there else ''}"
@@ -334,6 +334,10 @@ def daily(m):
             if hit[3] and n is None:
                 return None
             return (kind, str(max(1 if kind == "brightness" else 0, min(100, n)))) if hit[2] and hit[2].lower() == "to" else (kind, f"{way} {n or (25 if (hit[4] or '').lower() == 'lot' else 10)}")
+    if hit := m(rf"(?:make|turn) (?:it|this|that|{thing[:-len('(?: level)?')].replace('(volume|sound|brightness)', '(?:volume|sound|music|video|screen)')})(?: a (?:little|bit))?(?: (much|way|very|really))? (loud|louder|quiet|quieter|softer|less loud|bright|brighter|dim|dimmer|dark|darker|less bright)"):
+        kind = "brightness" if re.search("bright|dim|dark", hit[2], re.I) else "volume"
+        way = "up" if hit[2].lower() in ("loud", "louder", "bright", "brighter") else "down"
+        return kind, f"{way} {25 if hit[1] or hit[2].lower() == 'loud' else 10}"
     if hit := m(r"(?:set |make |put )?(?:the )?(full|max|maximum|half|minimum|lowest) (volume|sound|brightness)"):
         kind, much = "brightness" if hit[2].lower() == "brightness" else "volume", hit[1].lower()
         return kind, "50" if much == "half" else "100" if much.startswith(("full", "max")) else "5"
@@ -468,7 +472,7 @@ def reflex(text):
         return "close", ""
     if hit := m(r"(?:search|look up|find|google)(?: on)? (youtube|github|google|maps|amazon|linkedin|wikipedia) for (.+)"):
         return "search", hit[1].lower() + "\n" + hit[2]
-    if hit := m(r"(?:search|look up|look|google)(?: for)? (.+?) (?:on|in) (youtube|github|google|maps|amazon|linkedin|wikipedia|(?:the )?(?:web|internet|browser))"):
+    if hit := m(r"(?:search|look up|look|google|find|show me)(?: for)? (?:a |an |some )?(?!my |the |this )(.+?) (?:on|in|at) (youtube|github|google|maps|amazon|linkedin|wikipedia|(?:the )?(?:web|internet|browser))"):
         site = hit[2].lower()
         return "search", (site if site in SITES else "google") + "\n" + hit[1]
     if hit := m(r"(?:search(?: the web| online)?(?: for)?|look up|google) (.+)"):
@@ -901,7 +905,7 @@ or, when it needs looking at the page and deciding: do: X
 Put their words in place of X. Keep every name and number. Leave nothing out and add nothing.
 SAID: open youtube find lofi beats play the second one and make it loud -> {"steps": ["search lofi beats on youtube and play the second video", "volume 80"]}
 SAID: check if asha replied and tell her i am coming friday -> {"steps": ["open gmail.com", "do: open the newest mail from Asha", "do: reply that I am coming on Friday"]}
-SAID: make it a bit less loud -> {"steps": ["volume down"]}"""
+SAID: which laptop is the cheapest at flipkart -> {"steps": ["search cheapest laptop on google", "do: tell me which laptop is the cheapest at flipkart"]}"""
 PLANNED = {"type": "object", "properties": {"steps": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "string", "maxLength": 160}}}, "required": ["steps"]}
 ALONE = ("volume", "brightness", "mute", "media", "radio", "mic", "timer", "remember", "fact", "screenshot")      # nothing else depends on these
 FREE = set("press enter open page tab play search copy paste terminal claude from output command commands last first second third video youtube google after finishes run go switch close volume brightness increase "
@@ -2021,12 +2025,45 @@ class Agent:
             self.check()
 
     # ---- first analyse, then do
+    @staticmethod
+    def expand(steps):
+        """Mail has addresses for everything: the list of one person's mails, an empty new mail. That beats hunting for buttons."""
+        out = []
+        for text, found in steps:
+            t = clean(text)
+            if hit := re.fullmatch(r"(?:open|read|find|show me|check) (?:the |my )?(?:(?:new|last|late|first|recent)\w* )?(?:e-?)?mails?(?: message)? (?:from|of|by) (\w[\w .@-]{1,40})", t, re.I):
+                new = [(f"find the mails from {hit[1]}", [("url", "https://mail.google.com/mail/u/0/#search/" + urllib.parse.quote(f"from:({hit[1]})"))]), ("open the first mail in the list", None)]
+            elif re.match(r"(?:write|compose|draft|send) (?:an? |the )?(?:new )?(?:e-?)?mail\b", t, re.I):
+                new = [("open a new mail", [("url", "https://mail.google.com/mail/u/0/?view=cm&fs=1")]), (text, None)]
+            else:
+                out.append((text, found))
+                continue
+            if out and out[-1][1] and all("mail.google" in value or "gmail" in value and "#" not in value for _, value in out[-1][1]):
+                out.pop()                             # "open gmail" just before is not needed any more
+            out += new
+        return out
+
+    ASKING = re.compile(r"\b(?:tell me|let me know|read (?:me|out)|say) (.+)$|\b((?:what|which|who|how (?:much|many)|when|where)\b.+)$", re.I)
+
+    def answered(self, request, steps):
+        """You asked for an answer: then the last step is to look and give it. And nothing is copied that you did not ask to copy."""
+        if not re.search(r"\b(?:copy|paste|clipboard|send|give|get|bring)\b", request, re.I):
+            steps = [x for x in steps if not (x[1] and all(kind in ("copy", "paste") for kind, _ in x[1]))]
+        hit = self.ASKING.search(clean(request))
+        if hit and (not steps or steps[-1][1] and steps[-1][1][-1][0] not in ("fact", "sum", "read", "ask")):
+            steps = [*steps, (hit[0], None)]
+        return steps
     def plan(self, request):
         """The steps of a request: [(what it says, [(kind, value), ...] or None when it needs looking and thinking)]."""
         parts = pieces(commands(request))
         known = [self.step(p) for p in parts]
         if len(parts) > 1 and any(known):             # its own words already are the steps: no need to ask the model
-            return list(zip(parts, known))
+            return self.expand(zip(parts, known))
+        short = self.expand([(request, None)])
+        if len(short) > 1:
+            return short
+        if len(parts) == 1 and re.search(r"\b(?:this|these|here)\b", request, re.I):      # about the page in front: one look at it, no plan
+            return [(request, None)]
         self.view.say("Reading your task")
         self.mind.ready()
         try:
@@ -2034,7 +2071,7 @@ class Agent:
         except Trouble:
             wrote = []
         steps = [(re.sub(r"^do: *", "", x, flags=re.I), None if re.match(r"do:", x, re.I) else self.step(x)) for x in wrote if x]
-        return steps if steps and self.honest(request, steps) else [(request, None)]
+        return self.expand(self.answered(request, steps)) if steps and self.honest(request, steps) else [(request, None)]
 
     def step(self, text):
         found = reflexes(text)
@@ -2044,6 +2081,11 @@ class Agent:
         """Is the plan what you said? Nothing important may be missing, and nothing may be in it that you did not say."""
         words = self.memory.words
         mine, plan = words(CLAUDE.sub("claude", commands(request)).lower()), words(" ".join(text for text, _ in steps).lower())
+        if re.search(r"\bX\b", " ".join(text for text, _ in steps)) and not re.search(r"\bX\b", request):
+            return False                              # it copied the example instead of your words
+        for site in {w for w in plan if w in SITES or w in HOMES} - mine:      # a site you did not name must follow from what you want
+            if not re.search({"youtube": r"video|song|music|listen|watch|play", "gmail": r"mail|repl|answer|inbox", "google": r"."}.get(site, r"(?!)"), request, re.I):
+                return False
         names = mine - FREE                           # what makes your request yours: names, things, numbers
         if plan - mine - FREE - {w for w in plan if w.isdigit()} - set(HOMES) or len(names - plan) > len(names) / 2 or {w for w in mine if w.isdigit()} - plan:
             return False
@@ -3107,7 +3149,8 @@ if __name__ == "__main__":
         agent.mind.warm()
         for request in sys.argv[2:] or PLANS:
             began = time.monotonic()
-            steps = agent.plan(request)
+            plain = reflexes(request)                 # as in real use: known words need no plan
+            steps = [(request, plain)] if plain and all(agent.possible(kind, value) for kind, value in plain) else agent.plan(request)
             print(f"{time.monotonic() - began:4.1f} s  {request}")
             for text, found in steps:
                 print(f"          {'direct' if found else 'thinks'}  {text}")
