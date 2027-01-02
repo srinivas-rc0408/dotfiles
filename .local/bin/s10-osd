@@ -1,7 +1,9 @@
 #!/usr/bin/python3
 """s10-osd — the slider that appears when you change volume, microphone or brightness. Loaded by s10-panels.
 
-It is a real control: drag it, scroll on it, click the sign to mute. It stays while your pointer is on it.
+It is a real control: move onto it, then drag, scroll, or click the sign to mute. Right click or Esc after a click: gone.
+It never stands in your way: if it appears under your pointer, clicks go through it, and a resting pointer does not hold it.
+Speakers and headset have their own sign, because each keeps its own volume.
 The number is always what the system reports: read before the first press, and again after every change.
 Keys move in round steps (37 -> 40 -> 45), one change is sent at a time, always the newest, so holding a key never
 lags behind or bounces.
@@ -9,11 +11,13 @@ lags behind or bounces.
 import math
 import re
 import subprocess
+import time
 
 import cairo
 from gi.repository import Gdk, GLib, GtkLayerShell as Layer
 
-W, H, BAR_X, BAR_W, STAY = 336, 60, 62, 196, 1500      # STAY: ms on screen after the last change
+W, H, BAR_X, BAR_W, STAY = 304, 48, 54, 180, 1200      # STAY: ms on screen after the last change
+UNDER, FADE = .4, 600                                  # s: a pointer that is on it this early was there before; ms: after this it is gone for sure
 AMBER = (1., .76, .36)
 TARGET = {"volume": ("sink", "@DEFAULT_SINK@"), "mic": ("source", "@DEFAULT_SOURCE@")}
 
@@ -26,6 +30,14 @@ def step_to(value, act, step):
     return max(value, min(top, (math.floor(value / step + .001) + 1) * step))
 
 
+def on_ears(text):
+    """Is the default output a headset? text: its name, then "pactl list sinks"."""
+    name, _, rest = text.partition("\n")
+    mine = next((part for part in rest.split("Sink #") if f"Name: {name.strip()}\n" in part), "") if name.strip() else ""
+    port = re.search(r"Active Port: (\S+)", mine)
+    return bool(re.search(r"head(phone|set)|hands-?free|earb", (port[1] if port else "") + " ".join(re.findall(r'device\.(?:form_factor|icon_name|description) = "(.*)"', mine)), re.I)) if port is None or "speaker" not in port[1] else False
+
+
 def panel_light(root):
     """The backlight that drives the screen: same choice as s10-bright."""
     found = [d for d in root.glob("*") if (d / "max_brightness").exists()]
@@ -36,10 +48,11 @@ class Osd:
     def __init__(self, stage, kit):
         self.kit, self.kind, self.value, self.muted = kit, "volume", 0, False
         self.level, self.quiet, self.vis, self.goal, self.fat, self.nudge = 0., 0., 0., 0., 0., 0.
-        self.drag = self.hover = self.busy = False
+        self.drag = self.hover = self.busy = self.through = False
+        self.ears, self.headset, self.pulse, self.born, self.touched, self.end = 0., False, 0., 0., 0., 0
         self.next, self.timer = None, 0
         self.win = stage.layer(Layer.Edge.BOTTOM)
-        Layer.set_margin(self.win, Layer.Edge.BOTTOM, 72)
+        Layer.set_margin(self.win, Layer.Edge.BOTTOM, 40)
         Layer.set_exclusive_zone(self.win, -1)
         Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.NONE)
         osd, mask = self, Gdk.EventMask
@@ -57,6 +70,7 @@ class Osd:
                             ("scroll-event", self.scroll), ("enter-notify-event", self.enter), ("leave-notify-event", self.leave)):
             self.face.connect(name, react)
         self.win.add(self.face)
+        self.win.connect("key-press-event", self.key)
 
     # ---- the system
     def read(self):
@@ -125,6 +139,7 @@ class Osd:
         elif act in ("up", "down", "boost"):
             if self.muted and act != "down":
                 self.mute(False)
+            self.pulse = 1.
             new = step_to(self.value, act, step)
             if new == self.value:
                 self.nudge = 1.                        # the end: it says so with a small push
@@ -134,13 +149,33 @@ class Osd:
         self.show()
 
     def show(self):
+        if not self.goal:                              # a new appearance: nothing is left over from the last one
+            self.hover = self.drag = self.through = False
+            self.born = time.monotonic()
+            if self.kind == "volume":
+                self.look()
         self.goal = 1.
+        if self.end:
+            GLib.source_remove(self.end)
+            self.end = 0
         self.win.show_all()
-        window = self.win.get_window()
-        if window:                                     # clicks beside the slider go to what is behind it
-            window.input_shape_combine_region(cairo.Region(cairo.RectangleInt(8, 8, W, H)), 0, 0)
+        self.shape()
         self.face.wake()
         self.stay()
+
+    def shape(self):
+        """Clicks beside the slider go to what is behind it; with through, all of them do."""
+        window = self.win.get_window()
+        if window:
+            window.input_shape_combine_region(cairo.Region() if self.through else cairo.Region(cairo.RectangleInt(8, 8, W, H)), 0, 0)
+
+    def look(self):
+        """Speakers or a headset? Asked beside the change, so the slider never waits for it."""
+        def told(ok, text):
+            if ok:
+                self.headset = on_ears(text)
+                self.face.wake()
+        self.kit.run(["sh", "-c", "pactl get-default-sink; LC_ALL=C pactl list sinks"], told)
 
     def stay(self):
         if self.timer:
@@ -149,12 +184,36 @@ class Osd:
 
     def leave_screen(self):
         self.timer = 0
-        if self.hover or self.drag:
+        if self.drag or self.hover and time.monotonic() - self.touched < STAY / 1000:      # in use. A resting pointer is not
             self.stay()
         else:
-            self.goal = 0.
-            self.face.wake()
+            self.dismiss()
         return False
+
+    def dismiss(self):
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = 0
+        self.goal, self.drag, self.hover = 0., False, False
+        self.through = True                            # from now on it is only a picture
+        self.shape()
+        Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.NONE)
+        self.face.wake()
+        if not self.end:
+            self.end = GLib.timeout_add(FADE, self.gone)
+
+    def gone(self):
+        """However the drawing went, now it is off the screen."""
+        self.end = 0
+        if not self.goal:
+            self.vis = 0.
+            self.win.hide()
+        return False
+
+    def key(self, _w, ev):
+        """Only after a click on it, so it never takes what you type. Every key gives the keyboard back."""
+        self.dismiss()
+        return True
 
     # ---- pointer
     def aim(self, x):
@@ -170,7 +229,11 @@ class Osd:
     def press(self, _w, ev):
         if ev.type != Gdk.EventType.BUTTON_PRESS:
             return True
-        if ev.x - 8 < BAR_X - 12:
+        if ev.button != 1:
+            self.dismiss()
+            return True
+        self.touched = time.monotonic()
+        if ev.x - 8 < BAR_X - 10:
             self.mute(not self.muted)
             self.face.wake()
         else:
@@ -180,6 +243,7 @@ class Osd:
         return True
 
     def motion(self, _w, ev):
+        self.touched = time.monotonic()
         if self.drag:
             self.aim(ev.x)
         return True
@@ -200,20 +264,29 @@ class Osd:
             new = step_to(self.value, "down" if dy > 0 else "up", 2)
             new = max(1, new) if self.kind == "bright" else new
             if new != self.value:
-                self.value = new
+                self.value, self.pulse = new, 1.
                 self.send(new)
+            self.touched = time.monotonic()
             self.face.wake()
             self.stay()
         return True
 
     def enter(self, *_):
-        self.hover = True
+        if time.monotonic() - self.born < UNDER:       # it came up under your pointer: you are working there, not here
+            self.through = True
+            self.shape()
+            return
+        self.hover, self.touched = True, time.monotonic()
+        Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.ON_DEMAND)      # a click on it, and only that, brings the keyboard here
         self.face.wake()
 
     def leave(self, *_):
         self.hover = False
+        if not self.drag:
+            Layer.set_keyboard_mode(self.win, Layer.KeyboardMode.NONE)       # back to your window at once
         self.face.wake()
-        self.stay()
+        if self.goal:
+            self.stay()
 
     # ---- drawing
     def step(self, dt):
@@ -224,12 +297,14 @@ class Osd:
         self.level = near(self.level, float(self.value), 40 if self.drag else 20, .1)
         self.quiet = near(self.quiet, float(self.muted), 16)
         self.fat = near(self.fat, float(self.hover or self.drag), 16)
+        self.ears = near(self.ears, float(self.headset), 14)
         self.nudge = max(0., self.nudge - dt / .32)
+        self.pulse = max(0., self.pulse - dt / .55)
         if self.vis == self.goal == 0:
             self.win.hide()
             return False
         return not (self.vis == self.goal and self.level == self.value and self.quiet == self.muted
-                    and self.fat == (self.hover or self.drag) and not self.nudge)
+                    and self.fat == (self.hover or self.drag) and self.ears == self.headset and not self.nudge and not self.pulse)
 
     def sign(self, cr, x, y, alpha):
         """Speaker with waves that follow the level, a microphone, or a sun."""
@@ -238,7 +313,13 @@ class Osd:
         cr.set_line_width(1.8)
         cr.set_line_cap(cairo.LINE_CAP_ROUND)
         cr.set_line_join(cairo.LINE_JOIN_ROUND)
-        if self.kind == "volume":
+        if self.kind == "volume" and self.ears > .5:
+            cr.arc(x, y + 1, 8.6, math.pi, 2 * math.pi)
+            cr.stroke()
+            for side in (-1, 1):
+                self.kit.rounded(cr, x + side * 7.9 - 2.3, y + .6, 4.6, 8.4, 2.1)
+                cr.fill()
+        elif self.kind == "volume":
             for i, (px, py) in enumerate(((-10, -3.2), (-6.2, -3.2), (-1.4, -7.4), (-1.4, 7.4), (-6.2, 3.2), (-10, 3.2))):
                 (cr.line_to if i else cr.move_to)(x + px, y + py)
             cr.close_path()
@@ -273,39 +354,56 @@ class Osd:
     def paint(self, cr):
         kit, vis = self.kit, self.vis
         push = 5 * math.sin(self.nudge * math.pi * 2) * self.nudge
+        grow = .95 + .05 * vis
         cr.push_group()
-        cr.translate(8 + push, 8 + 14 * (1 - vis))
-        kit.rounded(cr, .5, .5, W - 1, H - 1, 22)
-        cr.set_source_rgb(15 / 255, 15 / 255, 19 / 255)
+        cr.translate(8 + push + W / 2, 8 + H / 2 + 10 * (1 - vis))
+        cr.scale(grow, grow)
+        cr.translate(-W / 2, -H / 2)
+        kit.rounded(cr, .5, .5, W - 1, H - 1, (H - 1) / 2)
+        cr.set_source_rgb(13 / 255, 13 / 255, 17 / 255)
         cr.fill_preserve()
-        cr.set_source_rgba(1, 1, 1, .11)
+        edge = cairo.LinearGradient(0, 0, 0, H)        # light from above
+        edge.add_color_stop_rgba(0, 1, 1, 1, .20)
+        edge.add_color_stop_rgba(1, 1, 1, 1, .06)
+        cr.set_source(edge)
         cr.set_line_width(1)
         cr.stroke()
-        self.sign(cr, 32, H / 2, .95)
-        thick, mid = 6 + 4 * self.fat, H / 2
+        self.sign(cr, 29, H / 2, .95)
+        thick, mid = 5 + 4 * self.fat, H / 2
         part, over = min(1., self.level / 100), kit.clamp((self.level - 100) / 50)
+        tone, bright = AMBER if self.level > 100.5 else (1, 1, 1), 1 - .62 * self.quiet
         kit.rounded(cr, BAR_X, mid - thick / 2, BAR_W, thick, thick / 2)
-        cr.set_source_rgba(1, 1, 1, .15)
+        cr.set_source_rgba(1, 1, 1, .13)
         cr.fill()
-        bright = 1 - .62 * self.quiet
+        tip = BAR_X + BAR_W * (over if over else part)
         if part > .002:
             cr.save()
             kit.rounded(cr, BAR_X, mid - thick / 2, BAR_W, thick, thick / 2)
             cr.clip()
             kit.rounded(cr, BAR_X - thick, mid - thick / 2, BAR_W * part + thick, thick, thick / 2)
-            cr.set_source_rgba(1, 1, 1, bright)
+            fill = cairo.LinearGradient(BAR_X, 0, BAR_X + BAR_W * part, 0)      # brighter towards the level
+            fill.add_color_stop_rgba(0, 1, 1, 1, .55 * bright)
+            fill.add_color_stop_rgba(1, 1, 1, 1, bright)
+            cr.set_source(fill)
             cr.fill()
             if over:                                   # above 100 %: the boost shows in amber
                 cr.rectangle(BAR_X, mid - thick / 2, BAR_W * over, thick)
                 cr.set_source_rgba(*AMBER, bright)
                 cr.fill()
             cr.restore()
+        glow = self.pulse * self.pulse * bright        # a change lights up the end of the bar for a moment
+        if glow > .01:
+            halo = cairo.RadialGradient(tip, mid, 0, tip, mid, 17)
+            halo.add_color_stop_rgba(0, *tone, .42 * glow)
+            halo.add_color_stop_rgba(1, *tone, 0)
+            cr.set_source(halo)
+            cr.arc(tip, mid, 17, 0, 2 * math.pi)
+            cr.fill()
         if self.fat > .01:
-            cr.arc(BAR_X + BAR_W * part, mid, 8.5 * self.fat, 0, 2 * math.pi)
+            cr.arc(BAR_X + BAR_W * part, mid, 7.5 * self.fat, 0, 2 * math.pi)
             cr.set_source_rgb(1, 1, 1)
             cr.fill()
-        colour = AMBER if self.value > 100 else (1, 1, 1)
         word = "Muted" if self.muted and self.kind == "volume" else "Off" if self.muted else f"{round(self.level)}%"
-        kit.text(cr, word, W - 22, mid + 5, 14, (*colour, 1 - .35 * self.quiet), 1, 1.)
+        kit.text(cr, word, W - 20, mid + 5, 13.5, (*(AMBER if self.value > 100 else (1, 1, 1)), 1 - .35 * self.quiet), 1, 1.)
         cr.pop_group_to_source()
         cr.paint_with_alpha(kit.clamp(vis))

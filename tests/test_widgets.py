@@ -622,6 +622,17 @@ class MediaAndVolumeTests(unittest.TestCase):
         self.assertEqual([step(37, "down", 5), step(35, "down", 5), step(3, "down", 5), step(0, "down", 5)], [35, 30, 0, 0])
         self.assertEqual([step(120, "up", 5), step(120, "down", 5), step(100, "boost", 5), step(150, "boost", 5)], [120, 115, 105, 150])
 
+    def test_the_slider_knows_a_headset(self):
+        text = (self.BIN / "s10-osd").read_text()
+        space = {}
+        exec("import re\n" + text[text.index("def on_ears"):text.index("def panel_light")], space)
+        sink = "Sink #50\n\tName: {}\n\tProperties:\n\t\tdevice.form_factor = \"{}\"\n\tActive Port: {}\n"
+        both = lambda port, form="internal": "pci\n" + sink.format("other", "headset", "analog-output-headphones") + sink.format("pci", form, port)      # noqa: E731
+        self.assertTrue(space["on_ears"](both("analog-output-headphones")))
+        self.assertFalse(space["on_ears"](both("analog-output-speaker")))
+        self.assertTrue(space["on_ears"](both("x", "headset")))
+        self.assertFalse(space["on_ears"]("") or space["on_ears"]("gone\n" + sink.format("pci", "headset", "x")))
+
     def test_every_clock_shows_12_hours(self):
         import re
         for name in ("s10-clockd", "s10-eyes", "s10-dash", "s10-lock-ui", "s10-powerscreen", "s10-panels", "s10-launchpad"):
