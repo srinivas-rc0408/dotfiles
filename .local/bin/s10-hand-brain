@@ -1201,7 +1201,7 @@ class Mind:
     def warm(self):
         """Loads the model while you are still speaking."""
         try:
-            self.post("/api/generate", {"model": self.ready(), "keep_alive": "2h", "options": {"num_ctx": CONTEXT, **self.tuned}}, 60)
+            self.post("/api/generate", {"model": self.ready(), "keep_alive": "15m", "options": {"num_ctx": CONTEXT, **self.tuned}}, 60)
         except Trouble:
             pass
 
@@ -1213,7 +1213,7 @@ class Mind:
             self.spent = getattr(self, "spent", 0.) + time.monotonic() - began
 
     def chat_now(self, quiet, schema, system, message, text):
-        return self.post("/api/chat", {"model": self.name, "stream": False, **quiet, "format": schema, "keep_alive": "2h",
+        return self.post("/api/chat", {"model": self.name, "stream": False, **quiet, "format": schema, "keep_alive": "15m",
                                        "options": {"temperature": 0, "num_ctx": CONTEXT, "num_predict": 300, **self.tuned},
                                        "messages": [{"role": "system", "content": system}, {**message, "content": text}]}, 180)
 
