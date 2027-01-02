@@ -477,6 +477,7 @@ class App(Gtk.Application):
             if "--hidden" in sys.argv: return
         elif self.win.get_visible():
             self.win.hide_dash(); return
+        subprocess.Popen(["gapplication", "action", "dev.s10.panels", "front", "'dash'"], stderr=subprocess.DEVNULL)   # the other panels close
         for sc in getattr(self.win, "scrolls", []): sc.get_vadjustment().set_value(0)
         self.win.present(); self.win.tick_slow()
 

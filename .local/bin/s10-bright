@@ -24,7 +24,7 @@ case "${1:-}" in
   up)   s=${2:-5}; apply $(( ($(pct) / s + 1) * s )) ;;                 # round steps: 43 -> 45 -> 50
   down) s=${2:-5}; apply $(( (($(pct) + s - 1) / s - 1) * s )) ;;
   set)  apply "${2:?percent}" ;;
-  menu) gapplication action dev.s10.panels close 2>/dev/null
+  menu) gapplication action dev.s10.panels front "'bright'" 2>/dev/null
         exec "$HOME/.local/bin/s10-bright-panel" ;;
   *) echo "usage: s10-bright up|down [step] | set <percent> | menu"; exit 2 ;;
 esac

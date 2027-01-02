@@ -1966,6 +1966,25 @@ class DesktopWatchTests(unittest.TestCase):
         self.assertFalse(d.covered)
 
 
+class OneInFrontTests(unittest.TestCase):
+    """Nothing opens on top of something that is still open."""
+
+    def test_every_popup_makes_room(self):
+        here = Path(__file__).resolve().parents[1]
+        text = {n: (here / ".local/bin" / n).read_text() for n in ("s10-panels", "s10-bright", "s10-bright-panel", "s10-dash", "s10-hand", "s10-widgets")}
+        keys = (here / ".config/niri/config.kdl").read_text()
+        for name, where in (("bright", text["s10-bright"]), ("dash", text["s10-dash"]), ("widgets", text["s10-widgets"]), ("hand", keys), ("clipboard", keys)):
+            self.assertRegex(where, rf"front.{{1,8}}'{name}'", name)
+        for action, program in (("close", "s10-bright-panel"), ("hide", "s10-dash"), ("rest", "s10-hand")):
+            self.assertIn(f'SimpleAction.new("{action}", None)', text[program], program)
+        self.assertIn('"SubscribeV2"', text["s10-panels"])
+
+    def test_cancelling_the_clipboard_menu_keeps_what_you_copied(self):
+        here = Path(__file__).resolve().parents[1]
+        for name in (".config/niri/config.kdl", ".local/bin/s10-launchpad", ".local/bin/quick-actions"):
+            self.assertNotIn("-p clipboard | cliphist", (here / name).read_text(), name)
+
+
 class BatteryAlertTests(unittest.TestCase):
     def test_each_level_warns_once_and_charger_rearms(self):
         alert = module["BatteryAlert"]

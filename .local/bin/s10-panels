@@ -1473,6 +1473,7 @@ class Battery(Page):
     def __init__(self, app):
         super().__init__(app, "Battery")
         self.timer, self.cell, self.graph = 0, Cell(), Graph(46, (AMBER,))
+        self.graph.set_no_show_all(True)               # update() decides
         self.watts, self.detail, self.wear = label("", "big"), label("", "dim", True), label("", "dim", True)
         for item in (self.detail, self.wear):
             item.set_max_width_chars(20)
@@ -1529,11 +1530,17 @@ class Battery(Page):
         state = info["state"]
         self.cell.set(info)
         self.graph.colours = (GREEN if state == "Charging" else AMBER,)
-        self.graph.add(info["watts"])
+        if state in ("Charging", "Discharging"):
+            self.graph.add(info["watts"])
         self.status.set_text({"Charging": "Charging", "Discharging": "On battery", "Full": "Fully charged"}.get(state, "Plugged in, not charging"))
         self.watts.set_text(f"{info['watts']:.1f} W")
         goal = f"{info['limit']}%" if info["limit"] and info["limit"] < 100 else "full"
-        self.detail.set_text((f"{hours(info['left'])} to {goal}" if state == "Charging" else f"{hours(info['left'])} left")
+        resting = state not in ("Charging", "Discharging")    # nothing flows: no zero, and no empty graph
+        self.graph.set_visible(not resting)
+        if resting:
+            self.watts.set_text("Plugged in")
+            self.graph.fed = False
+        self.detail.set_text("The charger powers the laptop" if resting else (f"{hours(info['left'])} to {goal}" if state == "Charging" else f"{hours(info['left'])} left")
                              if info["left"] and info["left"] < 48 else "going in" if state == "Charging" else "being used" if state == "Discharging" else "")
         facts = [f"Health {info['health']}%"] if info["health"] else []
         facts += [f"{info['cycles']} cycles"] if info["cycles"] else []
@@ -1885,6 +1892,7 @@ class App(Gtk.Application):
     def __init__(self):
         super().__init__(application_id="dev.s10.panels", flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
         self.stage = self.launchpad = self.power = self.osd = None
+        self.notices_open = False
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
@@ -1897,9 +1905,14 @@ class App(Gtk.Application):
         action = Gio.SimpleAction.new("osd", GLib.VariantType.new("s"))
         action.connect("activate", lambda _a, line: self.show_osd(line.get_string()))
         self.add_action(action)
+        action = Gio.SimpleAction.new("front", GLib.VariantType.new("s"))
+        action.connect("activate", lambda _a, name: self.alone(name.get_string()))
+        self.add_action(action)
         action = Gio.SimpleAction.new("close", None)
         action.connect("activate", lambda *_: self.close())
         self.add_action(action)
+        self.get_dbus_connection().signal_subscribe(   # however it was opened: bell, Win+N, a notification
+            None, "org.erikreider.swaync.cc", "SubscribeV2", "/org/erikreider/swaync/cc", None, Gio.DBusSignalFlags.NONE, self.notices)
         self.hold()                                    # stay ready between clicks
 
     def do_command_line(self, line):
@@ -1928,19 +1941,34 @@ class App(Gtk.Application):
         return False
 
     def toggle(self, name):
-        if self.stage is None:
-            self.stage = Stage(self)
-        subprocess.Popen(["pkill", "-f", "python3 .*/s10-bright-panel$"])      # one panel at a time
         self.prepare()
-        full = {"launcher": self.launchpad, "power": self.power}
-        for other, screen in full.items():
-            if other != name:
-                screen.close()
-        if name in full:
+        self.alone(name)
+        {"launcher": self.launchpad, "power": self.power}.get(name, self.stage).toggle(*[name] * (name not in ("launcher", "power")))
+
+    def notices(self, _bus, _sender, _path, _interface, _signal, values):
+        """The notification centre opened or closed."""
+        opened = values.unpack()[2]
+        if opened and not self.notices_open:
+            self.alone("notices")
+        self.notices_open = opened
+
+    def alone(self, keep):
+        """One thing in front at a time: everything that pops up closes, except `keep`. Each program gets a message, none is started."""
+        if self.stage and keep not in Stage.PAGES:
             self.stage.close()
-            full[name].toggle()
-            return
-        self.stage.toggle(name)
+        for name, screen in (("launcher", self.launchpad), ("power", self.power)):
+            if screen and name != keep:
+                screen.close()
+        for name, program, action in (("dash", "dev.s10.dash", "hide"), ("bright", "dev.s10.bright", "close"), ("hand", "dev.s10.hand", "rest")):
+            if name != keep:
+                self.tell(program, "/" + program.replace(".", "/"), "org.gtk.Actions", "Activate", GLib.Variant("(sava{sv})", (action, [], {})))
+        if keep != "notices":
+            self.tell("org.erikreider.swaync.cc", "/org/erikreider/swaync/cc", "org.erikreider.swaync.cc", "SetVisibility", GLib.Variant("(b)", (False,)))
+        if keep != "clipboard":
+            subprocess.Popen(["pkill", "-x", "rofi"])
+
+    def tell(self, program, path, interface, method, values):
+        self.get_dbus_connection().call(program, path, interface, method, values, None, Gio.DBusCallFlags.NO_AUTO_START, 1000, None, None)
 
     def close(self):
         if self.stage:

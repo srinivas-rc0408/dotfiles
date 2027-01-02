@@ -1516,6 +1516,7 @@ class Widgets(Gtk.Application):
 
     # ----- manager window
     def open_manager(self):
+        subprocess.Popen(["gapplication", "action", "dev.s10.panels", "front", "'widgets'"], stderr=subprocess.DEVNULL)   # the other panels close
         if self.manager:
             self.manager.present()
             return

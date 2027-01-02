@@ -722,4 +722,7 @@ if __name__ == "__main__":
     application = Gtk.Application(application_id="dev.s10.bright")
     application.panel = None
     application.connect("activate", activate)
+    closing = Gio.SimpleAction.new("close", None)         # another panel opens (s10-panels)
+    closing.connect("activate", lambda *_: application.panel and application.panel.close())
+    application.add_action(closing)
     application.run(None)

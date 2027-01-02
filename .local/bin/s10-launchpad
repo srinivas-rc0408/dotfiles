@@ -51,7 +51,7 @@ ACTIONS = (  # name, icon, extra words, command, one line about it
     ("Battery", "battery", "charge limit profile", "~/.local/bin/s10-panel battery", "Charge, limit and power use"),
     ("Brightness", "display-brightness", "light warmth keyboard colour color", "~/.local/bin/s10-bright menu", "Screen, warmth and keyboard light"),
     ("Screenshot", "applets-screenshooter", "capture snip", "grim -g \"$(slurp)\" - | swappy -f -", "Select an area, then mark it up"),
-    ("Clipboard", "edit-paste", "copy history", "cliphist list | rofi -dmenu -p clipboard | cliphist decode | wl-copy", "Pick something you copied earlier"),
+    ("Clipboard", "edit-paste", "copy history", "c=$(cliphist list | rofi -dmenu -p clipboard) && echo \"$c\" | cliphist decode | wl-copy", "Pick something you copied earlier"),
     ("Turbo", "power-profile-performance", "performance fast", "asusctl profile set Performance; pkill -RTMIN+8 waybar", "Full speed, louder fans"),
     ("Balanced", "power-profile-balanced", "normal", "asusctl profile set Balanced; pkill -RTMIN+8 waybar", "Everyday speed"),
     ("Quiet", "power-profile-power-saver", "battery saver silent", "asusctl profile set Quiet; pkill -RTMIN+8 waybar", "Coolest and longest battery"),

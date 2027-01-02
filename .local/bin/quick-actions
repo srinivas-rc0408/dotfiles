@@ -6,7 +6,7 @@ if [ "$ROFI_RETV" = "1" ]; then
     Balanced)        run "asusctl profile set Balanced && notify-send \"Balanced\" \"Balanced profile on\"" ;;
     "Battery Saver") run "asusctl profile set Quiet && notify-send \"Battery Saver\" \"Quiet profile on\"" ;;
     Screenshot)      run "grim -g \"\$(slurp)\" - | swappy -f -" ;;
-    Clipboard)       run "cliphist list | rofi -dmenu -p clipboard | cliphist decode | wl-copy" ;;
+    Clipboard)       run "c=\$(cliphist list | rofi -dmenu -p clipboard) && echo \"\$c\" | cliphist decode | wl-copy" ;;
     Lock)            run "~/.local/bin/s10-lock" ;;
     Sleep)           run "systemctl suspend" ;;
     Restart)         run "~/.local/bin/s10-power" ;;

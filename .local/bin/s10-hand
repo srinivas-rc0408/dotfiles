@@ -2114,6 +2114,9 @@ class App(Gtk.Application):
             action = Gio.SimpleAction.new(name, None)
             action.connect("activate", lambda *_, w=what: self.act(w))
             self.add_action(action)
+        action = Gio.SimpleAction.new("rest", None)    # another panel opens: out of its way, unless there is work
+        action.connect("activate", lambda *_: self.panel and self.panel.goal and not self.panel.left and self.panel.rest())
+        self.add_action(action)
         self.hold()
 
     def do_command_line(self, line):
